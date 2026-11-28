@@ -13,6 +13,12 @@
 //! and fills node panels by keeping [`node_panel::ActiveNodePanel`] current.
 //! Every system here is public so an application's own systems can be ordered
 //! against it.
+//!
+//! An application that would rather describe its systems than spawn them adds
+//! [`estate::EstatePlugin`] as well and hands it a [`graph::Graph`]: nodes that
+//! nest, drawn one depth at a time, with the user opening what they want to
+//! look inside. A graph is built directly, or from the typed [`model`] that
+//! `.ron` estate files are written in, which is what the `gesso` program does.
 
 use bevy::app::{PluginGroup, PluginGroupBuilder};
 

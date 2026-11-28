@@ -6,9 +6,11 @@ estate and update it in real time.
 
 # Layout
 
-The library is the world view extracted from Sandpolis, which is still its main
-consumer (`../sandpolis`, by path dependency). It is a set of Bevy plugins,
-grouped as `GessoPlugins`:
+There are three layers, each usable without the one above it.
+
+**The world view** draws whatever is in the Bevy world. It was extracted from
+Sandpolis, which is still its main consumer (`../sandpolis`, by path
+dependency), and it is a set of plugins grouped as `GessoPlugins`:
 
 | Module | Plugin | What it does |
 | --- | --- | --- |
@@ -34,42 +36,134 @@ the window, logging and the asset source) and extends the view through data:
   `node_panel::ActiveNodePanel` pointed at it.
 - Order its own systems against gesso's, which are all `pub`.
 
-gesso has no notion of what a node _is_, and no layer concept yet. Sandpolis's
-"layers" are a different thing from the conceptual layers below and stay there.
+The world view has no notion of what a node _is_. Anything in it that Sandpolis
+relies on has to keep behaving the way it does: new behavior goes behind a
+resource whose default is the old behavior (`terrain_layout::TerrainLayoutConfig`,
+`terrain::TerrainLabelPlacement`).
 
-Icons generic enough to share live in `assets/` and are embedded in the binary
-(`assets::dir()`): operating systems, protocols, device classes, accounts.
+**The estate view** (`graph`, `estate`, `estate_layout`) decides what is in the
+world. `EstatePlugin` is opt-in, and Sandpolis doesn't use it. It draws a
+`graph::Graph`: uniform nodes that nest, and links between nodes of the same
+depth.
 
-`examples/basic.rs` is the smallest standalone use. There is no workspace here,
-so build and test through Sandpolis's, which already has Bevy compiled:
+- This is where the conceptual layers live. A node with children starts
+  _closed_; opening it swaps the node for a terrain around its children. What
+  is open is the `estate::Opened` resource. (Sandpolis's "layers", a GUI mode
+  per subsystem, are a different thing and stay there.)
+- A link is drawn whenever both ends are on screen. An open composite keeps an
+  invisible stand-in (`EstateTerrain`) carrying its `NodeId` in the middle of
+  its terrain, so links to it still have somewhere to go.
+- `sync_estate` reconciles the world with the graph, keyed by path, so a reload
+  keeps whatever is unchanged where it was. It never runs while the left button
+  is down: the selection and drag systems hold on to the entity under a press.
+- Estates are arranged by `estate_layout`, and the plugin switches the force
+  layout and the terrain layout off. Neither comes to rest in the time anyone
+  waits for a picture. The estate layout keeps sibling _units_ (a closed node,
+  or an open composite and everything in it) apart as a constraint, pulls
+  linked ones together, and cools (`LayoutHeat`) so it always settles.
+
+**The model** (`model`) is the typed description of a virtual estate that a
+`.ron` file is written in: `Estate([ ... ])` around a flat list of `Element`s.
+`Graph::build` flattens it and reports what the types can't rule out (clashing
+ids, links to nothing, links across depths).
+
+- Every model type is a plain serde struct or enum in `src/model`, because
+  `build.rs` indexes that directory for the LSP. Keep to what
+  [roniker](../roniker/AGENTS.md) understands: no `flatten` in enum variants, no
+  `untagged`/`tag`/`transparent`, snake_case field names. Doc comments there
+  are what a user reads on hover.
+- Elements are newtype variants of real structs (`Element::Host(Host)`). The
+  loader always enables RON's `unwrap_variant_newtypes`, so a file writes
+  `Host(id: "web")` and needs no header.
+- Fields default to empty rather than being `Option`s, so a file never writes
+  `Some(...)`.
+- Adding a kind: the struct (with `impl Entity`), its `Element` or `Service`
+  variant, an icon in `assets/`, and a row in `SKILL.md`. Tests fail until the
+  skill mentions every field and variant.
+
+Icons live in `assets/` and are embedded in the binary (`assets::dir()`):
+operating systems, protocols, device classes, accounts, software, and the
+generic hexagon. Draw new ones without `<text>`, which isn't drawn on a node.
+
+# The program
+
+`src/main.rs` and `src/cli/` are the `gesso` binary, behind the default `cli`
+feature (an embedder can turn it off to shed clap, notify and roniker).
 
 ```sh
-cd ../sandpolis
-nix-shell shell.nix --run 'cargo test -p gesso'
-nix-shell shell.nix --run 'cargo run -p gesso --example basic'
+gesso estate.ron                                  # the viewer; redraws when the file changes
+gesso check estate.ron                            # what is wrong with it, without a window
+gesso render estate.ron --screenshot estate.png   # one picture, then exit
+gesso lsp                                         # language server on stdio
 ```
+
+`--open PATH` and `--open-all` choose what starts out open, for the viewer and
+for `render`. `render` holds itself to 60 frames a second (it doesn't wait on
+the display, which may not be showing the window), waits for the layout to stop
+moving, fits the view, and writes the window's contents. It needs a display.
+
+`SKILL.md` is the skill for having an agent model a codebase as an estate. It
+has to be enough on its own: an agent following it has not read this file.
+
+# Working on it
+
+gesso builds on its own, with the native libraries from Sandpolis's nix shell:
+
+```sh
+nix-shell ../sandpolis/shell.nix --run 'cargo test'
+nix-shell ../sandpolis/shell.nix --run 'cargo run -- examples/estates/homelab.ron'
+nix-shell ../sandpolis/shell.nix --run 'cargo run --example basic'
+```
+
+`gesso check` runs without the shell; anything that opens a window needs it.
+
+- `examples/basic.rs` is the smallest use of the world view alone.
+  `examples/estates/*.ron` are estates, and a test loads each one.
+- `estate`'s tests run the plugin in a windowless `App` (opening, closing,
+  reloading, scrolling past the zoom limits), and `estate_layout`'s run the
+  layout as a pure function. Neither sees a pixel. After changing how anything
+  looks, render an example and look at it:
+
+  ```sh
+  nix-shell ../sandpolis/shell.nix --run \
+    'cargo run -- render examples/estates/gesso.ron --open-all --screenshot /tmp/gesso.png'
+  ```
+
+- Sandpolis has to keep compiling against this crate:
+  `cd ../sandpolis && nix-shell shell.nix --run 'cargo check -p sandpolis --features server,agent,client'`.
+
+# Known gaps
+
+- **The LSP flags `Ssh()`.** roniker reads a newtype variant written with
+  nothing in its parentheses as missing its one value
+  (`expected 1 element for variant 'Ssh', got 0`), though RON accepts it under
+  `unwrap_variant_newtypes` and so does gesso. Writing any field
+  (`Ssh(port: 22)`) quiets it. It also accepts `Ssh(Ssh())`, which gesso
+  rejects, because it can't be told the extension is on by default. Both are
+  roniker's to fix.
+- **The LSP only knows the types.** Clashing ids and bad links are reported by
+  `gesso check` and the viewer's banner, not in the editor; roniker has no hook
+  for an application's own diagnostics.
+- **A link can't cross depths**, so "this component uses that bucket" has to be
+  written as a link from the component's repository. That is by design, but it
+  is the first thing a codebase model runs into.
+- **`render` needs a display.** It captures a real window.
+- **Touch.** Opening and closing are driven by the mouse wheel, double-click and
+  Backspace; on Android nothing opens a composite yet.
+- **World-space text doesn't scale.** Terrain names and the `+N` badges are
+  sized in world units, so they are small when the view is pulled far out. Link
+  labels are scaled against the camera and stay readable.
 
 # TODO
 
-- Initial implementation
-  - create models (rust structs) for everything in virtual estate
-    - start with hosts running protocols like http, ssh, rdp, etc
-    - eventually extend out to any virtual asset: online accounts, git repos,
-      AWS/GCP/Azure resources, etc.
-  - entities have an svg icon and links between them
-    - links are only valid between entities in the same conceptual layer
-  - based on `roniker` crate
-    - `gesso lsp` serves the LSP so people can edit their `.ron` files
-      conveniently
-  - conceptual "layers"
-    - support for nested "terrains"
-    - when you zoom into any composite entity, it exposes composed entities and
-      the original entity turns into a "terrain"
-  - SKILL that someone can point at any codebase and then have an agent generate
-    a .ron file that gesso can render
-    - The skill tries to model the codebase and it's interaction with virtual
-      estate. For example, if a codebase uses an S3 bucket for some feature,
-      then that bucket is also part of the diagram.
-    - This should help someone gain a high-level understanding of a codebase
-      - Our conceptual layers feature avoids showing people too much information
-        at once.
+- Extend the model out to any virtual asset: AWS/GCP/Azure resources first,
+  then whatever else people keep (domains, certificates, containers, virtual
+  machines)
+- Opening by zoom is a step at the zoom limit. A continuous version, where
+  children are small inside their parent and grow into view, needs per-node
+  scale in the layout, the terrain padding, the colliders, the panels and the
+  minimap
+- Let a link cross depths by drawing it to the nearest ancestor that is on
+  screen, if the same-depth rule turns out to be too strict in practice
+- Report `Graph::build`'s problems in the editor
+- Publish gesso and switch Sandpolis to a git dependency
