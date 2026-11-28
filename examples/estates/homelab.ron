@@ -1,0 +1,111 @@
+// A small home network: a few machines, what each one serves, and who talks
+// to whom.
+//
+//     gesso examples/estates/homelab.ron
+Estate([
+    Host(
+        id: "nas",
+        name: "Storage",
+        description: "Holds the media library and everyone's backups.",
+        os: NixOS,
+        address: "nas.home.arpa",
+        services: [
+            Ssh(),
+            Smb(shares: ["media", "backups"]),
+            Nfs(exports: ["/srv/media"]),
+            Http(id: "photos", name: "Photo library", tls: true),
+            Ups(description: "The UPS in the closet, which also carries the router."),
+        ],
+    ),
+    Host(
+        id: "hypervisor",
+        name: "Hypervisor",
+        description: "Runs the virtual machines and the containers.",
+        os: ArchLinux,
+        address: "hv.home.arpa",
+        services: [
+            Ssh(),
+            Libvirt(),
+            Docker(),
+            Ipmi(description: "Out-of-band management, for when it won't boot."),
+            Wol(mac: "3c:ec:ef:12:34:56"),
+        ],
+    ),
+    Host(
+        id: "workstation",
+        name: "Workstation",
+        os: Windows,
+        class: Desktop,
+        services: [
+            Rdp(),
+            Wol(mac: "a8:a1:59:ab:cd:ef"),
+        ],
+    ),
+    Host(
+        id: "laptop",
+        name: "Laptop",
+        os: MacOS,
+        class: Desktop,
+        services: [
+            Ssh(),
+            Vnc(),
+        ],
+    ),
+    Host(
+        id: "phone",
+        name: "Phone",
+        os: Android,
+        class: Mobile,
+    ),
+    Host(
+        id: "camera",
+        name: "Driveway camera",
+        os: Linux,
+        services: [
+            Rtsp(),
+            Onvif(),
+            Http(name: "Settings page"),
+        ],
+    ),
+    Host(
+        id: "switch",
+        name: "Core switch",
+        description: "Everything wired plugs into this.",
+        services: [
+            Snmp(),
+            Http(name: "Admin page", tls: true),
+        ],
+    ),
+
+    Account(
+        id: "registrar",
+        name: "Domain registrar",
+        description: "Owns the domain the photo library is published under.",
+        service: "namecheap.com",
+    ),
+    Account(
+        id: "offsite",
+        name: "Offsite backup",
+        service: "backblaze.com",
+    ),
+
+    // Between machines.
+    Link(from: "laptop", to: "nas", label: "mounts"),
+    Link(from: "workstation", to: "nas", label: "mounts"),
+    Link(from: "phone", to: "nas", label: "uploads photos"),
+    Link(from: "hypervisor", to: "nas", label: "stores VM disks"),
+    Link(from: "nas", to: "camera", label: "records"),
+    Link(from: "laptop", to: "hypervisor", label: "administers"),
+    Link(from: "nas", to: "offsite", label: "backs up to"),
+    Link(from: "nas", to: "registrar", label: "published under"),
+    Link(from: "switch", to: "nas"),
+    Link(from: "switch", to: "hypervisor"),
+    Link(from: "switch", to: "workstation"),
+    Link(from: "switch", to: "camera"),
+
+    // Between what the machines serve: open two of them to see these.
+    Link(from: "laptop/ssh", to: "hypervisor/ssh", label: "jumps through"),
+    Link(from: "hypervisor/docker", to: "nas/nfs", label: "volumes"),
+    Link(from: "hypervisor/libvirt", to: "nas/nfs", label: "disk images"),
+    Link(from: "nas/smb", to: "camera/rtsp", label: "recordings"),
+])

@@ -1,0 +1,135 @@
+// gesso, as gesso sees it: this repository, what it is made of, and what it
+// leans on. It is the kind of file the codebase skill (SKILL.md) produces.
+//
+//     gesso examples/estates/gesso.ron --open gesso
+Estate([
+    Repository(
+        id: "gesso",
+        description: "Draws virtual systems as a 2D graph: a program that renders estate files, and a library other applications embed.",
+        url: "https://git.cilki.net/cilki/gesso",
+        components: [
+            Component(
+                id: "cli",
+                name: "gesso (program)",
+                description: "The command line: the viewer, check, render and lsp.",
+                path: "src/main.rs",
+                components: [
+                    Component(
+                        id: "view",
+                        description: "Opens the window, redraws when the file changes, and takes render's picture.",
+                        path: "src/cli/view.rs",
+                    ),
+                    Component(
+                        id: "check",
+                        description: "Reports what is wrong with a file, without a window.",
+                        path: "src/cli/check.rs",
+                    ),
+                    Component(
+                        id: "lsp",
+                        description: "Serves completions and diagnostics for estate files.",
+                        path: "src/cli/lsp.rs",
+                    ),
+                ],
+            ),
+            Component(
+                id: "model",
+                description: "The types an estate file is written in: hosts, services, software, links.",
+                path: "src/model",
+            ),
+            Component(
+                id: "graph",
+                description: "An estate flattened into uniform nodes and links, and checked.",
+                path: "src/graph.rs",
+            ),
+            Component(
+                id: "estate",
+                description: "Draws a graph one depth at a time: opening a node turns it into a terrain around its children.",
+                path: "src/estate.rs",
+            ),
+            Component(
+                id: "world",
+                name: "world view",
+                description: "The plugins that draw whatever is in the world.",
+                path: "src/lib.rs",
+                components: [
+                    Component(id: "camera", description: "Pan and zoom.", path: "src/world.rs"),
+                    Component(id: "nodes", description: "Nodes and their icons.", path: "src/node.rs"),
+                    Component(id: "selection", description: "Click to select, drag to move.", path: "src/drag.rs"),
+                    Component(id: "layout", description: "Force-directed layout.", path: "src/layout.rs"),
+                    Component(id: "links", description: "Lines between nodes.", path: "src/link.rs"),
+                    Component(id: "terrains", description: "Regions behind groups of nodes.", path: "src/terrain.rs"),
+                    Component(id: "panels", description: "The panel under each node.", path: "src/node_panel.rs"),
+                    Component(id: "minimap", description: "The overview in the corner.", path: "src/minimap.rs"),
+                ],
+            ),
+            Component(
+                id: "ui",
+                name: "ui toolkit",
+                description: "Themed widgets, icons and input gating on top of bevy_ui.",
+                path: "src/ui",
+            ),
+            Component(
+                id: "assets",
+                description: "The icons, embedded in the binary.",
+                path: "assets",
+            ),
+        ],
+    ),
+
+    Generic(
+        id: "editor",
+        name: "Text editor",
+        kind: "Editor",
+        description: "Whatever the estate file is being written in.",
+    ),
+    Generic(
+        id: "file",
+        name: "estate.ron",
+        kind: "File",
+        description: "The estate being drawn.",
+    ),
+    Repository(
+        id: "bevy",
+        name: "Bevy",
+        description: "The engine everything on screen is built with.",
+        url: "https://github.com/bevyengine/bevy",
+    ),
+    Repository(
+        id: "roniker",
+        description: "Turns Rust types into a language server for RON files.",
+        url: "https://github.com/fossable/roniker",
+    ),
+    Repository(
+        id: "sandpolis",
+        description: "The estate manager gesso's world view was extracted from, and its main embedder.",
+        url: "https://github.com/fossable/sandpolis",
+    ),
+
+    // The big picture.
+    Link(from: "gesso", to: "file", label: "draws"),
+    Link(from: "editor", to: "file", label: "edits"),
+    Link(from: "editor", to: "gesso", label: "asks for completions"),
+    Link(from: "gesso", to: "bevy", label: "built on"),
+    Link(from: "gesso", to: "roniker", label: "serves LSP with"),
+    Link(from: "sandpolis", to: "gesso", label: "embeds"),
+
+    // Inside the repository: how a file becomes a picture.
+    Link(from: "gesso/cli", to: "gesso/model", label: "parses into"),
+    Link(from: "gesso/model", to: "gesso/graph", label: "flattens into"),
+    Link(from: "gesso/graph", to: "gesso/estate", label: "drawn by"),
+    Link(from: "gesso/estate", to: "gesso/world", label: "spawns nodes in"),
+    Link(from: "gesso/world", to: "gesso/ui", label: "builds panels with"),
+    Link(from: "gesso/ui", to: "gesso/assets", label: "rasterizes icons from"),
+    Link(from: "gesso/world", to: "gesso/assets", label: "loads icons from"),
+
+    // Inside the program.
+    Link(from: "gesso/cli/view", to: "gesso/cli/check", label: "shares loading with"),
+
+    // Inside the world view.
+    Link(from: "gesso/world/selection", to: "gesso/world/nodes"),
+    Link(from: "gesso/world/layout", to: "gesso/world/nodes", label: "moves"),
+    Link(from: "gesso/world/layout", to: "gesso/world/links", label: "springs along"),
+    Link(from: "gesso/world/terrains", to: "gesso/world/nodes", label: "encloses"),
+    Link(from: "gesso/world/panels", to: "gesso/world/nodes", label: "describes"),
+    Link(from: "gesso/world/minimap", to: "gesso/world/camera", label: "shows the view of"),
+])

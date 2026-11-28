@@ -1,0 +1,150 @@
+//! What the `gesso` program does, one module per subcommand.
+
+use gesso::graph::Graph;
+use gesso::model::Estate;
+use std::path::Path;
+
+pub mod check;
+pub mod lsp;
+pub mod view;
+
+/// An estate file, read as far as it could be.
+pub struct Loaded {
+    /// What there is to draw. `None` when the file couldn't be read or parsed
+    /// at all.
+    pub graph: Option<Graph>,
+    /// Everything wrong with the file, each ready to print.
+    pub problems: Vec<String>,
+}
+
+/// Read and check the estate file at `path`.
+///
+/// Problems are prefixed with the file's path, and with the line and column
+/// where there is one to give, in the form compilers use.
+pub fn load(path: &Path) -> Loaded {
+    let file = path.display();
+
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            return Loaded {
+                graph: None,
+                problems: vec![format!("{file}: {error}")],
+            };
+        }
+    };
+    let estate = match Estate::from_ron(&text) {
+        Ok(estate) => estate,
+        Err(error) => {
+            return Loaded {
+                graph: None,
+                problems: vec![format!("{file}:{error}")],
+            };
+        }
+    };
+
+    let (graph, problems) = Graph::build(&estate);
+    let mut problems: Vec<String> = problems
+        .into_iter()
+        .map(|problem| format!("{file}: {problem}"))
+        .collect();
+
+    // The viewer only serves the icons built into gesso, so one that isn't
+    // among them would draw nothing.
+    for icon in graph.icons() {
+        if gesso::assets::dir().get_file(icon).is_none() {
+            let users: Vec<&str> = graph
+                .nodes
+                .iter()
+                .filter(|node| node.icon == icon)
+                .map(|node| node.path.as_str())
+                .collect();
+            problems.push(format!(
+                "{file}: there is no icon \"{icon}\" (used by \"{}\")",
+                users.join("\", \"")
+            ));
+        }
+    }
+
+    Loaded {
+        graph: Some(graph),
+        problems,
+    }
+}
+
+#[cfg(test)]
+mod test_load {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Write `text` to a scratch file and load it.
+    fn load_text(name: &str, text: &str) -> (PathBuf, Loaded) {
+        let path = std::env::temp_dir().join(format!("gesso-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let loaded = load(&path);
+        std::fs::remove_file(&path).unwrap();
+        (path, loaded)
+    }
+
+    #[test]
+    fn a_good_file_has_no_problems() {
+        let (_, loaded) = load_text(
+            "good.ron",
+            r#"Estate([Host(id: "web", services: [Ssh()]), Generic(id: "lb", icon: "protocol/http.svg")])"#,
+        );
+        assert_eq!(loaded.problems, Vec::<String>::new());
+        assert_eq!(loaded.graph.unwrap().nodes.len(), 3);
+    }
+
+    #[test]
+    fn a_syntax_error_is_located() {
+        let (path, loaded) = load_text("syntax.ron", "Estate([\n  Host(id: 7),\n])");
+        assert!(loaded.graph.is_none());
+        assert_eq!(loaded.problems.len(), 1);
+        assert!(
+            loaded.problems[0].starts_with(&format!("{}:2:", path.display())),
+            "{}",
+            loaded.problems[0]
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_a_problem_not_a_panic() {
+        let loaded = load(Path::new("/nonexistent/estate.ron"));
+        assert!(loaded.graph.is_none());
+        assert!(loaded.problems[0].starts_with("/nonexistent/estate.ron: "));
+    }
+
+    #[test]
+    fn an_unknown_icon_is_reported_with_who_uses_it() {
+        let (path, loaded) = load_text(
+            "icon.ron",
+            r#"Estate([Generic(id: "a", icon: "nope.svg"), Generic(id: "b", icon: "nope.svg")])"#,
+        );
+        assert_eq!(
+            loaded.problems,
+            [format!(
+                "{}: there is no icon \"nope.svg\" (used by \"a\", \"b\")",
+                path.display()
+            )]
+        );
+        // Still drawn, just without the icon.
+        assert_eq!(loaded.graph.unwrap().nodes.len(), 2);
+    }
+
+    /// Every estate shipped as an example has to be one gesso accepts.
+    #[test]
+    fn the_examples_are_clean() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/estates");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "ron") {
+                let loaded = load(&path);
+                assert_eq!(loaded.problems, Vec::<String>::new(), "{}", path.display());
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "expected the example estates to be there");
+    }
+}

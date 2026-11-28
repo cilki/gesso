@@ -1,0 +1,493 @@
+//! The viewer, and `gesso render`, which is the viewer taking one picture.
+
+use super::{Loaded, load};
+use crate::OpenArgs;
+use anyhow::{Result, anyhow, bail};
+use bevy::asset::AssetApp;
+use bevy::asset::io::{AssetSourceBuilder, AssetSourceId};
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::window::{PresentMode, PrimaryWindow, WindowResolution};
+use gesso::GessoPlugins;
+use gesso::assets::EmbeddedDirReader;
+use gesso::estate::{EstateGraph, EstateNode, EstatePlugin, Opened, fit_view};
+use gesso::graph::Graph;
+use gesso::input::ZoomLevel;
+use gesso::node::{NeedsScaling, WorldView};
+use gesso::ui::theme::{Role, Theme};
+use gesso::ui::widgets::text;
+use gesso::ui::z;
+use notify::Watcher;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long after the file last changed it is read again. Editors save in
+/// several steps, and reading between them finds half a file.
+const RELOAD_DELAY_SECS: f32 = 0.15;
+
+/// The size of the picture `render` takes, in pixels.
+const RENDER_SIZE: (u32, u32) = (1600, 1000);
+
+/// `render` waits at least this long before judging whether the layout has
+/// settled, so icons have loaded and the layout has started moving.
+const SETTLE_MIN_SECS: f32 = 1.0;
+/// The layout counts as settled once nothing has moved faster than
+/// [`STILL_SPEED`] for this long.
+const SETTLE_STILL_SECS: f32 = 0.5;
+/// A layout that never settles is drawn anyway after this long.
+const SETTLE_MAX_SECS: f32 = 20.0;
+/// World units per second below which a node counts as still.
+const STILL_SPEED: f32 = 4.0;
+/// How long the fitted view is left alone before the picture, so node panels
+/// have caught up with it.
+const FRAMED_SECS: f32 = 0.5;
+/// How long the picture may take to come back from the renderer.
+const CAPTURE_MAX_SECS: f32 = 10.0;
+/// The frame `render` paces itself to.
+const FRAME: Duration = Duration::from_micros(16_667);
+/// How far `render` may pull out to fit everything; further than the viewer's
+/// zoom goes, since nobody is there to pan.
+const RENDER_SCALES: std::ops::Range<f32> = 0.5..6.0;
+
+/// The file being drawn.
+#[derive(Resource)]
+struct Source {
+    path: PathBuf,
+}
+
+/// What is wrong with the file as last read, shown over the view.
+#[derive(Resource, Default)]
+struct Status(Vec<String>);
+
+/// Marks the status banner.
+#[derive(Component)]
+struct StatusBanner;
+
+/// Draw the file at `path` and keep drawing it as it changes.
+pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
+    require_display()?;
+
+    let loaded = load(&path);
+    for problem in &loaded.problems {
+        eprintln!("{problem}");
+    }
+    // A file that doesn't parse still opens the window: the banner says why,
+    // and fixing the file draws it.
+    let graph = loaded.graph.unwrap_or_default();
+    let opened = opened(&graph, &open)?;
+
+    let mut app = app(&path, None);
+    app.insert_resource(EstateGraph::new(graph))
+        .insert_resource(opened)
+        .insert_resource(Status(loaded.problems))
+        .insert_resource(watch(&path)?)
+        .insert_resource(Source { path })
+        .add_systems(Startup, spawn_hint)
+        .add_systems(Update, (reload_on_change, show_status));
+
+    Ok(exit_code(app.run()))
+}
+
+/// Draw the file at `path` once, write the picture to `screenshot`, and exit.
+///
+/// A file with anything wrong with it is not drawn: the picture would be of
+/// something other than what the file says.
+pub fn render(path: PathBuf, screenshot: PathBuf, open: OpenArgs) -> Result<ExitCode> {
+    let Loaded { graph, problems } = load(&path);
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    let Some(graph) = graph.filter(|_| problems.is_empty()) else {
+        bail!("{} has problems, so it was not drawn", path.display());
+    };
+    if graph.nodes.is_empty() {
+        bail!("{} has nothing in it to draw", path.display());
+    }
+    let opened = opened(&graph, &open)?;
+    require_display()?;
+
+    let outcome = Outcome::default();
+    let mut app = app(&path, Some(RENDER_SIZE));
+    app.insert_resource(EstateGraph::new(graph))
+        .insert_resource(opened)
+        .insert_resource(Capture {
+            path: screenshot.clone(),
+            stage: Stage::Settling { still_since: None },
+            outcome: outcome.clone(),
+        })
+        .add_systems(Update, capture)
+        .add_systems(Last, pace);
+    app.run();
+
+    let outcome = outcome.0.lock().unwrap().take();
+    match outcome {
+        Some(Ok(())) => {
+            println!("{}", screenshot.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Err(error)) => bail!("couldn't write {}: {error}", screenshot.display()),
+        None => bail!("the window closed before the picture was taken"),
+    }
+}
+
+/// The app both commands run: the world view, drawing an estate, served
+/// gesso's built-in icons.
+fn app(path: &Path, fixed_size: Option<(u32, u32)>) -> App {
+    let title = path
+        .file_name()
+        .map(|name| format!("{} - gesso", name.to_string_lossy()))
+        .unwrap_or_else(|| "gesso".to_string());
+    let mut window = Window { title, ..default() };
+    if let Some((width, height)) = fixed_size {
+        window.resolution = WindowResolution::new(width, height);
+        window.resizable = false;
+        // A compositor that isn't showing the window never asks for a frame,
+        // and waiting on the display would then wait forever. `pace` keeps
+        // time instead.
+        window.present_mode = PresentMode::AutoNoVsync;
+    }
+
+    let mut app = App::new();
+    // Must be registered before `AssetPlugin` (part of `DefaultPlugins`).
+    app.register_asset_source(
+        AssetSourceId::Default,
+        AssetSourceBuilder::new(|| Box::new(EmbeddedDirReader::new(vec![gesso::assets::dir()]))),
+    );
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(window),
+        ..default()
+    }))
+    .add_plugins(GessoPlugins)
+    .add_plugins(EstatePlugin);
+    app
+}
+
+/// What starts out open.
+fn opened(graph: &Graph, open: &OpenArgs) -> Result<Opened> {
+    let mut opened = Opened::default();
+    if open.open_all {
+        opened.open_all(graph);
+    }
+    for path in &open.open {
+        match graph.node(path) {
+            None => bail!("--open {path}: there is nothing at that path"),
+            Some(node) if node.children.is_empty() => {
+                bail!("--open {path}: there is nothing inside it to show")
+            }
+            Some(_) => {
+                opened.open(graph, path);
+            }
+        }
+    }
+    Ok(opened)
+}
+
+/// Fail with something readable where opening a window would panic.
+fn require_display() -> Result<()> {
+    if cfg!(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "android")
+    )) && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("DISPLAY").is_none()
+    {
+        bail!(
+            "there is no display to open a window on (neither WAYLAND_DISPLAY nor DISPLAY is set)"
+        );
+    }
+    Ok(())
+}
+
+fn exit_code(exit: AppExit) -> ExitCode {
+    match exit {
+        AppExit::Success => ExitCode::SUCCESS,
+        AppExit::Error(code) => ExitCode::from(code.get()),
+    }
+}
+
+/// Changes to the directory the file is in, as they happen.
+#[derive(Resource)]
+struct FileWatch {
+    events: Mutex<Receiver<notify::Result<notify::Event>>>,
+    /// Kept only so the watch lasts as long as the app.
+    _watcher: notify::RecommendedWatcher,
+}
+
+/// Watch the file at `path` for changes.
+fn watch(path: &Path) -> Result<FileWatch> {
+    let (sender, events) = channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        // The app has gone if this fails, and so will this watcher shortly.
+        let _ = sender.send(event);
+    })
+    .map_err(|error| anyhow!("couldn't start watching for changes: {error}"))?;
+
+    // The directory rather than the file: an editor that saves by writing a
+    // new file over the old one would leave a watch on the old one behind.
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    watcher
+        .watch(directory, notify::RecursiveMode::NonRecursive)
+        .map_err(|error| anyhow!("couldn't watch {}: {error}", directory.display()))?;
+
+    Ok(FileWatch {
+        events: Mutex::new(events),
+        _watcher: watcher,
+    })
+}
+
+/// Read the file again shortly after it changes.
+fn reload_on_change(
+    time: Res<Time<Real>>,
+    source: Res<Source>,
+    watch: Res<FileWatch>,
+    mut graph: ResMut<EstateGraph>,
+    mut status: ResMut<Status>,
+    mut changed_at: Local<Option<f32>>,
+) {
+    let name = source.path.file_name();
+    let touched = watch
+        .events
+        .lock()
+        .unwrap()
+        .try_iter()
+        .filter_map(|event| event.ok())
+        .filter(|event| !event.kind.is_access())
+        .any(|event| event.paths.iter().any(|path| path.file_name() == name));
+    if touched {
+        *changed_at = Some(time.elapsed_secs());
+    }
+
+    let Some(at) = *changed_at else {
+        return;
+    };
+    if time.elapsed_secs() - at < RELOAD_DELAY_SECS {
+        return;
+    }
+    *changed_at = None;
+
+    let loaded = load(&source.path);
+    for problem in &loaded.problems {
+        eprintln!("{problem}");
+    }
+    // A file that no longer parses leaves the last good graph on screen.
+    if let Some(loaded_graph) = loaded.graph {
+        *graph = EstateGraph::new(loaded_graph);
+    }
+    status.0 = loaded.problems;
+}
+
+/// Show what is wrong with the file in the top-left corner, or nothing.
+fn show_status(
+    mut commands: Commands,
+    theme: Res<Theme>,
+    status: Res<Status>,
+    banner: Query<Entity, With<StatusBanner>>,
+) {
+    if !status.is_changed() {
+        return;
+    }
+    for entity in &banner {
+        commands.entity(entity).despawn();
+    }
+    if status.0.is_empty() {
+        return;
+    }
+
+    let lines: Vec<_> = status
+        .0
+        .iter()
+        .map(|problem| text(&theme, problem.clone(), theme.metrics.font_md, Role::Error))
+        .collect();
+    commands
+        .spawn((
+            StatusBanner,
+            GlobalZIndex(z::CHROME),
+            // What it covers is still the world's to click.
+            Pickable::IGNORE,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(theme.metrics.space_md),
+                top: Val::Px(theme.metrics.space_md),
+                max_width: Val::Percent(70.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(theme.metrics.space_xs),
+                padding: UiRect::all(Val::Px(theme.metrics.space_md)),
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(theme.color(Role::Panel)),
+            BorderColor::all(theme.color(Role::Error)),
+        ))
+        .with_children(|banner| {
+            for line in lines {
+                banner.spawn((line, Pickable::IGNORE));
+            }
+        });
+}
+
+/// Say how to get around, in the bottom-left corner.
+fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
+    commands.spawn((
+        GlobalZIndex(z::CHROME),
+        Pickable::IGNORE,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(theme.metrics.space_md),
+            bottom: Val::Px(theme.metrics.space_md),
+            ..default()
+        },
+        children![(
+            text(
+                &theme,
+                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view",
+                theme.metrics.font_sm,
+                Role::TextMuted,
+            ),
+            Pickable::IGNORE,
+        )],
+    ));
+}
+
+/// Hold `render` to the frame rate a display would, since it isn't waiting on
+/// one. The layout adds its forces up once a frame, so it settles differently
+/// (and worse) when frames come as fast as the machine can make them.
+fn pace(mut last_frame: Local<Option<Instant>>) {
+    if let Some(last) = *last_frame {
+        std::thread::sleep(FRAME.saturating_sub(last.elapsed()));
+    }
+    *last_frame = Some(Instant::now());
+}
+
+/// How taking the picture went, shared with the code waiting on the app.
+#[derive(Clone, Default)]
+struct Outcome(Arc<Mutex<Option<Result<(), String>>>>);
+
+/// The picture `render` is on its way to taking.
+#[derive(Resource)]
+struct Capture {
+    path: PathBuf,
+    stage: Stage,
+    outcome: Outcome,
+}
+
+enum Stage {
+    /// Waiting for the layout to stop moving.
+    Settling { still_since: Option<f32> },
+    /// The view has been fitted; waiting for the panels to follow.
+    Framed { at: f32 },
+    /// The picture has been asked for.
+    Requested { at: f32 },
+}
+
+/// Take `render`'s picture: wait for the layout to settle, fit the view to
+/// it, capture the window, and exit.
+#[allow(clippy::too_many_arguments)]
+fn capture(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    mut capture: ResMut<Capture>,
+    mut zoom: ResMut<ZoomLevel>,
+    mut exit: MessageWriter<AppExit>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut cameras: Query<(&mut Transform, &mut Projection), With<WorldView>>,
+    nodes: Query<(Entity, &Transform), (With<EstateNode>, Without<WorldView>)>,
+    unscaled: Query<(), With<NeedsScaling>>,
+    mut last_positions: Local<HashMap<Entity, Vec2>>,
+) {
+    let now = time.elapsed_secs();
+
+    match capture.stage {
+        Stage::Settling { still_since } => {
+            // How fast the fastest node is moving.
+            let delta = time.delta_secs().max(1e-4);
+            let mut fastest: f32 = 0.0;
+            let mut positions = HashMap::new();
+            for (entity, transform) in &nodes {
+                let position = transform.translation.truncate();
+                match last_positions.get(&entity) {
+                    Some(last) => fastest = fastest.max(last.distance(position) / delta),
+                    // New this frame, so it certainly isn't settled.
+                    None => fastest = f32::INFINITY,
+                }
+                positions.insert(entity, position);
+            }
+            *last_positions = positions;
+
+            let ready = !nodes.is_empty() && unscaled.is_empty() && fastest < STILL_SPEED;
+            let still_since = match (ready, still_since) {
+                (false, _) => None,
+                (true, None) => Some(now),
+                (true, since) => since,
+            };
+            capture.stage = Stage::Settling { still_since };
+
+            let settled = now >= SETTLE_MIN_SECS
+                && still_since.is_some_and(|since| now - since >= SETTLE_STILL_SECS);
+            if !settled && now < SETTLE_MAX_SECS {
+                return;
+            }
+
+            let window = windows
+                .single()
+                .map(|window| Vec2::new(window.width(), window.height()))
+                .unwrap_or(Vec2::new(RENDER_SIZE.0 as f32, RENDER_SIZE.1 as f32));
+            let fitted = fit_view(
+                nodes
+                    .iter()
+                    .map(|(_, transform)| transform.translation.truncate()),
+                window,
+                RENDER_SCALES,
+            );
+            if let (Some((center, scale)), Ok((mut transform, mut projection))) =
+                (fitted, cameras.single_mut())
+            {
+                transform.translation.x = center.x;
+                transform.translation.y = center.y;
+                if let Projection::Orthographic(ortho) = projection.as_mut() {
+                    ortho.scale = scale;
+                }
+                zoom.0 = scale;
+            }
+            capture.stage = Stage::Framed { at: now };
+        }
+        Stage::Framed { at } => {
+            if now - at < FRAMED_SECS {
+                return;
+            }
+            let path = capture.path.clone();
+            let outcome = capture.outcome.clone();
+            commands.spawn(Screenshot::primary_window()).observe(
+                move |captured: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| {
+                    let saved = captured
+                        .image
+                        .clone()
+                        .try_into_dynamic()
+                        .map_err(|error| error.to_string())
+                        .and_then(|image| {
+                            image
+                                .to_rgb8()
+                                .save(&path)
+                                .map_err(|error| error.to_string())
+                        });
+                    *outcome.0.lock().unwrap() = Some(saved);
+                    exit.write(AppExit::Success);
+                },
+            );
+            capture.stage = Stage::Requested { at: now };
+        }
+        Stage::Requested { at } => {
+            if now - at > CAPTURE_MAX_SECS {
+                *capture.outcome.0.lock().unwrap() =
+                    Some(Err("the renderer never returned the picture".to_string()));
+                exit.write(AppExit::error());
+            }
+        }
+    }
+}
