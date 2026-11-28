@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- Anything without an icon of its own: a plain hexagon. -->
+  <path d="M32 5 L56 18.5 L56 45.5 L32 59 L8 45.5 L8 18.5 Z" fill="#334155" stroke="#94a3b8" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32 17 L45 24.5 L45 39.5 L32 47 L19 39.5 L19 24.5 Z" fill="none" stroke="#cbd5e1" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="4" fill="#cbd5e1"/>
+</svg>

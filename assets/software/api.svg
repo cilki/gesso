@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A service someone else runs: a cloud, with a request going up and a
+       response coming back. -->
+
+  <!-- Cloud -->
+  <path d="M18 44 C9 44, 5 38, 5 32 C5 25, 11 21, 17 22 C19 14, 26 9, 34 10 C42 11, 47 17, 47 23 C54 23, 59 28, 59 34 C59 40, 54 44, 48 44 Z" fill="#0f766e" stroke="#134e4a" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Request up -->
+  <path d="M25 58 L25 34 M19 40 L25 33 L31 40" fill="none" stroke="#5eead4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Response down -->
+  <path d="M40 32 L40 56 M34 50 L40 57 L46 50" fill="none" stroke="#ccfbf1" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

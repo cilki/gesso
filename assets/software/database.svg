@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A database: the usual stack of three platters. -->
+
+  <!-- Body -->
+  <path d="M10 16 L10 48 C10 54, 20 58, 32 58 C44 58, 54 54, 54 48 L54 16 Z" fill="#0e7490" stroke="#164e63" stroke-width="2"/>
+
+  <!-- Platter edges -->
+  <path d="M10 27 C10 33, 20 37, 32 37 C44 37, 54 33, 54 27" fill="none" stroke="#67e8f9" stroke-width="2"/>
+  <path d="M10 38 C10 44, 20 48, 32 48 C44 48, 54 44, 54 38" fill="none" stroke="#67e8f9" stroke-width="2"/>
+
+  <!-- Top -->
+  <ellipse cx="32" cy="16" rx="22" ry="10" fill="#22d3ee" stroke="#164e63" stroke-width="2"/>
+</svg>

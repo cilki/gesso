@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A part of a codebase: a package, drawn as a box seen from above one
+       corner. -->
+
+  <!-- Top face -->
+  <path d="M32 6 L56 18 L32 30 L8 18 Z" fill="#a5b4fc" stroke="#312e81" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Left face -->
+  <path d="M8 18 L32 30 L32 58 L8 46 Z" fill="#6366f1" stroke="#312e81" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Right face -->
+  <path d="M56 18 L32 30 L32 58 L56 46 Z" fill="#4338ca" stroke="#312e81" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Tape across the top -->
+  <path d="M20 12 L44 24 L44 34" fill="none" stroke="#e0e7ff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

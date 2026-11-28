@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- An object storage bucket. -->
+
+  <!-- Body, narrowing toward the base -->
+  <path d="M8 16 L16 52 C16 56, 24 59, 32 59 C40 59, 48 56, 48 52 L56 16 Z" fill="#b45309" stroke="#78350f" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Band -->
+  <path d="M11 30 C14 35, 22 38, 32 38 C42 38, 50 35, 53 30" fill="none" stroke="#fcd34d" stroke-width="3"/>
+
+  <!-- Rim -->
+  <ellipse cx="32" cy="16" rx="24" ry="9" fill="#fbbf24" stroke="#78350f" stroke-width="2"/>
+  <ellipse cx="32" cy="16" rx="17" ry="5" fill="#78350f"/>
+</svg>
