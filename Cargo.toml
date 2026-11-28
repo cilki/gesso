@@ -1,0 +1,21 @@
+[package]
+description = "Visualize virtual systems as a 2D graph."
+edition = "2024"
+name = "gesso"
+version = "0.0.1"
+license = "Unlicense"
+
+[dependencies]
+bevy = { version = "0.20.1", features = [
+  "bevy_dev_tools",
+  "bevy_scene",
+  # `DiagnosticsOverlay` (the F3 overlay) moved behind this in 0.20
+  "render_dev_tools",
+] }
+bevy_rapier2d = "0.37.0"
+bevy_svg = { git = "https://github.com/Weasy666/bevy_svg", rev = "844cd956ea2ffd78020b87098e43c20dd7d59297", features = ["2d"] }
+bevy_ui_widgets = { version = "0.20.1" }
+image = "0.25.10"
+include_dir = { version = "0.7" }
+rand = "0.10.3"
+resvg = { version = "0.50.0" }
