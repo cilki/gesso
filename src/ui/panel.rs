@@ -128,7 +128,7 @@ pub fn spawn_floating_panel(
                 padding: UiRect::axes(Val::Px(theme.metrics.space_sm), Val::Px(0.0)),
                 ..default()
             },
-            children![text(theme, "✕", theme.metrics.font_md, Role::TextMuted)],
+            children![text(theme, "x", theme.metrics.font_md, Role::TextMuted)],
         ))
         .observe(move |_: On<Activate>, mut commands: Commands| {
             commands.trigger(PanelClosed { entity: root });

@@ -638,7 +638,7 @@ fn spawn_expanded(parts: CardParts, window_size: Vec2) -> SpawnedPanel {
                         }
                     },
                 );
-            right.spawn(header_button(theme, "✕")).observe(
+            right.spawn(header_button(theme, "x")).observe(
                 move |_: On<Activate>,
                       mut commands: Commands,
                       mut selection: ResMut<SelectionSet>| {
