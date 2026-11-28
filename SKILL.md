@@ -26,13 +26,16 @@ enough to take in at a glance.**
    (`Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`), the entry points,
    and the top-level directory layout. Then look for what the code talks to:
    configuration and environment variables (`DATABASE_URL`, `S3_BUCKET`,
-   `*_API_KEY`), client libraries in the dependencies (a Postgres driver, an
-   AWS SDK, a Stripe client), `docker-compose.yml`, Kubernetes manifests,
-   Terraform, CI workflows, and deployment scripts.
+   `*_API_KEY`), client libraries in the dependencies (a Postgres driver, a
+   Redis client, an AWS SDK, a Stripe client), `Dockerfile`s and
+   `docker-compose.yml`, Kubernetes manifests and Helm charts, Terraform, CI
+   workflows, reverse proxy configuration, and deployment scripts.
 2. **Write the top level.** One `Repository` for the codebase, and one entity
    for each thing outside it that it depends on or runs on: every database,
-   bucket, queue, external API, host and account. If the code uses an S3 bucket
-   for one feature, that bucket is in the picture. Link the repository to each.
+   cache, bucket, queue, external API, host, cluster and account, and the
+   pipeline and registry it is built and shipped through. If the code uses an
+   S3 bucket for one feature, that bucket is in the picture. Link the
+   repository to each.
 3. **Open up the repository.** List its main parts as `components`: the crates,
    packages, services or top-level modules. Aim for five to nine. If there are
    more, group them, and give the big ones `components` of their own.
@@ -162,81 +165,191 @@ What the reader sees of a link depends on what they have open:
 
 All of them take `id`, and optionally `name` and `description`.
 
-| Element      | For                                                         | Its own fields                             | Contains     |
-| ------------ | ----------------------------------------------------------- | ------------------------------------------ | ------------ |
-| `Repository` | A source code repository                                    | `url`                                      | `components` |
-| `Component`  | A part of a codebase: crate, package, service, module       | `path` (relative to the repository root)   | `components` |
-| `Database`   | A database                                                  | `engine` (`"PostgreSQL"`)                  |              |
-| `Bucket`     | An object storage bucket                                    | `provider` (`"AWS S3"`)                    |              |
-| `Queue`      | A message queue or topic                                    | `engine` (`"Kafka"`)                       |              |
-| `Api`        | A service someone else runs that the code calls             | `url`                                      |              |
-| `Host`       | A machine the code runs on or talks to                      | `os`, `class`, `address`                   | `services`   |
-| `Account`    | An account on some service                                  | `service` (its domain), `username`         |              |
-| `Generic`    | Anything else                                               | `kind` (a word or two), `icon`             | `children`   |
-| `Link`       | A relationship (not an entity: it has no `id`)              | `from`, `to`, `label`                      |              |
+The code and what it keeps its data in:
+
+| Element      | For                                                   | Its own fields                            | Contains     |
+| ------------ | ----------------------------------------------------- | ----------------------------------------- | ------------ |
+| `Repository` | A source code repository                              | `url`                                     | `components` |
+| `Component`  | A part of a codebase: crate, package, service, module | `path` (relative to the repository root)  | `components` |
+| `Database`   | A database                                            | `engine` (`"PostgreSQL"`)                 |              |
+| `Cache`      | A cache                                               | `engine` (`"Redis"`)                      |              |
+| `Bucket`     | An object storage bucket                              | `provider` (`"AWS S3"`)                   |              |
+| `Queue`      | A message queue or topic                              | `engine` (`"Kafka"`)                      |              |
+| `Api`        | A service someone else runs that the code calls       | `url`                                     |              |
+| `Function`   | A function a platform runs on demand (a Lambda)       | `runtime` (`"nodejs22"`), `provider`      |              |
+| `Vault`      | A store of secrets                                    | `engine` (`"HashiCorp Vault"`), `secrets` |              |
+
+How it is built and where it runs:
+
+| Element     | For                                            | Its own fields                                          | Contains             |
+| ----------- | ---------------------------------------------- | ------------------------------------------------------- | -------------------- |
+| `Pipeline`  | The CI/CD that builds, tests and deploys it    | `provider` (`"GitHub Actions"`), `url`                  |                      |
+| `Registry`  | Where builds are published: images or packages | `registry_kind`, `url`                                  |                      |
+| `Host`      | A machine the code runs on or talks to         | `os`, `class`, `address`                                | `services`, `guests` |
+| `Vm`        | A virtual machine a host runs                  | `os`, `address`, `vcpus`, `memory` (`"8 GiB"`)          | `services`, `guests` |
+| `Container` | A container a host runs                        | `image` (`"nextcloud:29"`)                              | `services`           |
+| `Cluster`   | A Kubernetes (or Nomad, Swarm) cluster         | `distribution` (`"k3s"`), `version`                     | `namespaces`         |
+| `Namespace` | A namespace of a cluster                       |                                                         | `workloads`          |
+| `Workload`  | Something a cluster runs                       | `workload_kind`, `image`, `replicas`, `schedule` (cron) |                      |
+
+The network around it, and the rest:
+
+| Element       | For                                                        | Its own fields                               | Contains   |
+| ------------- | ---------------------------------------------------------- | -------------------------------------------- | ---------- |
+| `Network`     | A LAN, VLAN, VPC, subnet or VPN                            | `cidr` (`"10.0.20.0/24"`), `vlan`, `gateway` |            |
+| `Proxy`       | A load balancer, reverse proxy or CDN in front of services | `proxy_kind`, `provider` (`"Caddy"`)         |            |
+| `Domain`      | A registered domain name                                   | `registrar`, `expires`                       | `records`  |
+| `Record`      | One DNS record of a domain                                 | `record_type`, `value`, `ttl` (seconds)      |            |
+| `Certificate` | A TLS certificate                                          | `issuer`, `subjects`, `expires`              |            |
+| `Account`     | An account on some service                                 | `service` (its domain), `username`           |            |
+| `Generic`     | Anything else                                              | `kind` (a word or two), `icon`               | `children` |
+| `Link`        | A relationship (not an entity: it has no `id`)             | `from`, `to`, `label`                        |            |
 
 Every field but `id` is optional and none of them is checked against anything,
 so leave out what doesn't apply: a `Component` that groups several files has no
-single `path`.
+single `path`. Dates (`expires`) and sizes (`memory`) are written as text, the
+way you'd say them.
 
-`Repository`, `Database`, `Bucket`, `Queue`, `Api`, `Host` and `Account` can
-only be written at the top level. A `Component` only goes inside a `Repository`
-or another `Component`, and a service only inside a `Host`. `Generic` goes at
-the top level or inside another `Generic`.
+Everything in the tables is written at the top level except what goes inside
+something:
 
-A host's `os` is one of `Unknown`, `Linux`, `Android`, `ArchLinux`, `NixOS`,
-`Suse`, `Windows`, `MacOS`, and its `class` is `Server` (the default),
-`Desktop` or `Mobile`. They pick its icon.
+- a `Component` inside a `Repository` or another `Component`;
+- a service inside a `Host`, a `Vm` or a `Container`, in its `services`;
+- a `Vm` or `Container` inside a `Host` or a `Vm`, in its `guests` (a VM that
+  runs Docker has containers of its own);
+- a `Namespace` inside a `Cluster`, and a `Workload` inside a `Namespace`;
+- a `Record` inside a `Domain`;
+- a `Generic` at the top level or inside another `Generic`.
+
+A host's guests sit at the same depth as its services, so a container on one
+host can link to a service on another: `hypervisor/photos` to `nas/nfs`.
+
+A `Network` doesn't contain its hosts. Link each host to the networks it is on
+(`label: "on"`), or leave networks out where there is only one.
+
+A host's or VM's `os` is one of `Unknown`, `Linux`, `Android`, `ArchLinux`,
+`NixOS`, `Suse`, `Windows`, `MacOS`, and a host's `class` is `Server` (the
+default), `Desktop` or `Mobile`. They pick a host's icon.
+
+A few fields take one of a fixed set of bare names, and the first is the
+default:
+
+| Field           | Of         | One of                                                     |
+| --------------- | ---------- | ---------------------------------------------------------- |
+| `proxy_kind`    | `Proxy`    | `LoadBalancer`, `ReverseProxy`, `Cdn`                      |
+| `registry_kind` | `Registry` | `Container` (images), `Package` (crates, npm, wheels)      |
+| `workload_kind` | `Workload` | `Deployment`, `StatefulSet`, `DaemonSet`, `Job`, `CronJob` |
+| `record_type`   | `Record`   | `A`, `Aaaa`, `Cname`, `Mx`, `Txt`, `Ns`, `Srv`, `Caa`      |
+
+A record's `id` is the name it is for (`www`, `@`). It has to be unique within
+the domain, so when a name has several records give the others a suffix:
+`@-mx`.
+
+A `Vault`'s `secrets` and a `Certificate`'s `subjects` are lists of names:
+`secrets: ["STRIPE_KEY"]`. Never write a secret's value into the file.
 
 A host's `services` are the protocols it speaks. Each takes an optional `port`
 (leave it out for the protocol's usual one), and a few have a field of their
 own:
 
-| Service   | Protocol                    | Usual port | Its own fields |
-| --------- | --------------------------- | ---------- | -------------- |
-| `Http`    | A web server or HTTP API    | 80, or 443 | `tls`          |
-| `Ssh`     | Remote shell                | 22         |                |
-| `Rdp`     | Windows remote desktop      | 3389       |                |
-| `Vnc`     | VNC remote desktop          | 5900       |                |
-| `Smb`     | Windows file sharing        | 445        | `shares`       |
-| `Nfs`     | NFS file sharing            | 2049       | `exports`      |
-| `Docker`  | A Docker daemon             | 2376       |                |
-| `Libvirt` | A libvirt daemon            | 16509      |                |
-| `Snmp`    | SNMP monitoring             | 161        |                |
-| `Ipmi`    | A management controller     | 623        |                |
-| `Rtsp`    | A video stream              | 554        |                |
-| `Onvif`   | A camera's control API      | 80         |                |
-| `Ups`     | A UPS (Network UPS Tools)   | 3493       |                |
-| `Wol`     | Wake-on-LAN                 | 9          | `mac`          |
+| Service     | Protocol                  | Usual port    | Its own fields                         |
+| ----------- | ------------------------- | ------------- | -------------------------------------- |
+| `Http`      | A web server or HTTP API  | 80, or 443    | `tls`                                  |
+| `Ssh`       | Remote shell              | 22            |                                        |
+| `Rdp`       | Windows remote desktop    | 3389          |                                        |
+| `Vnc`       | VNC remote desktop        | 5900          |                                        |
+| `Smb`       | Windows file sharing      | 445           | `shares`                               |
+| `Nfs`       | NFS file sharing          | 2049          | `exports`                              |
+| `Docker`    | A Docker daemon           | 2376          |                                        |
+| `Libvirt`   | A libvirt daemon          | 16509         |                                        |
+| `Snmp`      | SNMP monitoring           | 161           |                                        |
+| `Ipmi`      | A management controller   | 623           |                                        |
+| `Rtsp`      | A video stream            | 554           |                                        |
+| `Onvif`     | A camera's control API    | 80            |                                        |
+| `Ups`       | A UPS (Network UPS Tools) | 3493          |                                        |
+| `Wol`       | Wake-on-LAN               | 9             | `mac`                                  |
+| `Dns`       | A DNS server              | 53            | `zones`                                |
+| `Smtp`      | Sending and relaying mail | 25, or 465    | `tls`                                  |
+| `Imap`      | Reading mailboxes         | 143, or 993   | `tls`                                  |
+| `Mqtt`      | An MQTT broker            | 1883, or 8883 | `tls`, `topics`                        |
+| `Wireguard` | A WireGuard VPN endpoint  | 51820         | `peers`                                |
+| `Ldap`      | An LDAP directory         | 389, or 636   | `tls`, `base_dn` (`"dc=home,dc=arpa"`) |
+| `Ntp`       | A time server             | 123           |                                        |
+| `Postgres`  | A PostgreSQL server       | 5432          | `databases`                            |
+| `Redis`     | A Redis server            | 6379          |                                        |
 
-Use `Generic` when nothing else fits (a load balancer, a cron job, a person),
-and say what it is in `kind`:
+The second port is the one used with `tls: true`.
+
+`Postgres` and `Redis` are the servers as a host runs them. The data the code
+keeps is a top-level `Database` or `Cache` either way; draw the service too
+only when the host is in the picture, and link the two levels by their
+parents: `Link(from: "shop", to: "orders-db")` and
+`Link(from: "orders-db", to: "db-host")`.
+
+Here is the infrastructure side of an estate, from the code's point of view:
 
 ```ron
 Estate([
-    Generic(id: "cdn", name: "CDN", kind: "CDN", description: "Caches the static assets."),
-    Generic(
-        id: "cluster",
-        kind: "Kubernetes cluster",
-        children: [
-            Generic(id: "ingress", kind: "Ingress", icon: "protocol/http.svg"),
-            Generic(id: "jobs", kind: "CronJob"),
+    Repository(id: "shop", components: [Component(id: "api"), Component(id: "worker")]),
+    Pipeline(id: "ci", provider: "GitHub Actions", description: "Tests every push; deploys main."),
+    Registry(id: "images", url: "ghcr.io/example", description: "The API and worker images."),
+    Cluster(
+        id: "prod",
+        distribution: "EKS",
+        namespaces: [
+            Namespace(id: "shop", workloads: [
+                Workload(id: "api", image: "ghcr.io/example/api", replicas: 3),
+                Workload(id: "worker", image: "ghcr.io/example/worker"),
+                Workload(id: "cleanup", workload_kind: CronJob, schedule: "0 3 * * *"),
+            ]),
         ],
     ),
-    Link(from: "cdn", to: "cluster", label: "fetches from"),
-    Link(from: "cluster/ingress", to: "cluster/jobs"),
+    Cache(id: "sessions", engine: "Redis", description: "Login sessions, so the API is stateless."),
+    Proxy(id: "edge", proxy_kind: Cdn, provider: "Cloudflare", description: "Caches the storefront."),
+    Domain(id: "example.com", registrar: "Namecheap", records: [
+        Record(id: "@", record_type: A, value: "203.0.113.10"),
+        Record(id: "www", record_type: Cname, value: "example.com"),
+    ]),
+    Certificate(id: "tls", issuer: "Let's Encrypt", subjects: ["example.com", "*.example.com"]),
+    Vault(id: "secrets", engine: "AWS Secrets Manager", secrets: ["STRIPE_KEY", "DATABASE_URL"]),
+    Generic(id: "oncall", kind: "Rota", description: "Whoever is paged when the API is down."),
+
+    Link(from: "shop", to: "ci", label: "built by"),
+    Link(from: "ci", to: "images", label: "pushes to"),
+    Link(from: "prod", to: "images", label: "pulls from"),
+    Link(from: "shop", to: "prod", label: "deployed to"),
+    Link(from: "shop", to: "sessions", label: "api stores in"),
+    Link(from: "shop", to: "secrets", label: "reads"),
+    Link(from: "edge", to: "prod", label: "fetches from"),
+    Link(from: "example.com", to: "edge", label: "points at"),
+    Link(from: "edge", to: "tls", label: "serves"),
+    Link(from: "oncall", to: "prod", label: "watches"),
+
+    // A workload is the code it runs, deployed: link it to that component one
+    // level down by its parents, as above, and between workloads here.
+    Link(from: "prod/shop/worker", to: "prod/shop/api", label: "calls"),
 ])
 ```
+
+Use `Generic` when nothing else fits (a person, a rota, a spreadsheet someone
+updates by hand) and say what it is in `kind`, as `oncall` does above.
 
 `icon` is the path of one of gesso's built-in icons. Leave it out for a plain
 hexagon. The paths are:
 
 - `protocol/http.svg`, and likewise for every other service in the table
-  above, in lower case
+  above, in lower case (`protocol/wireguard.svg`)
 - `software/repository.svg`, `software/component.svg`,
-  `software/database.svg`, `software/bucket.svg`, `software/queue.svg`,
-  `software/api.svg`
+  `software/database.svg`, `software/cache.svg`, `software/bucket.svg`,
+  `software/queue.svg`, `software/api.svg`, `software/function.svg`,
+  `software/pipeline.svg`, `software/registry.svg`
 - `device/server.svg`, `device/desktop.svg`, `device/mobile.svg`
+- `guest/vm.svg`, `guest/container.svg`
+- `orchestration/cluster.svg`, `orchestration/namespace.svg`,
+  `orchestration/workload.svg`, `orchestration/job.svg`
+- `network/network.svg`, `network/domain.svg`, `network/record.svg`,
+  `network/load-balancer.svg`, `network/reverse-proxy.svg`, `network/cdn.svg`
+- `security/certificate.svg`, `security/vault.svg`
 - `account/account.svg`
 
 ### Syntax
@@ -263,10 +376,20 @@ The file is [RON](https://github.com/ron-rs/ron). What you need to know:
   draw the ones the job is about as `Generic` entities with a `kind` like
   `CLI tool`, and skip the incidental ones. The same goes for a directory or
   file it keeps its state in.
-- **When the top level outgrows ten, fold the minor things together.** CI,
-  package registries and helper tools can share one `Generic` with a `Generic`
-  child for each. Keep what the system can't run without (its database, its
-  queue) as nodes of their own.
+- **When the top level outgrows ten, fold the minor things together.** Helper
+  tools can share one `Generic` with a `Generic` child for each, and the
+  `Pipeline` and `Registry` can become a sentence in the repository's
+  `description`. Keep what the system can't run without (its database, its
+  queue, the cluster it runs on) as nodes of their own.
+- **Draw the network when the code is about it.** A `Network`, `Domain`,
+  `Certificate` or `Proxy` belongs in the picture when the repository
+  configures it (an infrastructure repository, a reverse proxy's config, DNS
+  in Terraform) or the code can't be understood without it. An application
+  that is merely served behind a load balancer someone else runs doesn't need
+  one.
+- **A cluster's workloads follow what is deployed.** Give each `Namespace` the
+  `Workload`s the manifests define, not one per component: two components
+  shipped in one image are one workload.
 - **One of several is one node.** If the code works with any one of GitHub,
   GitLab or Gitea, draw a `Generic` for "the code forge" with a child for each,
   and say in its `description` that only one is used at a time. The same goes
@@ -340,7 +463,6 @@ If `gesso` isn't installed, build it from a checkout of its repository with
 - `gesso check` reports no problems.
 - Every external system the code talks to is at the top level, linked from the
   repository.
-- No level has more than about nine entities.
 - Every entity has a `description` that says what it is for.
 - Every link has a label of three words or fewer, or is obvious without one.
 - You looked at a render of the top level and of the opened repository, and

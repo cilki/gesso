@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A virtual machine: a server inside a dashed outline, which is the
+       machine it only appears to be. -->
+
+  <!-- The virtual boundary -->
+  <rect x="5" y="5" width="54" height="54" rx="8" fill="#2e1065" stroke="#a78bfa" stroke-width="2.5" stroke-dasharray="6 4"/>
+
+  <!-- Rack units -->
+  <rect x="14" y="16" width="36" height="13" rx="2" fill="#7c3aed" stroke="#4c1d95" stroke-width="2"/>
+  <rect x="14" y="35" width="36" height="13" rx="2" fill="#7c3aed" stroke="#4c1d95" stroke-width="2"/>
+
+  <!-- Drive bays -->
+  <rect x="19" y="20.5" width="16" height="4" rx="1" fill="#ddd6fe"/>
+  <rect x="19" y="39.5" width="16" height="4" rx="1" fill="#ddd6fe"/>
+
+  <!-- Status LEDs -->
+  <circle cx="43" cy="22.5" r="2.5" fill="#34d399"/>
+  <circle cx="43" cy="41.5" r="2.5" fill="#34d399"/>
+</svg>

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A container: a shipping container seen from the side, doors on the
+       right. -->
+
+  <!-- Body -->
+  <rect x="6" y="16" width="52" height="34" rx="2" fill="#a21caf" stroke="#4a044e" stroke-width="2"/>
+
+  <!-- Corrugations -->
+  <path d="M13 22 L13 44 M21 22 L21 44 M29 22 L29 44 M37 22 L37 44" fill="none" stroke="#f0abfc" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Doors -->
+  <rect x="43" y="20" width="12" height="26" fill="#701a75" stroke="#4a044e" stroke-width="1.5"/>
+  <path d="M49 20 L49 46" fill="none" stroke="#4a044e" stroke-width="1.5"/>
+  <path d="M46.5 28 L46.5 38 M51.5 28 L51.5 38" fill="none" stroke="#f5d0fe" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Rails -->
+  <rect x="4" y="12" width="56" height="5" rx="1" fill="#f0abfc" stroke="#4a044e" stroke-width="1.5"/>
+  <rect x="4" y="49" width="56" height="5" rx="1" fill="#f0abfc" stroke="#4a044e" stroke-width="1.5"/>
+</svg>

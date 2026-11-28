@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A cluster: machines joined into one thing that schedules work. -->
+
+  <rect x="5" y="5" width="54" height="54" rx="12" fill="#172554" stroke="#3b82f6" stroke-width="2"/>
+
+  <!-- Joined to one another, and to the control plane in the middle -->
+  <path d="M32 17 L17 43 L47 43 Z" fill="none" stroke="#60a5fa" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M32 34 L32 17 M32 34 L17 43 M32 34 L47 43" fill="none" stroke="#60a5fa" stroke-width="2"/>
+  <circle cx="32" cy="34" r="4.5" fill="#bfdbfe"/>
+
+  <!-- Machines -->
+  <circle cx="32" cy="17" r="8" fill="#2563eb" stroke="#bfdbfe" stroke-width="2"/>
+  <circle cx="17" cy="43" r="8" fill="#2563eb" stroke="#bfdbfe" stroke-width="2"/>
+  <circle cx="47" cy="43" r="8" fill="#2563eb" stroke="#bfdbfe" stroke-width="2"/>
+</svg>

@@ -1,0 +1,142 @@
+// A small online shop as its operators see it: the code, how it is built and
+// shipped, the cluster it runs on, and what sits in front of it.
+//
+//     gesso examples/estates/saas.ron --open prod
+Estate([
+    Repository(
+        id: "shop",
+        description: "The storefront, its API, and the worker that fulfils orders.",
+        url: "https://github.com/example/shop",
+        components: [
+            Component(id: "web", name: "storefront", description: "The pages customers shop on.", path: "web"),
+            Component(id: "api", description: "The HTTP API the storefront and the mobile app call.", path: "crates/api"),
+            Component(id: "worker", description: "Fulfils paid orders and sends receipts.", path: "crates/worker"),
+            Component(id: "store", name: "storage layer", description: "The only code that talks to the database.", path: "crates/store"),
+            Component(id: "thumbnails", description: "The function that resizes product photos.", path: "functions/thumbnails"),
+        ],
+    ),
+    Pipeline(
+        id: "ci",
+        description: "Tests every push, builds the images, and rolls main out to the cluster.",
+        provider: "GitHub Actions",
+        url: "https://github.com/example/shop/actions",
+    ),
+    Registry(
+        id: "images",
+        description: "The storefront, API and worker images.",
+        url: "ghcr.io/example",
+    ),
+    Cluster(
+        id: "prod",
+        name: "Production",
+        description: "Where everything but the thumbnails runs.",
+        distribution: "EKS",
+        version: "1.31",
+        namespaces: [
+            Namespace(
+                id: "ingress",
+                description: "What takes requests from the CDN and routes them to the shop.",
+                workloads: [
+                    Workload(id: "nginx", name: "ingress-nginx", workload_kind: DaemonSet, image: "registry.k8s.io/ingress-nginx/controller:v1.11"),
+                ],
+            ),
+            Namespace(
+                id: "shop",
+                description: "The shop itself.",
+                workloads: [
+                    Workload(id: "web", name: "storefront", image: "ghcr.io/example/web:2.3", replicas: 2),
+                    Workload(id: "api", image: "ghcr.io/example/api:2.3", replicas: 3),
+                    Workload(id: "worker", image: "ghcr.io/example/worker:2.3"),
+                    Workload(
+                        id: "cleanup",
+                        description: "Deletes carts nobody has touched in a month.",
+                        workload_kind: CronJob,
+                        image: "ghcr.io/example/worker:2.3",
+                        schedule: "0 3 * * *",
+                    ),
+                ],
+            ),
+            Namespace(
+                id: "monitoring",
+                description: "Metrics and the dashboards over them.",
+                workloads: [
+                    Workload(id: "prometheus", workload_kind: StatefulSet, image: "prom/prometheus:v2.54"),
+                    Workload(id: "grafana", image: "grafana/grafana:11"),
+                ],
+            ),
+        ],
+    ),
+    Database(id: "orders-db", name: "Orders database", description: "Orders, customers and the catalogue.", engine: "PostgreSQL"),
+    Cache(id: "sessions", description: "Login sessions and carts, so the API keeps no state of its own.", engine: "Redis"),
+    Bucket(id: "photos", description: "Product photos, as uploaded and resized.", provider: "AWS S3"),
+    Function(
+        id: "thumbnails",
+        description: "Resizes each product photo as it lands in the bucket.",
+        runtime: "nodejs22",
+        provider: "AWS Lambda",
+    ),
+    Vault(
+        id: "secrets",
+        description: "Everything the workloads need to sign in to something.",
+        engine: "AWS Secrets Manager",
+        secrets: ["DATABASE_URL", "STRIPE_KEY", "SMTP_PASSWORD"],
+    ),
+    Proxy(
+        id: "edge",
+        name: "CDN",
+        description: "Caches the storefront and the photos, and keeps the rest off the cluster.",
+        proxy_kind: Cdn,
+        provider: "Cloudflare",
+    ),
+    Domain(
+        id: "example.com",
+        registrar: "Cloudflare",
+        expires: "2027-06-30",
+        records: [
+            Record(id: "@", record_type: A, value: "198.51.100.20"),
+            Record(id: "www", record_type: Cname, value: "example.com"),
+            Record(id: "@-mx", name: "@ (mail)", record_type: Mx, value: "10 mx.mailprovider.net"),
+            Record(id: "@-caa", name: "@ (CAA)", record_type: Caa, value: "0 issue \"letsencrypt.org\""),
+        ],
+    ),
+    Certificate(
+        id: "tls",
+        name: "Edge certificate",
+        description: "The certificate the CDN serves; renewed by Cloudflare.",
+        issuer: "Let's Encrypt",
+        subjects: ["example.com", "*.example.com"],
+        expires: "2027-01-15",
+    ),
+
+    // The top level: the code, and everything it is built with, runs on and
+    // depends on.
+    Link(from: "shop", to: "ci", label: "built by"),
+    Link(from: "ci", to: "images", label: "pushes to"),
+    Link(from: "ci", to: "prod", label: "deploys to"),
+    Link(from: "prod", to: "images", label: "pulls from"),
+    Link(from: "prod", to: "orders-db", label: "reads and writes"),
+    Link(from: "prod", to: "sessions", label: "keeps sessions in"),
+    Link(from: "prod", to: "secrets", label: "reads"),
+    Link(from: "prod", to: "photos", label: "uploads to"),
+    Link(from: "thumbnails", to: "photos", label: "resizes"),
+    Link(from: "shop", to: "thumbnails", label: "deploys"),
+    Link(from: "edge", to: "prod", label: "fetches from"),
+    Link(from: "edge", to: "photos", label: "serves"),
+    Link(from: "edge", to: "tls", label: "presents"),
+    Link(from: "example.com", to: "edge", label: "points at"),
+
+    // Inside the repository.
+    Link(from: "shop/web", to: "shop/api", label: "calls"),
+    Link(from: "shop/api", to: "shop/store", label: "queries through"),
+    Link(from: "shop/worker", to: "shop/store", label: "queries through"),
+
+    // Inside the cluster.
+    Link(from: "prod/ingress", to: "prod/shop", label: "routes to"),
+    Link(from: "prod/monitoring", to: "prod/shop", label: "scrapes"),
+    Link(from: "prod/monitoring", to: "prod/ingress", label: "scrapes"),
+    Link(from: "prod/ingress/nginx", to: "prod/shop/web", label: "routes to"),
+    Link(from: "prod/ingress/nginx", to: "prod/shop/api", label: "routes to"),
+    Link(from: "prod/shop/web", to: "prod/shop/api", label: "calls"),
+    Link(from: "prod/monitoring/prometheus", to: "prod/shop/api", label: "scrapes"),
+    Link(from: "prod/monitoring/grafana", to: "prod/monitoring/prometheus", label: "queries"),
+])

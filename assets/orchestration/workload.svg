@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A workload kept running: copies stacked behind one another, the front
+       one running. -->
+
+  <rect x="22" y="6" width="34" height="34" rx="6" fill="#1d4ed8" stroke="#172554" stroke-width="2"/>
+  <rect x="15" y="14" width="34" height="34" rx="6" fill="#2563eb" stroke="#172554" stroke-width="2"/>
+  <rect x="8" y="22" width="34" height="34" rx="6" fill="#60a5fa" stroke="#172554" stroke-width="2"/>
+
+  <!-- Running -->
+  <path d="M20 30 L33 39 L20 48 Z" fill="#eff6ff" stroke="#172554" stroke-width="1.5" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A Redis server: kept in memory, so a memory chip, with a bolt for its
+       speed. -->
+
+  <!-- Pins -->
+  <path d="M21 4 L21 12 M32 4 L32 12 M43 4 L43 12 M21 52 L21 60 M32 52 L32 60 M43 52 L43 60 M4 21 L12 21 M4 32 L12 32 M4 43 L12 43 M52 21 L60 21 M52 32 L60 32 M52 43 L60 43" fill="none" stroke="#fca5a5" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Package -->
+  <rect x="12" y="12" width="40" height="40" rx="4" fill="#991b1b" stroke="#450a0a" stroke-width="2"/>
+
+  <!-- Die -->
+  <rect x="21" y="21" width="22" height="22" rx="2" fill="#ef4444" stroke="#fecaca" stroke-width="2"/>
+  <path d="M34 24 L26.5 33.5 L31.5 33.5 L29.5 40 L37.5 30.5 L32.5 30.5 Z" fill="#fef2f2" stroke-linejoin="round"/>
+</svg>

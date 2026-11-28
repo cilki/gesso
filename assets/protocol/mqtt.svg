@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- MQTT: a broker, with messages going out to subscribers either side. -->
+
+  <!-- Messages -->
+  <path d="M42 22 A14 14 0 0 1 42 42 M48 15 A23 23 0 0 1 48 49" fill="none" stroke="#a855f7" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M22 22 A14 14 0 0 0 22 42 M16 15 A23 23 0 0 0 16 49" fill="none" stroke="#a855f7" stroke-width="3.5" stroke-linecap="round"/>
+
+  <!-- Broker -->
+  <circle cx="32" cy="32" r="7" fill="#e9d5ff" stroke="#3b0764" stroke-width="2"/>
+</svg>

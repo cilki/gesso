@@ -94,6 +94,9 @@ mod test_lsp {
             ("Element", "Link", "from"),
             ("Service", "Http", "tls"),
             ("Service", "Ssh", "port"),
+            ("Element", "Cluster", "namespaces"),
+            ("Guest", "Vm", "guests"),
+            ("Guest", "Container", "image"),
         ] {
             let info = analyzer.get_type_info(enumeration).unwrap();
             let TypeKind::Enum(variants) = &info.kind else {

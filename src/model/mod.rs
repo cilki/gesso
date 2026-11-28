@@ -29,15 +29,26 @@ use std::fmt;
 
 pub mod account;
 pub mod generic;
+pub mod guest;
 pub mod host;
+pub mod network;
+pub mod orchestration;
+pub mod security;
 pub mod service;
 pub mod software;
 
 pub use account::Account;
 pub use generic::Generic;
+pub use guest::{Container, Guest, Vm};
 pub use host::{DeviceClass, Host, Os};
+pub use network::{Domain, Network, Proxy, ProxyKind, Record, RecordType};
+pub use orchestration::{Cluster, Namespace, Workload, WorkloadKind};
+pub use security::{Certificate, Vault};
 pub use service::Service;
-pub use software::{Api, Bucket, Component, Database, Queue, Repository};
+pub use software::{
+    Api, Bucket, Cache, Component, Database, Function, Pipeline, Queue, Registry, RegistryKind,
+    Repository,
+};
 
 /// A virtual estate: every element gesso draws, in one flat list.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +71,26 @@ pub enum Element {
     Queue(Queue),
     /// A service reached over the network that this estate doesn't run.
     Api(Api),
+    /// A cache, like Redis or Memcached.
+    Cache(Cache),
+    /// A registry of container images or packages.
+    Registry(Registry),
+    /// A function run on demand by a platform, like a Lambda.
+    Function(Function),
+    /// A CI/CD pipeline.
+    Pipeline(Pipeline),
+    /// A network: a LAN, a VLAN, a VPC, a subnet.
+    Network(Network),
+    /// A registered domain name and its DNS records.
+    Domain(Domain),
+    /// A load balancer, a reverse proxy or a CDN.
+    Proxy(Proxy),
+    /// A TLS certificate.
+    Certificate(Certificate),
+    /// A store of secrets.
+    Vault(Vault),
+    /// A cluster that schedules workloads, like Kubernetes.
+    Cluster(Cluster),
     /// Anything there is no dedicated type for yet.
     Generic(Generic),
     /// A relationship between two entities at the same depth.
@@ -77,6 +108,16 @@ impl Element {
             Element::Bucket(entity) => Some(entity),
             Element::Queue(entity) => Some(entity),
             Element::Api(entity) => Some(entity),
+            Element::Cache(entity) => Some(entity),
+            Element::Registry(entity) => Some(entity),
+            Element::Function(entity) => Some(entity),
+            Element::Pipeline(entity) => Some(entity),
+            Element::Network(entity) => Some(entity),
+            Element::Domain(entity) => Some(entity),
+            Element::Proxy(entity) => Some(entity),
+            Element::Certificate(entity) => Some(entity),
+            Element::Vault(entity) => Some(entity),
+            Element::Cluster(entity) => Some(entity),
             Element::Generic(entity) => Some(entity),
             Element::Link(_) => None,
         }
@@ -390,6 +431,100 @@ Estate([
         assert!(
             Estate::from_ron(r#"Estate([Host(id: "web", services: [Http(tsl: true)])])"#).is_err()
         );
+    }
+
+    /// One of every kind, and every variant that picks a different icon.
+    const EVERY_KIND: &str = r#"Estate([
+        Host(id: "h", os: NixOS, services: [
+            Http(), Ssh(), Rdp(), Vnc(), Smb(), Nfs(), Docker(), Libvirt(), Snmp(), Ipmi(),
+            Rtsp(), Onvif(), Ups(), Wol(), Dns(), Smtp(), Imap(), Mqtt(), Wireguard(), Ldap(),
+            Ntp(), Postgres(), Redis(),
+        ], guests: [
+            Vm(id: "vm", guests: [Container(id: "inner")]),
+            Container(id: "c", services: [Http()]),
+        ]),
+        Account(id: "account"),
+        Repository(id: "repo", components: [Component(id: "component")]),
+        Database(id: "database"),
+        Bucket(id: "bucket"),
+        Queue(id: "queue"),
+        Api(id: "api"),
+        Cache(id: "cache"),
+        Registry(id: "registry"),
+        Function(id: "function"),
+        Pipeline(id: "pipeline"),
+        Network(id: "network"),
+        Domain(id: "domain", records: [Record(id: "@", record_type: Mx)]),
+        Proxy(id: "lb"),
+        Proxy(id: "rp", proxy_kind: ReverseProxy),
+        Proxy(id: "cdn", proxy_kind: Cdn),
+        Certificate(id: "certificate"),
+        Vault(id: "vault"),
+        Cluster(id: "cluster", namespaces: [Namespace(id: "ns", workloads: [
+            Workload(id: "deployment"),
+            Workload(id: "cron", workload_kind: CronJob),
+        ])]),
+        Generic(id: "generic"),
+    ])"#;
+
+    #[test]
+    fn every_kind_is_drawn_with_an_icon_gesso_has() {
+        let (graph, problems) = crate::graph::Graph::build(&Estate::from_ron(EVERY_KIND).unwrap());
+        assert_eq!(problems, Vec::new());
+        let missing: Vec<&str> = graph
+            .nodes
+            .iter()
+            .filter(|node| crate::assets::dir().get_file(&node.icon).is_none())
+            .map(|node| node.icon.as_str())
+            .collect();
+        assert!(missing.is_empty(), "no such icons: {missing:?}");
+    }
+
+    #[test]
+    fn a_host_holds_its_services_then_its_guests() {
+        let (graph, _) = crate::graph::Graph::build(
+            &Estate::from_ron(
+                r#"Estate([Host(id: "hv", services: [Ssh()], guests: [
+                    Vm(id: "nas", services: [Smb()], guests: [Container(id: "photos", services: [Http()])]),
+                ])])"#,
+            )
+            .unwrap(),
+        );
+        let paths: Vec<(&str, usize)> = graph
+            .nodes
+            .iter()
+            .map(|node| (node.path.as_str(), node.depth))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("hv", 0),
+                ("hv/ssh", 1),
+                ("hv/nas", 1),
+                ("hv/nas/smb", 2),
+                ("hv/nas/photos", 2),
+                ("hv/nas/photos/http", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kind_with_variants_says_which_it_is() {
+        let (graph, _) = crate::graph::Graph::build(&Estate::from_ron(EVERY_KIND).unwrap());
+        let kind = |path: &str| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.path == path)
+                .unwrap()
+                .kind
+                .clone()
+        };
+        assert_eq!(kind("lb"), "Load balancer");
+        assert_eq!(kind("cdn"), "CDN");
+        assert_eq!(kind("domain/@"), "MX record");
+        assert_eq!(kind("cluster/ns/cron"), "CronJob");
+        assert_eq!(kind("registry"), "Container registry");
     }
 
     #[test]

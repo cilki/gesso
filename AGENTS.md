@@ -114,12 +114,12 @@ has to be enough on its own: an agent following it has not read this file.
 
 # Working on it
 
-gesso builds on its own, with the native libraries from Sandpolis's nix shell:
+gesso builds on its own, with the native libraries from its nix shell:
 
 ```sh
-nix-shell ../sandpolis/shell.nix --run 'cargo test'
-nix-shell ../sandpolis/shell.nix --run 'cargo run -- examples/estates/homelab.ron'
-nix-shell ../sandpolis/shell.nix --run 'cargo run --example basic'
+nix-shell shell.nix --run 'cargo test'
+nix-shell shell.nix --run 'cargo run -- examples/estates/homelab.ron'
+nix-shell shell.nix --run 'cargo run --example basic'
 ```
 
 `gesso check` runs without the shell; anything that opens a window needs it.
@@ -132,7 +132,7 @@ nix-shell ../sandpolis/shell.nix --run 'cargo run --example basic'
   looks, render an example and look at it:
 
   ```sh
-  nix-shell ../sandpolis/shell.nix --run \
+  nix-shell shell.nix --run \
     'cargo run -- render examples/estates/gesso.ron --open-all --screenshot /tmp/gesso.png'
   ```
 

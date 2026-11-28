@@ -1,12 +1,14 @@
 //! Hosts: the machines of an estate.
 
+use super::guest::Guest;
 use super::service::Service;
 use super::{Entity, common_fields, detail};
 use serde::{Deserialize, Serialize};
 
 /// A machine: a server, a workstation, a phone.
 ///
-/// Opening a host shows the services it runs.
+/// Opening a host shows the services it runs and its guests: the virtual
+/// machines and containers it runs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
@@ -31,6 +33,9 @@ pub struct Host {
     /// The services this host runs, one per protocol it speaks.
     #[serde(default)]
     pub services: Vec<Service>,
+    /// The virtual machines and containers this host runs.
+    #[serde(default)]
+    pub guests: Vec<Guest>,
 }
 
 /// An operating system.
@@ -128,7 +133,11 @@ impl Entity for Host {
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.services.iter().map(Service::entity).collect()
+        self.services
+            .iter()
+            .map(Service::entity)
+            .chain(self.guests.iter().map(Guest::entity))
+            .collect()
     }
 }
 

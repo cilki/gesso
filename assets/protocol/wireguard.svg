@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- WireGuard: a locked tunnel between two peers. -->
+
+  <!-- Tunnel -->
+  <rect x="8" y="25" width="48" height="14" rx="7" fill="#450a0a" stroke="#b91c1c" stroke-width="2"/>
+
+  <!-- Peers -->
+  <circle cx="8" cy="32" r="6" fill="#fca5a5" stroke="#7f1d1d" stroke-width="2"/>
+  <circle cx="56" cy="32" r="6" fill="#fca5a5" stroke="#7f1d1d" stroke-width="2"/>
+
+  <!-- Lock -->
+  <path d="M27 27 L27 21 C27 14.5, 37 14.5, 37 21 L37 27" fill="none" stroke="#fecaca" stroke-width="3"/>
+  <rect x="23" y="26" width="18" height="15" rx="2" fill="#ef4444" stroke="#7f1d1d" stroke-width="2"/>
+  <circle cx="32" cy="32" r="2.2" fill="#7f1d1d"/>
+  <path d="M32 33 L32 37" fill="none" stroke="#7f1d1d" stroke-width="2" stroke-linecap="round"/>
+</svg>

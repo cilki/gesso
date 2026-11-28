@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A PostgreSQL server: a database with a connection plugged into it. -->
+
+  <!-- Body -->
+  <path d="M6 14 L6 46 C6 52, 16 56, 26 56 C36 56, 46 52, 46 46 L46 14 Z" fill="#336791" stroke="#1e3a5f" stroke-width="2"/>
+  <path d="M6 30 C6 36, 16 40, 26 40 C36 40, 46 36, 46 30" fill="none" stroke="#93c5fd" stroke-width="2"/>
+  <ellipse cx="26" cy="14" rx="20" ry="8" fill="#60a5fa" stroke="#1e3a5f" stroke-width="2"/>
+
+  <!-- Connection -->
+  <path d="M46 44 C54 44, 55 38, 55 28" fill="none" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/>
+  <rect x="50" y="19" width="10" height="9" rx="1.5" fill="#e2e8f0" stroke="#1e3a5f" stroke-width="2"/>
+  <path d="M53 19 L53 14 M57 19 L57 14" fill="none" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round"/>
+</svg>

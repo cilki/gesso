@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A cache: a small store, with a bolt for how quick it is. -->
+
+  <!-- Store -->
+  <path d="M8 22 L8 48 C8 53, 16 56, 26 56 C36 56, 44 53, 44 48 L44 22 Z" fill="#be185d" stroke="#500724" stroke-width="2"/>
+  <path d="M8 35 C8 40, 16 43, 26 43 C36 43, 44 40, 44 35" fill="none" stroke="#f9a8d4" stroke-width="2"/>
+  <ellipse cx="26" cy="22" rx="18" ry="7" fill="#f472b6" stroke="#500724" stroke-width="2"/>
+
+  <!-- Bolt -->
+  <path d="M45 4 L32 30 L41 30 L35 56 L58 22 L47 22 L54 4 Z" fill="#fde68a" stroke="#78350f" stroke-width="2" stroke-linejoin="round"/>
+</svg>

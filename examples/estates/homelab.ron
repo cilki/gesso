@@ -1,5 +1,5 @@
-// A small home network: a few machines, what each one serves, and who talks
-// to whom.
+// A small home network: a few machines, what each one serves and runs, and
+// who talks to whom.
 //
 //     gesso examples/estates/homelab.ron
 Estate([
@@ -29,6 +29,52 @@ Estate([
             Docker(),
             Ipmi(description: "Out-of-band management, for when it won't boot."),
             Wol(mac: "3c:ec:ef:12:34:56"),
+        ],
+        guests: [
+            Vm(
+                id: "media",
+                name: "Media server",
+                description: "Streams the media library to the TV and the phones.",
+                os: NixOS,
+                vcpus: 4,
+                memory: "8 GiB",
+                services: [Http(name: "Jellyfin", port: 8096), Ssh()],
+            ),
+            Vm(
+                id: "assistant",
+                name: "Home Assistant",
+                description: "Runs the automations, and the broker the sensors report to.",
+                os: Linux,
+                vcpus: 2,
+                memory: "4 GiB",
+                services: [Http(port: 8123), Mqtt(topics: ["sensors/#", "lights/#"])],
+            ),
+            Container(
+                id: "pihole",
+                name: "Pi-hole",
+                description: "Answers DNS for the house, and blocks ads while it's at it.",
+                image: "pihole/pihole:2024.07",
+                services: [Dns(zones: ["home.arpa"]), Http(name: "Admin page", port: 8080)],
+            ),
+            Container(
+                id: "caddy",
+                name: "Caddy",
+                description: "Publishes the photo library and the media server under the domain.",
+                image: "caddy:2",
+                services: [Http(tls: true)],
+            ),
+        ],
+    ),
+    Host(
+        id: "router",
+        name: "Router",
+        description: "Routes between the LAN, the IoT VLAN and the internet, and lets the laptop and phone in from outside.",
+        os: Linux,
+        address: "192.168.1.1",
+        services: [
+            Wireguard(peers: ["laptop", "phone"]),
+            Http(name: "Admin page", tls: true),
+            Ntp(),
         ],
     ),
     Host(
@@ -77,11 +123,31 @@ Estate([
         ],
     ),
 
-    Account(
-        id: "registrar",
-        name: "Domain registrar",
-        description: "Owns the domain the photo library is published under.",
-        service: "namecheap.com",
+    Network(
+        id: "iot",
+        name: "IoT VLAN",
+        description: "The camera and the smart devices, kept off the LAN.",
+        cidr: "192.168.20.0/24",
+        vlan: 20,
+        gateway: "192.168.20.1",
+    ),
+    Domain(
+        id: "example.net",
+        description: "What the photo library and the media server are published under.",
+        registrar: "Namecheap",
+        expires: "2027-03-01",
+        records: [
+            Record(id: "home", record_type: A, value: "203.0.113.7", ttl: 300),
+            Record(id: "photos", record_type: Cname, value: "home.example.net"),
+            Record(id: "media", record_type: Cname, value: "home.example.net"),
+        ],
+    ),
+    Certificate(
+        id: "tls",
+        name: "Wildcard certificate",
+        description: "Renewed by Caddy every two months.",
+        issuer: "Let's Encrypt",
+        subjects: ["example.net", "*.example.net"],
     ),
     Account(
         id: "offsite",
@@ -97,15 +163,27 @@ Estate([
     Link(from: "nas", to: "camera", label: "records"),
     Link(from: "laptop", to: "hypervisor", label: "administers"),
     Link(from: "nas", to: "offsite", label: "backs up to"),
-    Link(from: "nas", to: "registrar", label: "published under"),
+    Link(from: "example.net", to: "router", label: "points at"),
+    Link(from: "hypervisor", to: "tls", label: "serves"),
+    Link(from: "router", to: "switch"),
+    Link(from: "router", to: "iot", label: "routes"),
+    Link(from: "camera", to: "iot", label: "on"),
     Link(from: "switch", to: "nas"),
     Link(from: "switch", to: "hypervisor"),
     Link(from: "switch", to: "workstation"),
     Link(from: "switch", to: "camera"),
 
-    // Between what the machines serve: open two of them to see these.
+    // Between what the machines serve and run: open two of them to see these.
     Link(from: "laptop/ssh", to: "hypervisor/ssh", label: "jumps through"),
     Link(from: "hypervisor/docker", to: "nas/nfs", label: "volumes"),
     Link(from: "hypervisor/libvirt", to: "nas/nfs", label: "disk images"),
     Link(from: "nas/smb", to: "camera/rtsp", label: "recordings"),
+    Link(from: "hypervisor/caddy", to: "nas/photos", label: "proxies"),
+    Link(from: "hypervisor/caddy", to: "hypervisor/media", label: "proxies"),
+    Link(from: "hypervisor/media", to: "nas/nfs", label: "reads media"),
+    Link(from: "hypervisor/assistant", to: "camera/onvif", label: "watches"),
+    Link(from: "router/wireguard", to: "hypervisor/pihole", label: "resolves with"),
+
+    // Inside the VMs and containers.
+    Link(from: "hypervisor/caddy/http", to: "hypervisor/media/http", label: "proxies"),
 ])

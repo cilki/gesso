@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A domain name: a globe. -->
+
+  <circle cx="32" cy="32" r="26" fill="#065f46" stroke="#022c22" stroke-width="2"/>
+
+  <!-- Meridians -->
+  <ellipse cx="32" cy="32" rx="11" ry="26" fill="none" stroke="#6ee7b7" stroke-width="2.5"/>
+  <path d="M32 6 L32 58" fill="none" stroke="#6ee7b7" stroke-width="2.5"/>
+
+  <!-- Parallels -->
+  <path d="M9.5 19 L54.5 19 M6 32 L58 32 M9.5 45 L54.5 45" fill="none" stroke="#6ee7b7" stroke-width="2.5"/>
+
+  <!-- Rim, over the lines' ends -->
+  <circle cx="32" cy="32" r="26" fill="none" stroke="#a7f3d0" stroke-width="2.5"/>
+</svg>

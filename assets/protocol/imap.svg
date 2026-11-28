@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- IMAP: a letter kept in a mailbox tray. -->
+
+  <!-- Envelope, dropping in -->
+  <rect x="16" y="6" width="32" height="24" rx="3" fill="#e0f2fe" stroke="#075985" stroke-width="2"/>
+  <path d="M17 8 L32 20 L47 8" fill="none" stroke="#075985" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Tray -->
+  <path d="M6 36 L17 36 L21 45 L43 45 L47 36 L58 36 L58 56 L6 56 Z" fill="#0369a1" stroke="#082f49" stroke-width="2" stroke-linejoin="round"/>
+</svg>

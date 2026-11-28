@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A certificate: a document with a ribboned seal. -->
+
+  <!-- Document -->
+  <rect x="6" y="8" width="50" height="38" rx="3" fill="#fef2f2" stroke="#7f1d1d" stroke-width="2"/>
+  <path d="M13 17 L49 17 M13 25 L41 25 M13 33 L29 33" fill="none" stroke="#fca5a5" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Ribbons -->
+  <path d="M37 44 L34 59 L39 55.5 L42 60 L43 46 Z" fill="#b91c1c" stroke="#7f1d1d" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M49 44 L52 59 L47 55.5 L44 60 L43 46 Z" fill="#b91c1c" stroke="#7f1d1d" stroke-width="1.5" stroke-linejoin="round"/>
+
+  <!-- Seal -->
+  <circle cx="43" cy="40" r="9" fill="#dc2626" stroke="#7f1d1d" stroke-width="2"/>
+  <circle cx="43" cy="40" r="5" fill="none" stroke="#fecaca" stroke-width="1.5"/>
+</svg>

@@ -39,6 +39,24 @@ pub enum Service {
     Ups(Ups),
     /// Wake-on-LAN.
     Wol(Wol),
+    /// A DNS server: a resolver, or the authority for some zones.
+    Dns(Dns),
+    /// A mail server accepting mail over SMTP.
+    Smtp(Smtp),
+    /// A mailbox server reached over IMAP.
+    Imap(Imap),
+    /// An MQTT broker.
+    Mqtt(Mqtt),
+    /// A WireGuard VPN endpoint.
+    Wireguard(Wireguard),
+    /// An LDAP directory.
+    Ldap(Ldap),
+    /// An NTP time server.
+    Ntp(Ntp),
+    /// A PostgreSQL server.
+    Postgres(Postgres),
+    /// A Redis server.
+    Redis(Redis),
 }
 
 impl Service {
@@ -59,6 +77,15 @@ impl Service {
             Service::Onvif(service) => service,
             Service::Ups(service) => service,
             Service::Wol(service) => service,
+            Service::Dns(service) => service,
+            Service::Smtp(service) => service,
+            Service::Imap(service) => service,
+            Service::Mqtt(service) => service,
+            Service::Wireguard(service) => service,
+            Service::Ldap(service) => service,
+            Service::Ntp(service) => service,
+            Service::Postgres(service) => service,
+            Service::Redis(service) => service,
         }
     }
 }
@@ -133,8 +160,13 @@ protocol!(
     "HTTP",
     "http",
     |service| if service.tls { 443 } else { 80 },
-    |service, rows| rows.push(("TLS", if service.tls { "yes" } else { "no" }.to_string()))
+    |service, rows| tls(rows, service.tls)
 );
+
+/// Pushes the row saying whether a service speaks TLS.
+fn tls(rows: &mut Vec<(&'static str, String)>, tls: bool) {
+    rows.push(("TLS", if tls { "yes" } else { "no" }.to_string()));
+}
 
 /// Remote shell access.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -417,6 +449,264 @@ protocol!(Wol, "Wake-on-LAN", "wol", |_| 9, |service, rows| detail(
     &service.mac
 ));
 
+/// A DNS server: a resolver, or the authority for some zones.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns {
+    /// Names this service in link paths. Defaults to `dns`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what this server answers for.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 53.
+    #[serde(default)]
+    pub port: u16,
+    /// The zones it is the authority for, like `home.arpa`. Empty for a
+    /// resolver that only forwards.
+    #[serde(default)]
+    pub zones: Vec<String>,
+}
+
+protocol!(Dns, "DNS", "dns", |_| 53, |service, rows| detail(
+    rows,
+    "Zones",
+    &service.zones.join(", ")
+));
+
+/// A mail server accepting mail over SMTP.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smtp {
+    /// Names this service in link paths. Defaults to `smtp`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about whose mail goes through here.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 25, or 465 with `tls`.
+    #[serde(default)]
+    pub port: u16,
+    /// Whether connections start out encrypted (SMTPS), rather than
+    /// upgrading with STARTTLS or not at all.
+    #[serde(default)]
+    pub tls: bool,
+}
+
+protocol!(
+    Smtp,
+    "SMTP",
+    "smtp",
+    |service| if service.tls { 465 } else { 25 },
+    |service, rows| tls(rows, service.tls)
+);
+
+/// A mailbox server reached over IMAP.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Imap {
+    /// Names this service in link paths. Defaults to `imap`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about whose mailboxes these are.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 143, or 993 with `tls`.
+    #[serde(default)]
+    pub port: u16,
+    /// Whether connections start out encrypted (IMAPS).
+    #[serde(default)]
+    pub tls: bool,
+}
+
+protocol!(
+    Imap,
+    "IMAP",
+    "imap",
+    |service| if service.tls { 993 } else { 143 },
+    |service, rows| tls(rows, service.tls)
+);
+
+/// An MQTT broker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mqtt {
+    /// Names this service in link paths. Defaults to `mqtt`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what publishes and subscribes here.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 1883, or 8883 with `tls`.
+    #[serde(default)]
+    pub port: u16,
+    /// Whether it is served over TLS.
+    #[serde(default)]
+    pub tls: bool,
+    /// The topics worth knowing about, like `sensors/#`.
+    #[serde(default)]
+    pub topics: Vec<String>,
+}
+
+protocol!(
+    Mqtt,
+    "MQTT",
+    "mqtt",
+    |service| if service.tls { 8883 } else { 1883 },
+    |service, rows| {
+        tls(rows, service.tls);
+        detail(rows, "Topics", &service.topics.join(", "));
+    }
+);
+
+/// A WireGuard VPN endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wireguard {
+    /// Names this service in link paths. Defaults to `wireguard`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about who connects through this tunnel.
+    #[serde(default)]
+    pub description: String,
+    /// The UDP port it listens on. Defaults to 51820.
+    #[serde(default)]
+    pub port: u16,
+    /// The peers it accepts, by name.
+    #[serde(default)]
+    pub peers: Vec<String>,
+}
+
+protocol!(
+    Wireguard,
+    "WireGuard",
+    "wireguard",
+    |_| 51820,
+    |service, rows| detail(rows, "Peers", &service.peers.join(", "))
+);
+
+/// An LDAP directory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ldap {
+    /// Names this service in link paths. Defaults to `ldap`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about who signs in against this directory.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 389, or 636 with `tls`.
+    #[serde(default)]
+    pub port: u16,
+    /// Whether connections start out encrypted (LDAPS).
+    #[serde(default)]
+    pub tls: bool,
+    /// The base of the directory tree, like `dc=home,dc=arpa`.
+    #[serde(default)]
+    pub base_dn: String,
+}
+
+protocol!(
+    Ldap,
+    "LDAP",
+    "ldap",
+    |service| if service.tls { 636 } else { 389 },
+    |service, rows| {
+        tls(rows, service.tls);
+        detail(rows, "Base DN", &service.base_dn);
+    }
+);
+
+/// An NTP time server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ntp {
+    /// Names this service in link paths. Defaults to `ntp`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about who keeps time by this server.
+    #[serde(default)]
+    pub description: String,
+    /// The UDP port it listens on. Defaults to 123.
+    #[serde(default)]
+    pub port: u16,
+}
+
+protocol!(Ntp, "NTP", "ntp", |_| 123, |_, _| {});
+
+/// A PostgreSQL server.
+///
+/// This is the server as a host runs it. A database the code uses, wherever
+/// it runs, is a top-level `Database`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Postgres {
+    /// Names this service in link paths. Defaults to `postgres`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what is kept here.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 5432.
+    #[serde(default)]
+    pub port: u16,
+    /// The databases it holds, by name.
+    #[serde(default)]
+    pub databases: Vec<String>,
+}
+
+protocol!(
+    Postgres,
+    "PostgreSQL",
+    "postgres",
+    |_| 5432,
+    |service, rows| detail(rows, "Databases", &service.databases.join(", "))
+);
+
+/// A Redis server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redis {
+    /// Names this service in link paths. Defaults to `redis`.
+    #[serde(default)]
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what is cached or queued here.
+    #[serde(default)]
+    pub description: String,
+    /// The port it listens on. Defaults to 6379.
+    #[serde(default)]
+    pub port: u16,
+}
+
+protocol!(Redis, "Redis", "redis", |_| 6379, |_, _| {});
+
 #[cfg(test)]
 mod test_service {
     use super::*;
@@ -433,6 +723,41 @@ mod test_service {
             .effective_port(),
             443
         );
+    }
+
+    #[test]
+    fn tls_moves_a_service_to_its_protocols_secure_port() {
+        let secure = |port: u16, tls_port: u16, service: fn(bool) -> u16| {
+            assert_eq!((service(false), service(true)), (port, tls_port));
+        };
+        secure(25, 465, |tls| {
+            Smtp {
+                tls,
+                ..Default::default()
+            }
+            .effective_port()
+        });
+        secure(143, 993, |tls| {
+            Imap {
+                tls,
+                ..Default::default()
+            }
+            .effective_port()
+        });
+        secure(1883, 8883, |tls| {
+            Mqtt {
+                tls,
+                ..Default::default()
+            }
+            .effective_port()
+        });
+        secure(389, 636, |tls| {
+            Ldap {
+                tls,
+                ..Default::default()
+            }
+            .effective_port()
+        });
     }
 
     #[test]

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A reverse proxy: a gate that ends TLS and routes each request its own
+       way. -->
+
+  <!-- Incoming -->
+  <path d="M4 32 L18 32" fill="none" stroke="#86efac" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Routed onward, two different ways -->
+  <path d="M34 24 L42 24 C50 24, 48 14, 54 14 M34 40 L42 40 C50 40, 48 50, 54 50" fill="none" stroke="#86efac" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="55" cy="14" r="5" fill="#bbf7d0" stroke="#14532d" stroke-width="2"/>
+  <circle cx="55" cy="50" r="5" fill="#bbf7d0" stroke="#14532d" stroke-width="2"/>
+
+  <!-- The gate -->
+  <rect x="18" y="10" width="16" height="44" rx="4" fill="#166534" stroke="#14532d" stroke-width="2"/>
+
+  <!-- Its lock -->
+  <path d="M22.5 31 L22.5 27 C22.5 22.5, 29.5 22.5, 29.5 27 L29.5 31" fill="none" stroke="#bbf7d0" stroke-width="2.5"/>
+  <rect x="20.5" y="30" width="11" height="10" rx="1.5" fill="#bbf7d0"/>
+</svg>

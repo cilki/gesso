@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A workload that runs to completion: a finished task, and the clock it
+       may run on. -->
+
+  <rect x="6" y="8" width="42" height="42" rx="7" fill="#2563eb" stroke="#172554" stroke-width="2"/>
+
+  <!-- Done -->
+  <path d="M14 27 L21 34 L34 20" fill="none" stroke="#bfdbfe" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Clock -->
+  <circle cx="44" cy="44" r="14" fill="#eff6ff" stroke="#172554" stroke-width="2.5"/>
+  <path d="M44 35 L44 44 L51 48" fill="none" stroke="#1e3a8a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

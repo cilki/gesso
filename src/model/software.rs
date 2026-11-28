@@ -239,3 +239,171 @@ impl Entity for Api {
         rows
     }
 }
+
+/// A cache: something that keeps copies of data so they are quicker to get
+/// again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cache {
+    /// Names this cache in link paths. Unique among the top-level elements.
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what is cached in it.
+    #[serde(default)]
+    pub description: String,
+    /// The caching software, like `Redis` or `Memcached`.
+    #[serde(default)]
+    pub engine: String,
+}
+
+impl Entity for Cache {
+    common_fields!();
+
+    fn kind(&self) -> String {
+        "Cache".to_string()
+    }
+
+    fn icon(&self) -> String {
+        "software/cache.svg".to_string()
+    }
+
+    fn details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        detail(&mut rows, "Engine", &self.engine);
+        rows
+    }
+}
+
+/// A registry that builds are published to and pulled from: container images
+/// or packages.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    /// Names this registry in link paths. Unique among the top-level elements.
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what is published to it.
+    #[serde(default)]
+    pub description: String,
+    /// What it holds. Defaults to `Container`.
+    #[serde(default)]
+    pub registry_kind: RegistryKind,
+    /// Where the registry is reached, like `ghcr.io/example`.
+    #[serde(default)]
+    pub url: String,
+}
+
+/// What a [`Registry`] holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegistryKind {
+    /// Container images.
+    #[default]
+    Container,
+    /// Language packages: crates, npm packages, wheels.
+    Package,
+}
+
+impl Entity for Registry {
+    common_fields!();
+
+    fn kind(&self) -> String {
+        match self.registry_kind {
+            RegistryKind::Container => "Container registry",
+            RegistryKind::Package => "Package registry",
+        }
+        .to_string()
+    }
+
+    fn icon(&self) -> String {
+        "software/registry.svg".to_string()
+    }
+
+    fn details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        detail(&mut rows, "URL", &self.url);
+        rows
+    }
+}
+
+/// A function run on demand by a platform: a Lambda, a Cloud Run service, a
+/// Cloudflare Worker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Function {
+    /// Names this function in link paths. Unique among the top-level elements.
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what it does and what sets it off.
+    #[serde(default)]
+    pub description: String,
+    /// The language runtime, like `nodejs22` or `python3.13`.
+    #[serde(default)]
+    pub runtime: String,
+    /// The platform it runs on, like `AWS Lambda`.
+    #[serde(default)]
+    pub provider: String,
+}
+
+impl Entity for Function {
+    common_fields!();
+
+    fn kind(&self) -> String {
+        "Function".to_string()
+    }
+
+    fn icon(&self) -> String {
+        "software/function.svg".to_string()
+    }
+
+    fn details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        detail(&mut rows, "Runtime", &self.runtime);
+        detail(&mut rows, "Provider", &self.provider);
+        rows
+    }
+}
+
+/// A CI/CD pipeline: what builds, tests and deploys the code.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pipeline {
+    /// Names this pipeline in link paths. Unique among the top-level elements.
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what it runs, and when.
+    #[serde(default)]
+    pub description: String,
+    /// What runs it, like `GitHub Actions` or `Woodpecker`.
+    #[serde(default)]
+    pub provider: String,
+    /// Where its runs are shown.
+    #[serde(default)]
+    pub url: String,
+}
+
+impl Entity for Pipeline {
+    common_fields!();
+
+    fn kind(&self) -> String {
+        "Pipeline".to_string()
+    }
+
+    fn icon(&self) -> String {
+        "software/pipeline.svg".to_string()
+    }
+
+    fn details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        detail(&mut rows, "Provider", &self.provider);
+        detail(&mut rows, "URL", &self.url);
+        rows
+    }
+}
