@@ -108,6 +108,7 @@ macro_rules! protocol {
 
 /// A web server or an HTTP API.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Http {
     /// Names this service in link paths. Defaults to `http`; needed when a
     /// host has more than one.
@@ -137,6 +138,7 @@ protocol!(
 
 /// Remote shell access.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ssh {
     /// Names this service in link paths. Defaults to `ssh`.
     #[serde(default)]
@@ -156,6 +158,7 @@ protocol!(Ssh, "SSH", "ssh", |_| 22, |_, _| {});
 
 /// Windows remote desktop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rdp {
     /// Names this service in link paths. Defaults to `rdp`.
     #[serde(default)]
@@ -175,6 +178,7 @@ protocol!(Rdp, "RDP", "rdp", |_| 3389, |_, _| {});
 
 /// VNC remote desktop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Vnc {
     /// Names this service in link paths. Defaults to `vnc`.
     #[serde(default)]
@@ -194,6 +198,7 @@ protocol!(Vnc, "VNC", "vnc", |_| 5900, |_, _| {});
 
 /// Windows file sharing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Smb {
     /// Names this service in link paths. Defaults to `smb`.
     #[serde(default)]
@@ -220,6 +225,7 @@ protocol!(Smb, "SMB", "smb", |_| 445, |service, rows| detail(
 
 /// NFS file sharing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Nfs {
     /// Names this service in link paths. Defaults to `nfs`.
     #[serde(default)]
@@ -246,6 +252,7 @@ protocol!(Nfs, "NFS", "nfs", |_| 2049, |service, rows| detail(
 
 /// A Docker daemon's API.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Docker {
     /// Names this service in link paths. Defaults to `docker`.
     #[serde(default)]
@@ -265,6 +272,7 @@ protocol!(Docker, "Docker", "docker", |_| 2376, |_, _| {});
 
 /// A libvirt daemon managing virtual machines.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Libvirt {
     /// Names this service in link paths. Defaults to `libvirt`.
     #[serde(default)]
@@ -284,6 +292,7 @@ protocol!(Libvirt, "libvirt", "libvirt", |_| 16509, |_, _| {});
 
 /// SNMP monitoring.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snmp {
     /// Names this service in link paths. Defaults to `snmp`.
     #[serde(default)]
@@ -303,6 +312,7 @@ protocol!(Snmp, "SNMP", "snmp", |_| 161, |_, _| {});
 
 /// A baseboard management controller.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ipmi {
     /// Names this service in link paths. Defaults to `ipmi`.
     #[serde(default)]
@@ -322,6 +332,7 @@ protocol!(Ipmi, "IPMI", "ipmi", |_| 623, |_, _| {});
 
 /// A video stream, usually a camera's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rtsp {
     /// Names this service in link paths. Defaults to `rtsp`.
     #[serde(default)]
@@ -341,6 +352,7 @@ protocol!(Rtsp, "RTSP", "rtsp", |_| 554, |_, _| {});
 
 /// An ONVIF camera's control interface.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Onvif {
     /// Names this service in link paths. Defaults to `onvif`.
     #[serde(default)]
@@ -360,6 +372,7 @@ protocol!(Onvif, "ONVIF", "onvif", |_| 80, |_, _| {});
 
 /// A UPS monitored over Network UPS Tools.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ups {
     /// Names this service in link paths. Defaults to `ups`.
     #[serde(default)]
@@ -379,6 +392,7 @@ protocol!(Ups, "UPS", "ups", |_| 3493, |_, _| {});
 
 /// Wake-on-LAN.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Wol {
     /// Names this service in link paths. Defaults to `wol`.
     #[serde(default)]

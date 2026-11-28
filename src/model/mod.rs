@@ -88,6 +88,7 @@ impl Element {
 /// Both ends must be at the same depth: a host links to a host, a service to a
 /// service (on the same host or another one), never a host to a service.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Link {
     /// Path of the entity the link starts at, like `web` or `web/http`.
     pub from: String,
@@ -377,6 +378,18 @@ Estate([
         assert_eq!(element_lines("Estate([])"), Vec::<usize>::new());
         assert_eq!(element_lines("Estate([\n])"), Vec::<usize>::new());
         assert_eq!(element_lines(""), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_misspelt_field_is_an_error_rather_than_ignored() {
+        let error =
+            Estate::from_ron(r#"Estate([Host(id: "web", adress: "10.0.0.1")])"#).unwrap_err();
+        assert!(error.message.contains("adress"), "{}", error.message);
+
+        // Inside a nested entity too.
+        assert!(
+            Estate::from_ron(r#"Estate([Host(id: "web", services: [Http(tsl: true)])])"#).is_err()
+        );
     }
 
     #[test]

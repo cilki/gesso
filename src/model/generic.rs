@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Opening a generic entity shows its children.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Generic {
     /// Names this entity in link paths. Unique among its siblings.
     pub id: String,

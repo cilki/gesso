@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Opening a host shows the services it runs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Host {
     /// Names this host in link paths. Unique among the top-level elements.
     pub id: String,

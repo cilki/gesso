@@ -77,9 +77,13 @@ ids, links to nothing, links across depths).
   are what a user reads on hover.
 - Elements are newtype variants of real structs (`Element::Host(Host)`). The
   loader always enables RON's `unwrap_variant_newtypes`, so a file writes
-  `Host(id: "web")` and needs no header.
+  `Host(id: "web")` and needs no header. roniker can't be told an extension is
+  on by default, so `build.rs` rewrites the index instead: each such variant is
+  given its struct's fields, which is how a file sees it.
 - Fields default to empty rather than being `Option`s, so a file never writes
   `Some(...)`.
+- Every struct is `deny_unknown_fields`. Without it a misspelt field is
+  silently dropped, and the file "works" with part of it ignored.
 - Adding a kind: the struct (with `impl Entity`), its `Element` or `Service`
   variant, an icon in `assets/`, and a row in `SKILL.md`. Tests fail until the
   skill mentions every field and variant.
@@ -137,13 +141,9 @@ nix-shell ../sandpolis/shell.nix --run 'cargo run --example basic'
 
 # Known gaps
 
-- **The LSP flags `Ssh()`.** roniker reads a newtype variant written with
-  nothing in its parentheses as missing its one value
-  (`expected 1 element for variant 'Ssh', got 0`), though RON accepts it under
-  `unwrap_variant_newtypes` and so does gesso. Writing any field
-  (`Ssh(port: 22)`) quiets it. It also accepts `Ssh(Ssh())`, which gesso
-  rejects, because it can't be told the extension is on by default. Both are
-  roniker's to fix.
+- **The LSP accepts `Ssh(Ssh())`**, which gesso rejects. roniker reads a
+  variant's fields written either by name or by position, and can't be told
+  that only one of those is RON here. Nothing completes to that spelling.
 - **The LSP only knows the types.** Clashing ids and bad links are reported by
   `gesso check` and the viewer's banner, not in the editor; roniker has no hook
   for an application's own diagnostics.

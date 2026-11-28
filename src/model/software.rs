@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Opening a repository shows its components.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Repository {
     /// Names this repository in link paths. Unique among the top-level
     /// elements.
@@ -55,6 +56,7 @@ impl Entity for Repository {
 ///
 /// Opening a component shows the components it is made of in turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Component {
     /// Names this component in link paths. Unique among its siblings.
     pub id: String,
@@ -99,6 +101,7 @@ impl Entity for Component {
 
 /// A database.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Database {
     /// Names this database in link paths. Unique among the top-level elements.
     pub id: String,
@@ -133,6 +136,7 @@ impl Entity for Database {
 
 /// An object storage bucket.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bucket {
     /// Names this bucket in link paths. Unique among the top-level elements.
     pub id: String,
@@ -167,6 +171,7 @@ impl Entity for Bucket {
 
 /// A message queue or topic.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Queue {
     /// Names this queue in link paths. Unique among the top-level elements.
     pub id: String,
@@ -202,6 +207,7 @@ impl Entity for Queue {
 /// A service reached over the network that this estate doesn't run: a payment
 /// provider, a mail service, another team's API.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Api {
     /// Names this API in link paths. Unique among the top-level elements.
     pub id: String,

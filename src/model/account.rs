@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// An account on some service.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Account {
     /// Names this account in link paths. Unique among the top-level elements.
     pub id: String,

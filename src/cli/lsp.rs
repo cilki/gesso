@@ -81,6 +81,31 @@ mod test_lsp {
         }
     }
 
+    /// A variant that wraps a struct is indexed with that struct's fields,
+    /// which is how a file writes it. Indexed as written in Rust, with one
+    /// unnamed field, the server flags `Ssh()` and accepts `Ssh(Ssh())`.
+    #[test]
+    fn a_variant_is_indexed_the_way_a_file_writes_it() {
+        use roniker::TypeKind;
+
+        let analyzer = analyzer().unwrap();
+        for (enumeration, variant, field) in [
+            ("Element", "Host", "services"),
+            ("Element", "Link", "from"),
+            ("Service", "Http", "tls"),
+            ("Service", "Ssh", "port"),
+        ] {
+            let info = analyzer.get_type_info(enumeration).unwrap();
+            let TypeKind::Enum(variants) = &info.kind else {
+                panic!("{enumeration} is not an enum");
+            };
+            let variant = variants.iter().find(|v| v.name == variant).unwrap();
+            let names: Vec<&str> = variant.fields.iter().map(|f| f.name.as_str()).collect();
+            assert!(names.contains(&field), "{names:?}");
+            assert!(!names.contains(&"0"), "{names:?}");
+        }
+    }
+
     /// The skill documents the model by hand. Everything a file can write has
     /// to be in it, or an agent following it won't know the model grew.
     #[test]
