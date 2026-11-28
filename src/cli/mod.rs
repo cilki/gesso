@@ -22,18 +22,19 @@ pub struct Loaded {
 /// Problems are prefixed with the file's path, and with the line and column
 /// where there is one to give, in the form compilers use.
 pub fn load(path: &Path) -> Loaded {
-    let file = path.display();
+    match std::fs::read_to_string(path) {
+        Ok(text) => check(&path.display().to_string(), &text),
+        Err(error) => Loaded {
+            graph: None,
+            problems: vec![format!("{}: {error}", path.display())],
+        },
+    }
+}
 
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) => {
-            return Loaded {
-                graph: None,
-                problems: vec![format!("{file}: {error}")],
-            };
-        }
-    };
-    let estate = match Estate::from_ron(&text) {
+/// Check the text of an estate file. `file` is what its problems are prefixed
+/// with.
+pub fn check(file: &str, text: &str) -> Loaded {
+    let estate = match Estate::from_ron(text) {
         Ok(estate) => estate,
         Err(error) => {
             return Loaded {
@@ -130,6 +131,42 @@ mod test_load {
         );
         // Still drawn, just without the icon.
         assert_eq!(loaded.graph.unwrap().nodes.len(), 2);
+    }
+
+    /// The `ron` code blocks of a Markdown document.
+    fn ron_blocks(markdown: &str) -> Vec<&str> {
+        markdown
+            .split("```ron\n")
+            .skip(1)
+            .filter_map(|rest| rest.split("```").next())
+            .collect()
+    }
+
+    /// The skill teaches by example, so its examples have to be ones gesso
+    /// accepts.
+    #[test]
+    fn the_skill_examples_are_clean() {
+        let skill = include_str!("../../SKILL.md");
+        let blocks = ron_blocks(skill);
+        assert!(blocks.len() >= 2, "expected the skill to have examples");
+        for (index, block) in blocks.into_iter().enumerate() {
+            let loaded = check(&format!("SKILL.md example {}", index + 1), block);
+            assert_eq!(loaded.problems, Vec::<String>::new());
+            assert!(!loaded.graph.unwrap().nodes.is_empty());
+        }
+    }
+
+    /// So do the examples in the model's own documentation.
+    #[test]
+    fn the_model_documentation_example_is_clean() {
+        let blocks = ron_blocks(include_str!("../model/mod.rs"));
+        assert_eq!(blocks.len(), 1);
+        // Strip the doc comment markers the block is written behind.
+        let text: String = blocks[0]
+            .lines()
+            .map(|line| line.trim_start_matches("//!").to_string() + "\n")
+            .collect();
+        assert_eq!(check("model", &text).problems, Vec::<String>::new());
     }
 
     /// Every estate shipped as an example has to be one gesso accepts.

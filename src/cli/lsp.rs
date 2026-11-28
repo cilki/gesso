@@ -80,4 +80,32 @@ mod test_lsp {
             assert!(analyzer.has_type(name), "{name} is missing from the index");
         }
     }
+
+    /// The skill documents the model by hand. Everything a file can write has
+    /// to be in it, or an agent following it won't know the model grew.
+    #[test]
+    fn the_skill_covers_the_whole_model() {
+        use roniker::TypeKind;
+
+        let skill = include_str!("../../SKILL.md");
+        let mentions = |name: &str| skill.contains(&format!("`{name}`"));
+
+        let analyzer = analyzer().unwrap();
+        let mut missing = Vec::new();
+        for info in analyzer.get_all_types() {
+            let type_name = info.name.rsplit("::").next().unwrap();
+            let names: Vec<&str> = match &info.kind {
+                TypeKind::Struct(fields) => fields.iter().map(|f| f.name.as_str()).collect(),
+                TypeKind::Enum(variants) => variants.iter().map(|v| v.name.as_str()).collect(),
+            };
+            for name in names {
+                // A tuple struct's fields are numbered, not named.
+                if name.parse::<usize>().is_err() && !mentions(name) {
+                    missing.push(format!("{type_name}::{name}"));
+                }
+            }
+        }
+        missing.sort();
+        assert!(missing.is_empty(), "SKILL.md doesn't mention: {missing:#?}");
+    }
 }

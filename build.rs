@@ -39,6 +39,9 @@ fn index_model() {
             .unwrap_or_else(|error| panic!("{} doesn't parse: {error}", file.display()));
     }
 
+    // Defined alongside the model, but nothing a file can write.
+    analyzer.remove_type("crate::model::ParseError");
+
     let json = serde_json::to_string(&analyzer).expect("the analyzer serializes");
     let dest = PathBuf::from(env::var("OUT_DIR").unwrap()).join("model.json");
     fs::write(dest, json).expect("OUT_DIR is writable");
