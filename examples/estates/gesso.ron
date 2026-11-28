@@ -131,5 +131,5 @@ Estate([
     Link(from: "gesso/world/layout", to: "gesso/world/links", label: "springs along"),
     Link(from: "gesso/world/terrains", to: "gesso/world/nodes", label: "encloses"),
     Link(from: "gesso/world/panels", to: "gesso/world/nodes", label: "describes"),
-    Link(from: "gesso/world/minimap", to: "gesso/world/camera", label: "shows the view of"),
+    Link(from: "gesso/world/minimap", to: "gesso/world/camera", label: "shows view of"),
 ])

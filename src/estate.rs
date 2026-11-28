@@ -1583,6 +1583,19 @@ mod test_estate {
             position(app, entity)
         }
 
+        /// Put the three top-level nodes where they can't overlap. They start
+        /// out wherever chance put them, which can be on top of each other.
+        fn spread_out(app: &mut App) {
+            for (path, x) in [("web", -1000.0), ("shop", 0.0), ("assets", 1000.0)] {
+                let entity = node(app, path);
+                app.world_mut()
+                    .get_mut::<Transform>(entity)
+                    .unwrap()
+                    .translation = Vec3::new(x, 0.0, 0.0);
+            }
+            app.update();
+        }
+
         fn open(app: &mut App, path: &str) {
             let graph = app.world().resource::<EstateGraph>().0.clone();
             assert!(app.world_mut().resource_mut::<Opened>().open(&graph, path));
@@ -1670,6 +1683,7 @@ mod test_estate {
         #[test]
         fn a_link_is_drawn_only_while_both_its_ends_are_on_screen() {
             let mut app = app(SHOP);
+            spread_out(&mut app);
             // `shop` to `assets` and `shop` to `web`. The third link is
             // between two of `shop`'s components, which aren't on screen.
             assert_eq!(app.world().resource::<LinkSegments>().0.len(), 2);
