@@ -1,0 +1,45 @@
+fn main() {
+    #[cfg(feature = "cli")]
+    index_model();
+}
+
+/// Index the types in `src/model` for `gesso lsp`, which serves completions and
+/// diagnostics for estate files from what is written here.
+///
+/// Only `src/model` is read, so every type an estate file can name has to be
+/// defined there.
+#[cfg(feature = "cli")]
+fn index_model() {
+    use std::{env, fs, path::PathBuf};
+
+    let model_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/model");
+    println!("cargo:rerun-if-changed={}", model_dir.display());
+
+    let mut files: Vec<PathBuf> = fs::read_dir(&model_dir)
+        .expect("src/model exists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .collect();
+    files.sort();
+
+    let mut analyzer = roniker::RustAnalyzer::with_root_type("crate::model::Estate");
+    for file in files {
+        let module = file.file_stem().unwrap().to_str().unwrap();
+        // The module path is spelled out rather than inferred from the file
+        // path, which would go wrong in a checkout below a directory named
+        // `src`.
+        let prefix = match module {
+            "mod" => "crate::model".to_string(),
+            module => format!("crate::model::{module}"),
+        };
+        let source = fs::read_to_string(&file).expect("model source is readable");
+        analyzer
+            .add_source_with_prefix(&prefix, &source)
+            .unwrap_or_else(|error| panic!("{} doesn't parse: {error}", file.display()));
+    }
+
+    let json = serde_json::to_string(&analyzer).expect("the analyzer serializes");
+    let dest = PathBuf::from(env::var("OUT_DIR").unwrap()).join("model.json");
+    fs::write(dest, json).expect("OUT_DIR is writable");
+}

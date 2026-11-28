@@ -5,6 +5,23 @@ name = "gesso"
 version = "0.0.1"
 license = "Unlicense"
 
+[[bin]]
+name = "gesso"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The `gesso` program: the viewer, `check`, `render` and `lsp`. An application
+# that only embeds the library can turn this off.
+cli = [
+  "dep:anyhow",
+  "dep:clap",
+  "dep:notify",
+  "dep:roniker",
+  "dep:serde_json",
+  "dep:tokio",
+]
+
 [dependencies]
 bevy = { version = "0.20.1", features = [
   "bevy_dev_tools",
@@ -19,3 +36,18 @@ image = "0.25.10"
 include_dir = { version = "0.7" }
 rand = "0.10.3"
 resvg = { version = "0.50.0" }
+ron = "0.12.3"
+serde = { version = "1", features = ["derive"] }
+
+# The `gesso` program
+anyhow = { version = "1", optional = true }
+clap = { version = "4.6", features = ["derive"], optional = true }
+notify = { version = "8.2", optional = true }
+roniker = { git = "https://github.com/fossable/roniker", features = ["lsp"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
+
+[build-dependencies]
+# Indexes `src/model` for `gesso lsp`
+roniker = { git = "https://github.com/fossable/roniker", features = ["analyze"], optional = true }
+serde_json = { version = "1", optional = true }
