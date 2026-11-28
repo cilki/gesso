@@ -128,7 +128,9 @@ pub fn handle_touch_zoom(
 
 const CAMERA_KEYBOARD_ZOOM_SPEED: f32 = 1.0;
 const CAMERA_MOUSE_WHEEL_ZOOM_SPEED: f32 = 0.25;
-const CAMERA_ZOOM_RANGE: Range<f32> = 0.5..2.0;
+/// The orthographic scales zooming stays within: the closest view first, then
+/// the furthest.
+pub const CAMERA_ZOOM_RANGE: Range<f32> = 0.5..2.0;
 
 /// Handle zooming using the mouse wheel or keyboard.
 /// Zooms toward the center of the screen by adjusting the orthographic projection scale.

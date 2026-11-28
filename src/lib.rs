@@ -19,6 +19,8 @@ use bevy::app::{PluginGroup, PluginGroupBuilder};
 pub mod activity;
 pub mod assets;
 pub mod drag;
+pub mod estate;
+pub mod estate_layout;
 pub mod graph;
 pub mod input;
 pub mod layout;

@@ -53,6 +53,29 @@ const COHESION_FRACTION: f32 = 0.1;
 /// held inside a foreign terrain by its own.
 const MAX_COHESION_SPEED: f32 = 60.0;
 
+/// Which parts of the terrain layout run.
+///
+/// Both are on unless an application arranges terrain members itself and would
+/// only be fought by them.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainLayoutConfig {
+    /// Whether overlapping sibling terrains are pushed apart
+    /// ([`relax_terrain_overlap`]).
+    pub separation: bool,
+    /// Whether members that stray from their terrain are reeled back in
+    /// ([`apply_terrain_cohesion`]).
+    pub cohesion: bool,
+}
+
+impl Default for TerrainLayoutConfig {
+    fn default() -> Self {
+        Self {
+            separation: true,
+            cohesion: true,
+        }
+    }
+}
+
 /// Centroid distance below which the separation axis is ill-defined.
 const DEGENERATE_EPSILON: f32 = 1e-3;
 
@@ -102,10 +125,15 @@ fn separation_step(a: &TerrainRegion, b: &TerrainRegion, dt: f32) -> Option<Vec2
 /// `update_terrain_bounds` keeps it identical to the region's transform.
 pub fn relax_terrain_overlap(
     time: Res<Time>,
+    config: Res<TerrainLayoutConfig>,
     regions: Query<(&TerrainRegion, &Visibility)>,
     dragged: Query<&TerrainMember, With<Dragging>>,
     mut members: Query<(Entity, &TerrainMember, &mut Transform), Without<Dragging>>,
 ) {
+    if !config.separation {
+        return;
+    }
+
     // Hidden regions have frozen bounds (`update_terrain_bounds` stops tracking
     // a region with no visible members), so acting on them would push nodes
     // around based on stale geometry.
@@ -182,9 +210,14 @@ pub fn relax_terrain_overlap(
 /// blob rigidly, so the intra-terrain distances cohesion acts on are unchanged.
 pub fn apply_terrain_cohesion(
     time: Res<Time>,
+    config: Res<TerrainLayoutConfig>,
     regions: Query<(&TerrainRegion, &Visibility)>,
     mut members: Query<(&TerrainMember, &mut Transform), Without<Dragging>>,
 ) {
+    if !config.cohesion {
+        return;
+    }
+
     let centroids: HashMap<&[String], Vec2> = regions
         .iter()
         .filter(|(_, visibility)| **visibility != Visibility::Hidden)
@@ -279,6 +312,7 @@ mod test {
         let mut time = Time::<()>::default();
         time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
         app.insert_resource(time);
+        app.init_resource::<TerrainLayoutConfig>();
         app.add_systems(
             Update,
             (relax_terrain_overlap, apply_terrain_cohesion).chain(),
@@ -397,5 +431,24 @@ mod test {
         assert!(position(&app, stray).x < 1000.0);
         // Inside the slack radius, cohesion is inert.
         assert_eq!(position(&app, near), Vec2::new(50.0, 0.0));
+    }
+
+    #[test]
+    fn switched_off_it_moves_nothing() {
+        let mut app = app();
+        app.insert_resource(TerrainLayoutConfig {
+            separation: false,
+            cohesion: false,
+        });
+        // Two overlapping siblings, and a member far from its own terrain.
+        spawn_region(&mut app, &["a"], Vec2::ZERO, 100.0);
+        spawn_region(&mut app, &["b"], Vec2::new(50.0, 0.0), 100.0);
+        let near = spawn_member(&mut app, &["a"], Vec2::ZERO);
+        let stray = spawn_member(&mut app, &["b"], Vec2::new(5000.0, 0.0));
+
+        app.update();
+
+        assert_eq!(position(&app, near), Vec2::ZERO);
+        assert_eq!(position(&app, stray), Vec2::new(5000.0, 0.0));
     }
 }

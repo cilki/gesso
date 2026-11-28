@@ -26,11 +26,11 @@ pub const RIM: usize = 48;
 
 /// Extra space (world units) between the outermost node and the leaf terrain's
 /// edge. Roughly a node radius plus margin.
-const BASE_PADDING: f32 = 90.0;
+pub const BASE_PADDING: f32 = 90.0;
 
 /// Additional padding granted to each nesting level above the leaf, so an outer
 /// terrain sits visibly outside the terrains it contains.
-const LEVEL_PADDING: f32 = 55.0;
+pub const LEVEL_PADDING: f32 = 55.0;
 
 /// Minimum radius so a terrain with a single node is still a pleasant circle.
 const MIN_RADIUS: f32 = 100.0;
@@ -434,9 +434,12 @@ pub struct TerrainPlugin;
 
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
-        use crate::terrain_layout::{apply_terrain_cohesion, relax_terrain_overlap};
+        use crate::terrain_layout::{
+            TerrainLayoutConfig, apply_terrain_cohesion, relax_terrain_overlap,
+        };
 
         app.init_resource::<TerrainLevels>()
+            .init_resource::<TerrainLayoutConfig>()
             // Terrain layout writes node transforms directly (like dragging), so
             // it runs after the drag systems have placed the held node and
             // before rapier picks up transform changes in PostUpdate.
