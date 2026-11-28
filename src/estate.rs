@@ -35,7 +35,7 @@ use crate::link::{Link, render_links};
 use crate::model::generic::DEFAULT_ICON;
 use crate::node::{NodeHitbox, NodeId, NodeIdentity, WorldView, scale_node_svgs, spawn_node};
 use crate::node_panel::ActiveNodePanel;
-use crate::terrain::{TerrainLevels, TerrainMember, rebuild_terrains};
+use crate::terrain::{TerrainLabelPlacement, TerrainLevels, TerrainMember, rebuild_terrains};
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
 use crate::ui::gating::UiPointerState;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
@@ -316,6 +316,11 @@ impl Plugin for EstatePlugin {
                 separation: false,
                 cohesion: false,
             })
+            // A composite's children open onto a ring, so one of them is
+            // usually in the top of the terrain, where its name would go. The
+            // layout keeps the ground around a terrain clear, so the name goes
+            // there.
+            .insert_resource(TerrainLabelPlacement::ABOVE)
             // Like the terrain layout it runs ahead of, it writes transforms,
             // so it follows the drag systems placing the held node.
             .add_systems(
@@ -360,9 +365,7 @@ fn ring_position(center: Vec2, index: usize, count: usize) -> Vec2 {
     // The ring on which neighbors are exactly the spacing apart.
     let radius = (OPEN_RING_SPACING / (2.0 * (std::f32::consts::PI / count as f32).sin()))
         .max(OPEN_RING_MIN_RADIUS);
-    // Half a step round from the top, which is where the terrain's name goes.
-    let angle =
-        (index as f32 + 0.5) / count as f32 * std::f32::consts::TAU + std::f32::consts::FRAC_PI_2;
+    let angle = index as f32 / count as f32 * std::f32::consts::TAU + std::f32::consts::FRAC_PI_2;
     center + Vec2::new(angle.cos(), angle.sin()) * radius
 }
 
@@ -1146,16 +1149,6 @@ mod test_estate {
         for i in 0..4 {
             let distance = ring[i].distance(ring[(i + 1) % 4]);
             assert!((distance - OPEN_RING_SPACING).abs() < 1e-2, "{distance}");
-        }
-        // Nothing lands at the top, where the terrain's name is drawn.
-        for count in 1..9 {
-            for index in 0..count {
-                let offset = ring_position(center, index, count) - center;
-                assert!(
-                    count == 1 || offset.x.abs() > 1.0 || offset.y < 0.0,
-                    "child {index} of {count} is at the top"
-                );
-            }
         }
         // A couple of children still open onto a ring worth the name.
         assert!(ring_position(center, 0, 2).distance(center) >= OPEN_RING_MIN_RADIUS);

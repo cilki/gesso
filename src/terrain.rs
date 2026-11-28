@@ -42,8 +42,8 @@ const MEMBER_SPREAD: i32 = 6;
 /// Number of [1,2,1]-kernel smoothing passes applied to the target rim.
 const SMOOTH_PASSES: usize = 12;
 
-/// Fraction of the top radius at which the label sits, keeping it inside the blob
-/// near the upper edge.
+/// Fraction of the top radius at which the label sits by default, keeping it
+/// inside the blob near the upper edge. See [`TerrainLabelPlacement`].
 const LABEL_TOP_FRACTION: f32 = 0.72;
 
 /// How quickly current bounds approach their target (per second). Higher is
@@ -65,6 +65,36 @@ pub struct TerrainLevels(pub usize);
 impl Default for TerrainLevels {
     fn default() -> Self {
         Self(1)
+    }
+}
+
+/// Where a terrain's name is drawn, measured up from the middle of the terrain:
+/// `top_fraction` of the way to its top edge, plus `lift` world units.
+///
+/// By default the name sits inside the terrain, near the top. That keeps it out
+/// of the way of whatever is outside, but a node in the top of the terrain
+/// covers it; an application that would rather keep the space above its
+/// terrains clear can put the name there instead.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct TerrainLabelPlacement {
+    pub top_fraction: f32,
+    pub lift: f32,
+}
+
+impl TerrainLabelPlacement {
+    /// Just above the terrain's top edge.
+    pub const ABOVE: Self = Self {
+        top_fraction: 1.0,
+        lift: 16.0,
+    };
+}
+
+impl Default for TerrainLabelPlacement {
+    fn default() -> Self {
+        Self {
+            top_fraction: LABEL_TOP_FRACTION,
+            lift: 0.0,
+        }
     }
 }
 
@@ -310,6 +340,7 @@ pub fn rebuild_terrains(
 pub fn update_terrain_bounds(
     time: Res<Time>,
     levels: Res<TerrainLevels>,
+    placement: Res<TerrainLabelPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut regions: Query<(&mut TerrainRegion, &Mesh2d, &mut Transform, &mut Visibility)>,
     // `Without<TerrainRegion>` here and `Without<TerrainMember>` on the labels
@@ -403,12 +434,13 @@ pub fn update_terrain_bounds(
             write_blob_mesh(&mut mesh, &region.radii);
         }
 
-        // Place the label inside the blob, near its top edge. `RIM / 4` is the
-        // bucket pointing straight up (+Y), so its radius is the local top.
+        // Place the label against the blob's top edge (inside it, by
+        // default). `RIM / 4` is the bucket pointing straight up (+Y), so its
+        // radius is the local top.
         let top_radius = region.radii[RIM / 4];
         label_anchors.insert(
             region.path.clone(),
-            region.centroid + Vec2::new(0.0, top_radius * LABEL_TOP_FRACTION),
+            region.centroid + Vec2::new(0.0, top_radius * placement.top_fraction + placement.lift),
         );
     }
 
@@ -440,6 +472,7 @@ impl Plugin for TerrainPlugin {
 
         app.init_resource::<TerrainLevels>()
             .init_resource::<TerrainLayoutConfig>()
+            .init_resource::<TerrainLabelPlacement>()
             // Terrain layout writes node transforms directly (like dragging), so
             // it runs after the drag systems have placed the held node and
             // before rapier picks up transform changes in PostUpdate.
