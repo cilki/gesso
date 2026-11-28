@@ -1,7 +1,7 @@
 //! What the `gesso` program does, one module per subcommand.
 
 use gesso::graph::Graph;
-use gesso::model::Estate;
+use gesso::model::{Estate, element_lines};
 use std::path::Path;
 
 pub mod check;
@@ -19,8 +19,9 @@ pub struct Loaded {
 
 /// Read and check the estate file at `path`.
 ///
-/// Problems are prefixed with the file's path, and with the line and column
-/// where there is one to give, in the form compilers use.
+/// Problems are prefixed with the file's path, and with the line (and for a
+/// syntax error the column) where there is one to give, in the form compilers
+/// use.
 pub fn load(path: &Path) -> Loaded {
     match std::fs::read_to_string(path) {
         Ok(text) => check(&path.display().to_string(), &text),
@@ -44,10 +45,17 @@ pub fn check(file: &str, text: &str) -> Loaded {
         }
     };
 
+    // Where each element is, to say where a problem with one is. Only if the
+    // text agrees with the parser about how many there are.
+    let lines = Some(element_lines(text)).filter(|lines| lines.len() == estate.0.len());
+
     let (graph, problems) = Graph::build(&estate);
     let mut problems: Vec<String> = problems
         .into_iter()
-        .map(|problem| format!("{file}: {problem}"))
+        .map(|problem| match (problem.element, &lines) {
+            (Some(element), Some(lines)) => format!("{file}:{}: {problem}", lines[element]),
+            _ => format!("{file}: {problem}"),
+        })
         .collect();
 
     // The viewer only serves the icons built into gesso, so one that isn't
@@ -106,6 +114,27 @@ mod test_load {
             loaded.problems[0].starts_with(&format!("{}:2:", path.display())),
             "{}",
             loaded.problems[0]
+        );
+    }
+
+    #[test]
+    fn a_problem_with_an_element_says_which_line_it_is_on() {
+        let (path, loaded) = load_text(
+            "lines.ron",
+            "Estate([\n    Host(id: \"web\",\n        services: [Http(), Http()]),\n    // nothing here\n    Link(from: \"web\", to: \"db\"),\n])",
+        );
+        let file = path.display();
+        assert_eq!(
+            loaded.problems,
+            [
+                format!(
+                    "{file}:2: two entities are both \"web/http\" (HTTP and HTTP); give one \
+                     of them another id"
+                ),
+                format!(
+                    "{file}:5: the link from \"web\" to \"db\" ends at \"db\", which doesn't exist"
+                ),
+            ]
         );
     }
 

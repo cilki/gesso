@@ -36,15 +36,18 @@ enough to take in at a glance.**
 3. **Open up the repository.** List its main parts as `components`: the crates,
    packages, services or top-level modules. Aim for five to nine. If there are
    more, group them, and give the big ones `components` of their own.
-4. **Link within each level.** For every pair of siblings where one calls,
-   imports, reads or writes the other, add a link with a label saying which.
+4. **Link within each level.** Among siblings, link the relationships that
+   explain how the thing works: who calls whom, who reads or writes what. Not
+   every dependency is one of those; see [Choosing what to draw](#choosing-what-to-draw).
 5. **Describe.** Give every entity a one- or two-sentence `description` of what
-   it is _for_. This is what the reader sees when they click a node.
+   it is _for_. This is what the reader sees when they click a node. It isn't
+   shown in a render, so read your descriptions over in the file.
 6. **Check.** Run `gesso check estate.ron` and fix everything it reports. Repeat
-   until it prints `ok`.
+   until it reports no problems.
 7. **Look.** Run `gesso render estate.ron --screenshot estate.png` and look at
    the image; then once more with `--open <repository id>`. If a level is a
-   hairball, it has too many entities or too many links: group or prune.
+   hairball, it has too many entities, too many links, or labels that are too
+   long: group, prune, shorten.
 8. **Hand over.** Tell the user the file's path and that `gesso estate.ron`
    opens it.
 
@@ -94,13 +97,13 @@ Estate([
         description: "Where the API is deployed.",
         os: Linux,
         address: "shop.example.com",
-        services: [Http(tls: true), Ssh()],
+        services: [Http(tls: true), Http(id: "metrics", port: 9100), Ssh()],
     ),
 
     // The top level: the repository and everything it depends on.
     Link(from: "shop", to: "orders-db", label: "reads and writes"),
     Link(from: "shop", to: "receipts", label: "worker uploads to"),
-    Link(from: "shop", to: "paid-orders", label: "api enqueues, worker consumes"),
+    Link(from: "shop", to: "paid-orders", label: "queues orders on"),
     Link(from: "shop", to: "stripe", label: "api charges through"),
     Link(from: "shop", to: "web", label: "deployed to"),
 
@@ -120,7 +123,7 @@ Every entity has an `id`, unique among its siblings and without a `/`. An
 entity's _path_ is its id prefixed by the ids of everything it is inside:
 `shop`, `shop/api`, `shop/api/auth`. Links name their ends by path. A service
 doesn't need an `id`; it defaults to the protocol's name (`web/http`), and only
-needs one when a host has two of the same protocol.
+needs one when a host has two of the same protocol (`web/metrics` above).
 
 `name` is what the reader sees and defaults to the id, so only set it when the
 id isn't already a good name.
@@ -141,9 +144,19 @@ This is deliberate. The top level is the whole system in one view, and it has to
 be complete on its own: a reader who never opens the repository should still
 learn everything it depends on.
 
-Point a link from the thing that depends to the thing depended on (`api` to
-`store`), or along the way data flows. Label it with a short verb phrase read
-from `from` to `to`: `reads`, `publishes to`, `deployed to`.
+A link is drawn as an arrow from `from` to `to`. Point it from the thing that
+depends to the thing depended on (`api` to `store`), or along the way data
+flows. Label it with a verb phrase read from `from` to `to`, of **three words
+at most**: `reads`, `publishes to`, `deployed to`. Labels are drawn along the
+links, and long ones run into each other long before the links do.
+
+What the reader sees of a link depends on what they have open:
+
+- A link is only drawn while both its ends are on screen. `shop/api` to
+  `web/http` appears once both `shop` and `web` are open, and not before.
+- When an entity is open, links to it stop at the edge of its region. They
+  still say "the repository uses the database"; which part of the repository
+  is for the label, or for a link one level down.
 
 ### Entities
 
@@ -161,6 +174,10 @@ All of them take `id`, and optionally `name` and `description`.
 | `Account`    | An account on some service                                  | `service` (its domain), `username`         |              |
 | `Generic`    | Anything else                                               | `kind` (a word or two), `icon`             | `children`   |
 | `Link`       | A relationship (not an entity: it has no `id`)              | `from`, `to`, `label`                      |              |
+
+Every field but `id` is optional and none of them is checked against anything,
+so leave out what doesn't apply: a `Component` that groups several files has no
+single `path`.
 
 `Repository`, `Database`, `Bucket`, `Queue`, `Api`, `Host` and `Account` can
 only be written at the top level. A `Component` only goes inside a `Repository`
@@ -211,11 +228,16 @@ Estate([
 ])
 ```
 
-`icon` is a path to one of gesso's built-in icons: `protocol/<service>.svg` for
-each service above in lower case, `software/repository.svg`, `component.svg`,
-`database.svg`, `bucket.svg`, `queue.svg` and `api.svg`, `device/server.svg`,
-`desktop.svg` and `mobile.svg`, and `account/account.svg`. Leave it out for a
-plain hexagon.
+`icon` is the path of one of gesso's built-in icons. Leave it out for a plain
+hexagon. The paths are:
+
+- `protocol/http.svg`, and likewise for every other service in the table
+  above, in lower case
+- `software/repository.svg`, `software/component.svg`,
+  `software/database.svg`, `software/bucket.svg`, `software/queue.svg`,
+  `software/api.svg`
+- `device/server.svg`, `device/desktop.svg`, `device/mobile.svg`
+- `account/account.svg`
 
 ### Syntax
 
@@ -233,9 +255,31 @@ The file is [RON](https://github.com/ron-rs/ron). What you need to know:
 - **The top level is the system in its surroundings.** The repository is one
   node there. Around it: what it stores data in, what it sends messages
   through, what it calls, where it runs. Five to ten nodes is typical.
+- **Draw what the code talks to itself.** If it reaches a model provider only
+  through a proxy, the proxy is in the picture and the provider is a sentence
+  in the proxy's `description`.
+- **A program it runs is a system too.** For code whose job is driving other
+  programs (`git`, a compiler, an agent CLI), those are what it depends on:
+  draw the ones the job is about as `Generic` entities with a `kind` like
+  `CLI tool`, and skip the incidental ones. The same goes for a directory or
+  file it keeps its state in.
+- **When the top level outgrows ten, fold the minor things together.** CI,
+  package registries and helper tools can share one `Generic` with a `Generic`
+  child for each. Keep what the system can't run without (its database, its
+  queue) as nodes of their own.
+- **One of several is one node.** If the code works with any one of GitHub,
+  GitLab or Gitea, draw a `Generic` for "the code forge" with a child for each,
+  and say in its `description` that only one is used at a time. The same goes
+  for anything optional: the format has no way to mark it, so the description
+  has to.
 - **Components follow the code's own boundaries.** Use the units the build
   system already has (workspace members, packages, deployable services). Don't
   invent a layering the code doesn't have.
+- **A flat codebase still gets grouped.** One package with thirty modules has
+  no boundaries to follow, and thirty nodes is not a picture. Group the modules
+  by what they are responsible for, name each group for that, and put the real
+  modules inside it with their real `path`s. Say in the repository's
+  `description` that the grouping is yours.
 - **Keep a level to nine entities or fewer.** More than that, and the reader is
   looking at a list. Group related ones under a parent `Component`.
 - **Go a third level only where it earns it.** The biggest or most important
@@ -243,37 +287,61 @@ The file is [RON](https://github.com/ron-rs/ron). What you need to know:
 - **Leave out the noise.** Test helpers, generated code, vendored dependencies
   and ordinary libraries (a JSON parser, a logging crate) aren't part of the
   picture. A dependency belongs in it when it is a _system_ the code talks to.
-- **Link what matters.** If everything links to a `util` component, leave those
-  links out; they say nothing. A level with more links than about twice its
-  entities is usually too busy.
+- **Link what matters.** A component nearly everything uses (settings, logging,
+  a `util` module) doesn't need a link from each of them; those links say
+  nothing and bury the ones that do. Likewise a coordinator that calls
+  everything: link it to the two or three things that define what it does. A
+  level with more links than about twice its entities is too busy.
 - **Several repositories** are several `Repository` elements, linked at the top
   level.
 
 ## The commands
 
 ```sh
-gesso check estate.ron                            # report problems; prints "ok" and exits 0 when clean
+gesso check estate.ron                            # report problems, without opening a window
 gesso render estate.ron --screenshot estate.png   # draw the top level into an image
 gesso render estate.ron --screenshot inside.png --open shop --open shop/api
 gesso render estate.ron --screenshot all.png --open-all
 gesso estate.ron                                  # open the viewer (for the user)
 ```
 
+`check` prints one problem per line and exits non-zero, or exits zero having
+printed a summary:
+
+```
+estate.ron:14: the link from "shop/api" to "receipts" joins depth 1 to depth 0, and a link can only join entities at the same depth; link "shop" to "receipts" instead
+estate.ron: 1 problem
+```
+
+```
+estate.ron: ok (14 entities over 3 depths, 9 links)
+```
+
+A problem names the line its element starts on. A syntax error is reported
+alone, with its line and column, because nothing after it was read: fix it and
+check again.
+
+`render` writes a 1600 by 1000 image, prints its path, and takes five to ten
+seconds. In it, each entity is its icon with its name and kind underneath, and
+`+3` beside an icon means three things are inside it. `--open` takes an
+entity's path and can be repeated; opening something opens everything it is
+inside as well. `--open-all` is rarely worth looking at beyond a small estate.
+`render` refuses a file that `check` reports problems in.
+
 `check` needs nothing but the file. `render` and the viewer open a window, so
 they need a display (`WAYLAND_DISPLAY` or `DISPLAY`); if there isn't one,
-`check` alone is enough to hand the file over. `render` refuses a file that
-`check` would report problems in.
+`check` alone is enough to hand the file over.
 
 If `gesso` isn't installed, build it from a checkout of its repository with
 `cargo install --path .`.
 
 ## Before you hand it over
 
-- `gesso check` prints `ok`.
+- `gesso check` reports no problems.
 - Every external system the code talks to is at the top level, linked from the
   repository.
 - No level has more than about nine entities.
 - Every entity has a `description` that says what it is for.
-- Every link has a label, or is obvious without one.
+- Every link has a label of three words or fewer, or is obvious without one.
 - You looked at a render of the top level and of the opened repository, and
   could explain the system from them.

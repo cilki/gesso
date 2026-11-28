@@ -59,11 +59,26 @@ pub struct Graph {
 
 /// Something wrong with an estate that its types couldn't rule out.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Problem(pub String);
+pub struct Problem {
+    pub message: String,
+    /// Which of the estate's elements the problem is in, by its place in the
+    /// list, when the problem came from [`Graph::build`]. An entity inside
+    /// another is counted as the top-level element it is inside.
+    pub element: Option<usize>,
+}
+
+impl Problem {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            element: None,
+        }
+    }
+}
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -88,18 +103,26 @@ impl Graph {
         let mut graph = Graph::default();
         let mut problems = Vec::new();
 
-        for element in &estate.0 {
+        for (place, element) in estate.0.iter().enumerate() {
             if let Some(entity) = element.entity() {
+                let already = problems.len();
                 graph.add_entity(None, entity, &mut problems);
+                for problem in &mut problems[already..] {
+                    problem.element = Some(place);
+                }
             }
         }
-        for element in &estate.0 {
+        // Links second, so one may be written above what it joins.
+        for (place, element) in estate.0.iter().enumerate() {
             if let Element::Link(link) = element
-                && let Err(problem) = graph.add_link(&link.from, &link.to, &link.label)
+                && let Err(mut problem) = graph.add_link(&link.from, &link.to, &link.label)
             {
+                problem.element = Some(place);
                 problems.push(problem);
             }
         }
+        // In the order they are in the file.
+        problems.sort_by_key(|problem| problem.element);
 
         (graph, problems)
     }
@@ -146,13 +169,13 @@ impl Graph {
             None => String::new(),
         };
         if spec.id.is_empty() {
-            return Err(Problem(format!(
+            return Err(Problem::new(format!(
                 "an entity ({}){inside} has no id; give it one so links can name it",
                 spec.kind
             )));
         }
         if spec.id.contains('/') {
-            return Err(Problem(format!(
+            return Err(Problem::new(format!(
                 "the id \"{}\"{inside} contains a \"/\", which is what separates the ids in a path",
                 spec.id
             )));
@@ -163,7 +186,7 @@ impl Graph {
             None => spec.id.clone(),
         };
         if let Some(&existing) = self.by_path.get(&path) {
-            return Err(Problem(format!(
+            return Err(Problem::new(format!(
                 "two entities are both \"{path}\" ({} and {}); give one of them another id",
                 self.nodes[existing].kind, spec.kind
             )));
@@ -199,17 +222,17 @@ impl Graph {
     pub fn add_link(&mut self, from: &str, to: &str, label: &str) -> Result<usize, Problem> {
         let name = format!("the link from \"{from}\" to \"{to}\"");
         let from_index = self.resolve(from).map_err(|hint| {
-            Problem(format!(
+            Problem::new(format!(
                 "{name} starts at \"{from}\", which doesn't exist{hint}"
             ))
         })?;
         let to_index = self.resolve(to).map_err(|hint| {
-            Problem(format!(
+            Problem::new(format!(
                 "{name} ends at \"{to}\", which doesn't exist{hint}"
             ))
         })?;
         if from_index == to_index {
-            return Err(Problem(format!("{name} joins an entity to itself")));
+            return Err(Problem::new(format!("{name} joins an entity to itself")));
         }
 
         let (from_depth, to_depth) = (self.nodes[from_index].depth, self.nodes[to_index].depth);
@@ -224,7 +247,7 @@ impl Graph {
             } else {
                 format!("; link \"{lifted_from}\" to \"{lifted_to}\" instead")
             };
-            return Err(Problem(format!(
+            return Err(Problem::new(format!(
                 "{name} joins depth {from_depth} to depth {to_depth}, and a link can only join \
                  entities at the same depth{instead}"
             )));
@@ -309,7 +332,7 @@ mod test_graph {
     fn build(text: &str) -> (Graph, Vec<String>) {
         let estate = Estate::from_ron(text).expect("the estate parses");
         let (graph, problems) = Graph::build(&estate);
-        (graph, problems.into_iter().map(|p| p.0).collect())
+        (graph, problems.into_iter().map(|p| p.message).collect())
     }
 
     const SHOP: &str = r#"Estate([
