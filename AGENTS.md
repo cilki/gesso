@@ -51,8 +51,11 @@ depth.
   is open is the `estate::Opened` resource. (Sandpolis's "layers", a GUI mode
   per subsystem, are a different thing and stay there.)
 - A link is drawn whenever both ends are on screen. An open composite keeps an
-  invisible stand-in (`EstateTerrain`) carrying its `NodeId` in the middle of
-  its terrain, so links to it still have somewhere to go.
+  invisible stand-in (`EstateTerrain`) carrying its `NodeId`, so links to it
+  still have an end.
+- The plugin draws its own links (`place_links`, `draw_links`) rather than
+  leaving them to `link::render_links`, from which they are hidden: as arrows
+  from edge to edge, stopping at a terrain's rim, with a gap for the label.
 - `sync_estate` reconciles the world with the graph, keyed by path, so a reload
   keeps whatever is unchanged where it was. It never runs while the left button
   is down: the selection and drag systems hold on to the entity under a press.

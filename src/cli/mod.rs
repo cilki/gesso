@@ -142,17 +142,22 @@ mod test_load {
             .collect()
     }
 
-    /// The skill teaches by example, so its examples have to be ones gesso
-    /// accepts.
+    /// The skill and the README teach by example, so their examples have to be
+    /// ones gesso accepts.
     #[test]
-    fn the_skill_examples_are_clean() {
-        let skill = include_str!("../../SKILL.md");
-        let blocks = ron_blocks(skill);
-        assert!(blocks.len() >= 2, "expected the skill to have examples");
-        for (index, block) in blocks.into_iter().enumerate() {
-            let loaded = check(&format!("SKILL.md example {}", index + 1), block);
-            assert_eq!(loaded.problems, Vec::<String>::new());
-            assert!(!loaded.graph.unwrap().nodes.is_empty());
+    fn the_documented_examples_are_clean() {
+        let documents = [
+            ("SKILL.md", include_str!("../../SKILL.md"), 2),
+            ("README.md", include_str!("../../README.md"), 1),
+        ];
+        for (name, markdown, expected) in documents {
+            let blocks = ron_blocks(markdown);
+            assert_eq!(blocks.len(), expected, "{name}");
+            for (index, block) in blocks.into_iter().enumerate() {
+                let loaded = check(&format!("{name} example {}", index + 1), block);
+                assert_eq!(loaded.problems, Vec::<String>::new());
+                assert!(!loaded.graph.unwrap().nodes.is_empty());
+            }
         }
     }
 

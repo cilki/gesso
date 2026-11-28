@@ -17,8 +17,10 @@
 //! - scrolling out when the view is already as far as zoom goes, or pressing
 //!   Backspace, to close the one opened last.
 //!
-//! A link is drawn whenever both of its ends are on screen. An open composite
-//! counts: its links run to the middle of its terrain.
+//! A link is drawn whenever both of its ends are on screen, as an arrow from
+//! the edge of one to the edge of the other. An open composite counts: its
+//! links stop at the edge of its terrain, so they read as being about the
+//! whole of it rather than about whichever child is nearest the middle.
 //!
 //! Estate nodes are arranged by [`crate::estate_layout`] rather than by the
 //! layouts in [`crate::layout`] and [`crate::terrain_layout`], which this
@@ -31,16 +33,20 @@ use crate::estate_layout::{LayoutHeat, relax_estate_layout};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, ZoomLevel, handle_camera, handle_zoom};
 use crate::layout::LayoutConfig;
-use crate::link::{Link, render_links};
+use crate::link::Link;
 use crate::model::generic::DEFAULT_ICON;
 use crate::node::{NodeHitbox, NodeId, NodeIdentity, WorldView, scale_node_svgs, spawn_node};
 use crate::node_panel::ActiveNodePanel;
-use crate::terrain::{TerrainLabelPlacement, TerrainLevels, TerrainMember, rebuild_terrains};
+use crate::terrain::{
+    TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
+    update_terrain_bounds,
+};
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
 use crate::ui::gating::UiPointerState;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use crate::ui::theme::Role;
 use crate::ui::widgets::text;
+use bevy::gizmos::config::GizmoConfigStore;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -70,6 +76,19 @@ const ZOOM_EPSILON: f32 = 1e-3;
 
 /// Room left around the nodes when the view is fitted to them, in world units.
 const FIT_MARGIN: f32 = 260.0;
+
+/// How far short of a node's edge its links stop.
+const LINK_NODE_GAP: f32 = 8.0;
+
+/// How long the two strokes of a link's arrowhead are, and how far each is
+/// turned from the link, in radians.
+const ARROW_LENGTH: f32 = 16.0;
+const ARROW_SPREAD: f32 = 0.45;
+
+/// The size of a link label's text, and roughly how wide each character of it
+/// is drawn, as a fraction of that.
+const LINK_LABEL_SIZE: f32 = 13.0;
+const LINK_LABEL_ADVANCE: f32 = 0.62;
 
 const LINK_COLOR: Color = Color::srgb(0.6, 0.6, 0.6);
 const LINK_LABEL_COLOR: Color = Color::srgb(0.75, 0.75, 0.75);
@@ -242,6 +261,9 @@ pub struct EstateLink;
 pub struct EstateLinkLabel {
     from: NodeId,
     to: NodeId,
+    /// How many characters the label is, which is how much of the link it
+    /// covers.
+    chars: usize,
 }
 
 /// Where the camera is headed. Set a target with [`CameraFlight::to`] and the
@@ -302,6 +324,7 @@ impl Plugin for EstatePlugin {
             .init_resource::<Opened>()
             .init_resource::<CameraFlight>()
             .init_resource::<LayoutHeat>()
+            .init_resource::<LinkSegments>()
             // The estate layout arranges every node this plugin spawns. Left
             // on, the force layout would slowly pull that arrangement apart.
             .insert_resource(LayoutConfig {
@@ -348,8 +371,12 @@ impl Plugin for EstatePlugin {
                 PostUpdate,
                 (
                     sync_estate.before(rebuild_terrains).before(scale_node_svgs),
-                    follow_open_composites.before(render_links),
-                    place_link_labels,
+                    follow_open_composites,
+                    // Terrain edges are where links to open composites stop.
+                    place_links.after(update_terrain_bounds),
+                    // Skipped where there is nothing to draw with, which is
+                    // how the plugin runs without a renderer.
+                    draw_links.run_if(resource_exists::<GizmoConfigStore>),
                 )
                     .chain(),
             );
@@ -461,12 +488,19 @@ pub fn sync_estate(
                     to,
                     color: LINK_COLOR,
                 },
+                // Kept from the stock link renderer, which draws center to
+                // center; `draw_links` draws these.
+                Visibility::Hidden,
             ));
             if !link.label.is_empty() {
                 commands.spawn((
-                    EstateLinkLabel { from, to },
+                    EstateLinkLabel {
+                        from,
+                        to,
+                        chars: link.label.chars().count(),
+                    },
                     Text2d::new(link.label.clone()),
-                    TextFont::from_font_size(13.0),
+                    TextFont::from_font_size(LINK_LABEL_SIZE),
                     TextColor(LINK_LABEL_COLOR),
                     Transform::from_xyz(0.0, 0.0, -0.5),
                     Visibility::Hidden,
@@ -644,31 +678,181 @@ pub fn follow_open_composites(
     }
 }
 
-/// Put each link's label at its midpoint, or hide it with the link.
+/// One end of a link, as something to draw a line up to.
+#[derive(Clone, Copy)]
+enum LinkEnd<'a> {
+    /// A node: a disc.
+    Node { center: Vec2, radius: f32 },
+    /// An open composite: its terrain, or just a point until that is drawn.
+    Terrain {
+        center: Vec2,
+        region: Option<&'a TerrainRegion>,
+    },
+}
+
+impl LinkEnd<'_> {
+    fn center(&self) -> Vec2 {
+        match self {
+            LinkEnd::Node { center, .. } => *center,
+            LinkEnd::Terrain {
+                region: Some(region),
+                ..
+            } => region.centroid,
+            LinkEnd::Terrain { center, .. } => *center,
+        }
+    }
+
+    /// Where a line from this end toward `point` leaves it.
+    fn edge_toward(&self, point: Vec2) -> Vec2 {
+        let center = self.center();
+        let reach = match self {
+            LinkEnd::Node { radius, .. } => *radius,
+            LinkEnd::Terrain {
+                region: Some(region),
+                ..
+            } => region.radius_toward(point),
+            LinkEnd::Terrain { .. } => 0.0,
+        };
+        center + (point - center).normalize_or_zero() * reach
+    }
+}
+
+/// The stretch of a link that is drawn: from the edge of one end to the edge
+/// of the other. `None` when the two overlap and there is nothing between them
+/// to draw.
+fn link_segment(from: &LinkEnd, to: &LinkEnd) -> Option<(Vec2, Vec2)> {
+    let start = from.edge_toward(to.center());
+    let end = to.edge_toward(from.center());
+    ((end - start).dot(to.center() - from.center()) > 0.0).then_some((start, end))
+}
+
+/// A link as it is drawn this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkSegment {
+    pub start: Vec2,
+    /// The end the arrowhead is on.
+    pub end: Vec2,
+    pub color: Color,
+    /// How much of the middle is left undrawn, for the label to sit in.
+    pub gap: f32,
+}
+
+/// The links on screen this frame.
+#[derive(Resource, Default, Debug, Clone, PartialEq)]
+pub struct LinkSegments(pub Vec<LinkSegment>);
+
+/// How much of a link running along `direction` a label of `chars` characters
+/// covers, at this camera scale: the stretch of the link that is inside the
+/// label's box.
+fn label_gap(chars: usize, direction: Vec2, scale: f32) -> f32 {
+    if chars == 0 {
+        return 0.0;
+    }
+    let width = (chars as f32 * LINK_LABEL_ADVANCE + 1.0) * LINK_LABEL_SIZE * scale;
+    let height = 1.6 * LINK_LABEL_SIZE * scale;
+    // A link leaves a box through its sides or through its top and bottom,
+    // whichever it reaches first.
+    (width / direction.x.abs().max(1e-3)).min(height / direction.y.abs().max(1e-3))
+}
+
+/// Where a link's label goes, and how much of the link's middle is left
+/// undrawn for it.
+///
+/// A label sits on its link, in a gap, when the link is long enough to still
+/// show on both sides of it. On a shorter link it sits beside the link, which
+/// is then drawn whole.
+fn place_label(start: Vec2, end: Vec2, chars: usize, scale: f32) -> (Vec2, f32) {
+    let middle = start.midpoint(end);
+    let along = (end - start).normalize_or_zero();
+    let gap = label_gap(chars, along, scale);
+    // Enough of the link on each side to see where it goes, and its arrowhead.
+    let shown = 2.0 * ARROW_LENGTH * scale.max(1.0);
+    if gap == 0.0 || start.distance(end) >= gap + 2.0 * shown {
+        return (middle, gap);
+    }
+    // Beside it, on whichever side is up (or to the right, for a link that
+    // runs straight up).
+    let mut beside = along.perp();
+    if beside.y < 0.0 || (beside.y == 0.0 && beside.x < 0.0) {
+        beside = -beside;
+    }
+    (middle + beside * LINK_LABEL_SIZE * scale, 0.0)
+}
+
+/// Work out where every link whose ends are both on screen is drawn, and put
+/// its label halfway along.
 ///
 /// Labels are scaled against the camera so they stay the same size on screen:
 /// a label is only worth drawing if it can be read.
-pub fn place_link_labels(
-    mut labels: Query<(&EstateLinkLabel, &mut Transform, &mut Visibility)>,
-    ends: Query<(&NodeId, &Transform), Without<EstateLinkLabel>>,
+pub fn place_links(
+    mut segments: ResMut<LinkSegments>,
+    links: Query<&Link, With<EstateLink>>,
+    mut labels: Query<
+        (&EstateLinkLabel, &mut Transform, &mut Visibility),
+        (Without<EstateNode>, Without<EstateTerrain>),
+    >,
+    nodes: Query<(&NodeId, &Transform, &NodeHitbox), With<EstateNode>>,
+    terrains: Query<(&NodeId, &Transform, &EstateTerrain)>,
+    regions: Query<&TerrainRegion>,
     view: Query<&Projection, With<WorldView>>,
 ) {
-    if labels.is_empty() {
-        return;
-    }
     let scale = match view.single() {
         Ok(Projection::Orthographic(ortho)) => ortho.scale,
         _ => 1.0,
     };
-    let positions: HashMap<NodeId, Vec2> = ends
+
+    let mut ends: HashMap<NodeId, LinkEnd> = HashMap::new();
+    for (id, transform, hitbox) in &nodes {
+        ends.insert(
+            *id,
+            LinkEnd::Node {
+                center: transform.translation.truncate(),
+                radius: hitbox.radius + LINK_NODE_GAP,
+            },
+        );
+    }
+    for (id, transform, terrain) in &terrains {
+        ends.insert(
+            *id,
+            LinkEnd::Terrain {
+                center: transform.translation.truncate(),
+                // A terrain is keyed by the paths of everything it is inside
+                // and then its own, so its own path is the last key.
+                region: regions
+                    .iter()
+                    .find(|region| region.path.last() == Some(&terrain.path)),
+            },
+        );
+    }
+
+    let labelled: HashMap<(NodeId, NodeId), usize> = labels
         .iter()
-        .map(|(id, transform)| (*id, transform.translation.truncate()))
+        .map(|(label, _, _)| ((label.from, label.to), label.chars))
         .collect();
 
+    segments.0.clear();
+    let mut middles: HashMap<(NodeId, NodeId), Vec2> = HashMap::new();
+    for link in &links {
+        let (Some(from), Some(to)) = (ends.get(&link.from), ends.get(&link.to)) else {
+            continue;
+        };
+        let Some((start, end)) = link_segment(from, to) else {
+            continue;
+        };
+        let chars = labelled.get(&(link.from, link.to)).copied().unwrap_or(0);
+        let (label_at, gap) = place_label(start, end, chars, scale);
+        segments.0.push(LinkSegment {
+            start,
+            end,
+            color: link.color,
+            gap,
+        });
+        middles.insert((link.from, link.to), label_at);
+    }
+
     for (label, mut transform, mut visibility) in &mut labels {
-        let wanted = match (positions.get(&label.from), positions.get(&label.to)) {
-            (Some(from), Some(to)) => {
-                let middle = from.midpoint(*to);
+        let wanted = match middles.get(&(label.from, label.to)) {
+            Some(middle) => {
                 transform.translation.x = middle.x;
                 transform.translation.y = middle.y;
                 if transform.scale.x != scale {
@@ -676,10 +860,47 @@ pub fn place_link_labels(
                 }
                 Visibility::Inherited
             }
-            _ => Visibility::Hidden,
+            None => Visibility::Hidden,
         };
         if *visibility != wanted {
             *visibility = wanted;
+        }
+    }
+}
+
+/// Draw each link as an arrow.
+///
+/// The arrowhead is scaled against the camera when the view is pulled out, so
+/// which way a link points can still be made out.
+pub fn draw_links(
+    mut gizmos: Gizmos,
+    segments: Res<LinkSegments>,
+    view: Query<&Projection, With<WorldView>>,
+) {
+    let scale = match view.single() {
+        Ok(Projection::Orthographic(ortho)) => ortho.scale.max(1.0),
+        _ => 1.0,
+    };
+    for &LinkSegment {
+        start,
+        end,
+        color,
+        gap,
+    } in &segments.0
+    {
+        let along = (end - start).normalize_or_zero();
+        // Leave the middle clear for the label, if it is sitting there.
+        if gap > 0.0 {
+            let middle = start.midpoint(end);
+            gizmos.line_2d(start, middle - along * gap / 2.0, color);
+            gizmos.line_2d(middle + along * gap / 2.0, end, color);
+        } else {
+            gizmos.line_2d(start, end, color);
+        }
+
+        let back = -along * ARROW_LENGTH * scale;
+        for turn in [ARROW_SPREAD, -ARROW_SPREAD] {
+            gizmos.line_2d(end, end + Vec2::from_angle(turn).rotate(back), color);
         }
     }
 }
@@ -1135,6 +1356,97 @@ mod test_estate {
     }
 
     #[test]
+    fn a_link_is_drawn_between_the_edges_of_its_ends() {
+        let from = LinkEnd::Node {
+            center: Vec2::ZERO,
+            radius: 50.0,
+        };
+        let to = LinkEnd::Node {
+            center: Vec2::new(300.0, 0.0),
+            radius: 60.0,
+        };
+        assert_eq!(
+            link_segment(&from, &to),
+            Some((Vec2::new(50.0, 0.0), Vec2::new(240.0, 0.0)))
+        );
+    }
+
+    #[test]
+    fn a_link_to_an_open_composite_stops_at_its_terrain() {
+        let region = TerrainRegion {
+            path: vec!["shop".to_string()],
+            depth: 1,
+            centroid: Vec2::new(1000.0, 0.0),
+            radii: [400.0; crate::terrain::RIM],
+        };
+        let from = LinkEnd::Node {
+            center: Vec2::ZERO,
+            radius: 50.0,
+        };
+        // The stand-in is somewhere inside; the terrain is what counts.
+        let to = LinkEnd::Terrain {
+            center: Vec2::new(900.0, 30.0),
+            region: Some(&region),
+        };
+        let (start, end) = link_segment(&from, &to).unwrap();
+        assert_eq!(start, Vec2::new(50.0, 0.0));
+        assert!(end.distance(Vec2::new(600.0, 0.0)) < 1e-3, "{end}");
+    }
+
+    #[test]
+    fn overlapping_ends_have_nothing_drawn_between_them() {
+        let from = LinkEnd::Node {
+            center: Vec2::ZERO,
+            radius: 50.0,
+        };
+        let to = LinkEnd::Node {
+            center: Vec2::new(80.0, 0.0),
+            radius: 50.0,
+        };
+        assert_eq!(link_segment(&from, &to), None);
+    }
+
+    #[test]
+    fn a_link_leaves_room_for_its_label() {
+        // Along the label, the gap is as wide as the label.
+        let level = label_gap(10, Vec2::X, 1.0);
+        assert!(level > 10.0 * LINK_LABEL_ADVANCE * LINK_LABEL_SIZE);
+        // Across it, only as tall.
+        let upright = label_gap(10, Vec2::Y, 1.0);
+        assert!(upright < level / 3.0, "{upright} against {level}");
+        // It grows with the label as the view pulls out, and an unlabelled
+        // link has none.
+        assert_eq!(label_gap(10, Vec2::X, 2.0), level * 2.0);
+        assert_eq!(label_gap(0, Vec2::X, 1.0), 0.0);
+    }
+
+    #[test]
+    fn a_label_sits_on_a_long_link_and_beside_a_short_one() {
+        let start = Vec2::ZERO;
+
+        let (at, gap) = place_label(start, Vec2::new(600.0, 0.0), 10, 1.0);
+        assert_eq!(at, Vec2::new(300.0, 0.0));
+        assert!(gap > 0.0);
+
+        // Too short to show on both sides of the label: the label moves above
+        // it and the link is drawn whole.
+        let (at, gap) = place_label(start, Vec2::new(120.0, 0.0), 10, 1.0);
+        assert_eq!(gap, 0.0);
+        assert_eq!(at.x, 60.0);
+        assert!(at.y > 0.0, "{at}");
+
+        // Above it whichever way the link points.
+        let (at, _) = place_label(Vec2::new(120.0, 0.0), start, 10, 1.0);
+        assert!(at.y > 0.0, "{at}");
+
+        // An unlabelled link has nothing to make room for.
+        assert_eq!(
+            place_label(start, Vec2::new(120.0, 0.0), 0, 1.0),
+            (Vec2::new(60.0, 0.0), 0.0)
+        );
+    }
+
+    #[test]
     fn node_ids_are_stable_and_distinct() {
         assert_eq!(node_id("web/http"), node_id("web/http"));
         assert_ne!(node_id("web/http"), node_id("web/ssh"));
@@ -1353,6 +1665,37 @@ mod test_estate {
             let stand_in = terrain(&mut app, "shop");
             assert_eq!(app.world().get::<NodeId>(stand_in), Some(&node_id("shop")));
             assert!(app.world().get::<NodeHitbox>(stand_in).is_none());
+        }
+
+        #[test]
+        fn a_link_is_drawn_only_while_both_its_ends_are_on_screen() {
+            let mut app = app(SHOP);
+            // `shop` to `assets` and `shop` to `web`. The third link is
+            // between two of `shop`'s components, which aren't on screen.
+            assert_eq!(app.world().resource::<LinkSegments>().0.len(), 2);
+
+            // Open, `shop` still has its two links, and the one inside it
+            // appears.
+            open(&mut app, "shop");
+            app.update();
+            assert_eq!(app.world().resource::<LinkSegments>().0.len(), 3);
+
+            // Each stops short of the node it points at.
+            let web = where_node(&mut app, "web");
+            let ends: Vec<Vec2> = app
+                .world()
+                .resource::<LinkSegments>()
+                .0
+                .iter()
+                .map(|segment| segment.end)
+                .collect();
+            assert!(
+                ends.iter().any(|end| {
+                    let short = end.distance(web);
+                    short > 50.0 && short < 70.0
+                }),
+                "{ends:?} around {web}"
+            );
         }
 
         #[test]
