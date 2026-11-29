@@ -1,4 +1,4 @@
-use crate::node::{ExcludeFromSelection, NodeHitbox, Selected, WorldView};
+use crate::node::{NodeHitbox, Selected, WorldView};
 use crate::ui::gating::UiPointerState;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -48,6 +48,33 @@ pub fn is_visible(visibility: Option<&Visibility>) -> bool {
     visibility != Some(&Visibility::Hidden)
 }
 
+/// Everything in the world a click can land on.
+type Clickable<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static NodeHitbox,
+        Option<&'static Visibility>,
+    ),
+>;
+
+/// The visible node under `world_position`, if there is one.
+fn clicked_node(world_position: Vec2, nodes: &Clickable) -> Option<Entity> {
+    node_at(
+        world_position,
+        nodes.iter().map(|(entity, transform, hitbox, vis)| {
+            (
+                entity,
+                transform.translation.truncate(),
+                hitbox.radius,
+                is_visible(vis),
+            )
+        }),
+    )
+}
+
 /// Where the cursor is in world space, if it's over the window.
 pub fn cursor_world_position(
     windows: &Query<&Window, With<PrimaryWindow>>,
@@ -92,10 +119,7 @@ pub fn handle_node_selection(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     mut commands: Commands,
-    node_query: Query<
-        (Entity, &Transform, &NodeHitbox, Option<&Visibility>),
-        Without<ExcludeFromSelection>,
-    >,
+    node_query: Clickable,
     mut selection_set: ResMut<SelectionSet>,
     mut pending: Local<Option<PendingPress>>,
 ) {
@@ -112,19 +136,8 @@ pub fn handle_node_selection(
                 origin,
                 // Hit-tested now rather than on release: if this turns out to be
                 // a drag, the node will have moved out from under the pointer.
-                node: cursor_world_position(&windows, &camera_query).and_then(|world_position| {
-                    node_at(
-                        world_position,
-                        node_query.iter().map(|(entity, transform, hitbox, vis)| {
-                            (
-                                entity,
-                                transform.translation.truncate(),
-                                hitbox.radius,
-                                is_visible(vis),
-                            )
-                        }),
-                    )
-                }),
+                node: cursor_world_position(&windows, &camera_query)
+                    .and_then(|world_position| clicked_node(world_position, &node_query)),
             }),
             _ => None,
         };
@@ -194,7 +207,7 @@ pub fn start_node_drag(
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     mut drag_state: ResMut<DragState>,
     mut commands: Commands,
-    node_query: Query<(Entity, &Transform, &NodeHitbox, Option<&Visibility>)>,
+    node_query: Clickable,
 ) {
     // Don't start drag if the pointer is over blocking UI
     if ui_pointer.over_ui_blocking {
@@ -210,19 +223,7 @@ pub fn start_node_drag(
         return;
     };
 
-    let hit = node_at(
-        world_position,
-        node_query.iter().map(|(entity, transform, hitbox, vis)| {
-            (
-                entity,
-                transform.translation.truncate(),
-                hitbox.radius,
-                is_visible(vis),
-            )
-        }),
-    );
-
-    if let Some(entity) = hit
+    if let Some(entity) = clicked_node(world_position, &node_query)
         && let Ok((_, transform, _, _)) = node_query.get(entity)
     {
         let node_pos = transform.translation.truncate();
@@ -243,20 +244,7 @@ pub fn update_node_drag(
         return;
     };
 
-    let Ok(window) = windows.single() else {
-        return;
-    };
-
-    let Some(cursor_position) = window.cursor_position() else {
-        return;
-    };
-
-    let Ok((camera, camera_transform)) = camera_query.single() else {
-        return;
-    };
-
-    // Convert screen coordinates to world coordinates
-    let Ok(world_position) = camera.viewport_to_world_2d(camera_transform, cursor_position) else {
+    let Some(world_position) = cursor_world_position(&windows, &camera_query) else {
         return;
     };
 

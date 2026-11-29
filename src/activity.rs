@@ -21,7 +21,6 @@ pub struct ActivityLine {
 pub fn update_activity_line_positions(
     mut activity_query: Query<(&ActivityLine, &mut Transform)>,
     node_query: Query<(&Transform, &NodeId), Without<ActivityLine>>,
-    _time: Res<Time>,
 ) {
     // Build map of node ids to positions
     let mut positions = std::collections::HashMap::new();

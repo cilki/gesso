@@ -53,11 +53,6 @@ pub struct Offline;
 #[derive(Component)]
 pub struct NeedsCredentials;
 
-/// Marker for nodes that the generic node-selection handler must ignore (nodes
-/// with a selection mechanism of their own). They're still draggable.
-#[derive(Component)]
-pub struct ExcludeFromSelection;
-
 /// Marks a node standing in for something finer-grained than its [`NodeId`]
 /// names. Such a node borrows the id of the node it belongs to (or has none)
 /// and carries its own key here, which is what tells the two apart.
