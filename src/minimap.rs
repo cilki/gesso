@@ -169,18 +169,20 @@ pub fn update_minimap(
     // Reposition the camera viewport rectangle.
     if let Ok((cam_tf, Projection::Orthographic(ortho))) = camera_query.single() {
         let cam = cam_tf.translation.truncate();
-        let half = Vec2::new(
-            ortho.area.width() * ortho.scale / 2.0,
-            ortho.area.height() * ortho.scale / 2.0,
-        );
-        let (lx, ly) = to_local(cam.x - half.x, cam.y + half.y);
-        let (rx, ry) = to_local(cam.x + half.x, cam.y - half.y);
+        // `area` is what the camera sees around itself in world units, so the
+        // zoom is already in it.
+        let (lx, ly) = to_local(cam.x + ortho.area.min.x, cam.y + ortho.area.max.y);
+        let (rx, ry) = to_local(cam.x + ortho.area.max.x, cam.y + ortho.area.min.y);
         if let Ok(mut node) = rect_query.single_mut() {
+            // A view that runs off the top or the left is drawn from that edge,
+            // and is that much smaller: the far corner stays where it is. The
+            // panel clips what runs off the other two edges.
+            let (left, top) = (lx.max(0.0), ly.max(0.0));
             let wanted = [
-                Val::Px(lx.max(0.0)),
-                Val::Px(ly.max(0.0)),
-                Val::Px((rx - lx).max(0.0)),
-                Val::Px((ry - ly).max(0.0)),
+                Val::Px(left),
+                Val::Px(top),
+                Val::Px((rx - left).max(0.0)),
+                Val::Px((ry - top).max(0.0)),
             ];
             if [node.left, node.top, node.width, node.height] != wanted {
                 [node.left, node.top, node.width, node.height] = wanted;
@@ -268,14 +270,16 @@ mod test_minimap {
         dots
     }
 
-    /// Where the dot for a node at `(x, y)` goes in the default viewport.
-    fn dot_at(x: f32, y: f32) -> [f32; 2] {
+    /// Where the world's `(x, y)` is in the default viewport.
+    fn local(x: f32, y: f32) -> [f32; 2] {
         let viewport = MinimapViewport::default();
         let scale = viewport.width.min(viewport.height) / (FIXED_WORLD * 2.0) * 0.9;
-        [
-            (x + FIXED_WORLD) * scale - 3.0,
-            (FIXED_WORLD - y) * scale - 3.0,
-        ]
+        [(x + FIXED_WORLD) * scale, (FIXED_WORLD - y) * scale]
+    }
+
+    /// Where the dot for a node at `(x, y)` goes in the default viewport.
+    fn dot_at(x: f32, y: f32) -> [f32; 2] {
+        local(x, y).map(|px| px - 3.0)
     }
 
     #[test]
@@ -351,5 +355,74 @@ mod test_minimap {
         app.update();
         let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
         assert_eq!(places, [dot_at(-1000.0, 0.0), dot_at(1000.0, -500.0)]);
+    }
+
+    /// Where the viewport rectangle is after a frame with the camera at
+    /// `(x, y)`, looking at an 800 by 600 window at `zoom`: left, top, width
+    /// and height.
+    fn rect_for_camera(x: f32, y: f32, zoom: f32) -> [f32; 4] {
+        use bevy::camera::CameraProjection;
+
+        let mut app = app();
+        app.world_mut()
+            .spawn((MinimapViewportRect, Node::default()));
+        let mut ortho = OrthographicProjection::default_2d();
+        ortho.scale = zoom;
+        // What Bevy does with the window's size each frame, which is where
+        // `area` comes from.
+        ortho.update(800.0, 600.0);
+        app.world_mut().spawn((
+            WorldView,
+            Transform::from_xyz(x, y, 0.0),
+            Projection::Orthographic(ortho),
+        ));
+        app.update();
+
+        let world = app.world_mut();
+        let node = world
+            .query_filtered::<&Node, With<MinimapViewportRect>>()
+            .single(world)
+            .unwrap();
+        [node.left, node.top, node.width, node.height].map(|val| match val {
+            Val::Px(px) => px,
+            other => panic!("the rectangle isn't placed in pixels: {other:?}"),
+        })
+    }
+
+    /// The rectangle from the world's `(left, top)` to its `(right, bottom)`
+    /// in the default viewport: left, top, width and height.
+    fn rect_around(left: f32, top: f32, right: f32, bottom: f32) -> [f32; 4] {
+        let [l, t] = local(left, top);
+        let [r, b] = local(right, bottom);
+        [l, t, r - l, b - t]
+    }
+
+    #[test]
+    fn the_viewport_rectangle_is_what_the_camera_sees() {
+        // An 800 by 600 window shows that much of the world at a zoom of 1,
+        // twice as much pulled out to 2 and half as much pushed in to 0.5.
+        assert_eq!(
+            rect_for_camera(500.0, -200.0, 1.0),
+            rect_around(100.0, 100.0, 900.0, -500.0)
+        );
+        assert_eq!(
+            rect_for_camera(500.0, -200.0, 2.0),
+            rect_around(-300.0, 400.0, 1300.0, -800.0)
+        );
+        assert_eq!(
+            rect_for_camera(500.0, -200.0, 0.5),
+            rect_around(300.0, -50.0, 700.0, -350.0)
+        );
+    }
+
+    #[test]
+    fn a_view_off_the_edge_keeps_its_far_corner() {
+        // The view spans -2600..-1000 across and 2400..1200 down, and the
+        // minimap starts at -2000 and 2000: the rectangle starts at the
+        // minimap's corner and still ends where the view does.
+        assert_eq!(
+            rect_for_camera(-1800.0, 1800.0, 2.0),
+            rect_around(-FIXED_WORLD, FIXED_WORLD, -1000.0, 1200.0)
+        );
     }
 }
