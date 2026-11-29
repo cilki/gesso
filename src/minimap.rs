@@ -3,8 +3,10 @@
 //!
 //! The minimap is a `bevy_ui` panel node, each world node is drawn as a small
 //! absolutely-positioned dot child, and the viewport rectangle is a bordered
-//! child node. Dots are rebuilt each frame
-//! (cheap for the node counts involved); the viewport rect is repositioned.
+//! child node. Each frame the dots and the rectangle are moved to where they
+//! belong, and nothing is written for one that is already there: `bevy_ui`
+//! lays a tree out again whenever a `Node` in it changes, and the minimap of
+//! a world that has come to rest shouldn't be laid out every frame.
 
 use crate::node::{NodeId, WorldView};
 use crate::ui::gating::BlocksWorldInput;
@@ -95,24 +97,28 @@ pub fn spawn_minimap(mut commands: Commands, viewport: Res<MinimapViewport>) {
     ));
 }
 
-/// Rebuild node dots and reposition the viewport rectangle each frame.
+/// Every dot, to move it. The `Without` is what keeps this `Node` access apart
+/// from the viewport rectangle's.
+type Dots<'w, 's> =
+    Query<'w, 's, (Entity, &'static mut Node), (With<MinimapDot>, Without<MinimapViewportRect>)>;
+
+/// Keep a dot on every visible node and the viewport rectangle on the camera.
+///
+/// Dots are all alike, so they are handed out to the nodes in whatever order
+/// both come: one is spawned only when there are more nodes than dots, and
+/// despawned only when there are fewer.
 pub fn update_minimap(
     mut commands: Commands,
     viewport: Res<MinimapViewport>,
     panel_query: Query<Entity, With<Minimap>>,
-    dots_query: Query<Entity, With<MinimapDot>>,
+    mut dots_query: Dots,
     nodes_query: Query<(&Transform, Option<&Visibility>), With<NodeId>>,
     camera_query: Query<(&Transform, &Projection), With<WorldView>>,
-    mut rect_query: Query<&mut Node, With<MinimapViewportRect>>,
+    mut rect_query: Query<&mut Node, (With<MinimapViewportRect>, Without<MinimapDot>)>,
 ) {
     let Ok(panel) = panel_query.single() else {
         return;
     };
-
-    // Rebuild dots from scratch (node counts are small).
-    for dot in dots_query.iter() {
-        commands.entity(dot).despawn();
-    }
 
     let world_span = FIXED_WORLD * 2.0;
     let scale = (viewport.width / world_span).min(viewport.height / world_span) * 0.9;
@@ -121,6 +127,7 @@ pub fn update_minimap(
         ((wx + FIXED_WORLD) * scale, (FIXED_WORLD - wy) * scale)
     };
 
+    let mut dots = dots_query.iter_mut();
     for (transform, visibility) in nodes_query.iter() {
         // Hidden nodes get no dot either.
         if visibility == Some(&Visibility::Hidden) {
@@ -128,20 +135,35 @@ pub fn update_minimap(
         }
         let pos = transform.translation;
         let (lx, ly) = to_local(pos.x, pos.y);
-        commands.entity(panel).with_children(|parent| {
-            parent.spawn((
-                MinimapDot,
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(lx - 3.0),
-                    top: Val::Px(ly - 3.0),
-                    width: Val::Px(6.0),
-                    height: Val::Px(6.0),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb_u8(100, 150, 255)),
-            ));
-        });
+        let (left, top) = (Val::Px(lx - 3.0), Val::Px(ly - 3.0));
+        match dots.next() {
+            Some((_, mut node)) => {
+                if node.left != left || node.top != top {
+                    node.left = left;
+                    node.top = top;
+                }
+            }
+            None => {
+                commands.entity(panel).with_children(|parent| {
+                    parent.spawn((
+                        MinimapDot,
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left,
+                            top,
+                            width: Val::Px(6.0),
+                            height: Val::Px(6.0),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb_u8(100, 150, 255)),
+                    ));
+                });
+            }
+        }
+    }
+    // More dots than there are nodes to put them on.
+    for (dot, _) in dots {
+        commands.entity(dot).despawn();
     }
 
     // Reposition the camera viewport rectangle.
@@ -154,10 +176,15 @@ pub fn update_minimap(
         let (lx, ly) = to_local(cam.x - half.x, cam.y + half.y);
         let (rx, ry) = to_local(cam.x + half.x, cam.y - half.y);
         if let Ok(mut node) = rect_query.single_mut() {
-            node.left = Val::Px(lx.max(0.0));
-            node.top = Val::Px(ly.max(0.0));
-            node.width = Val::Px((rx - lx).max(0.0));
-            node.height = Val::Px((ry - ly).max(0.0));
+            let wanted = [
+                Val::Px(lx.max(0.0)),
+                Val::Px(ly.max(0.0)),
+                Val::Px((rx - lx).max(0.0)),
+                Val::Px((ry - ly).max(0.0)),
+            ];
+            if [node.left, node.top, node.width, node.height] != wanted {
+                [node.left, node.top, node.width, node.height] = wanted;
+            }
         }
     }
 }
@@ -183,5 +210,146 @@ impl Plugin for MinimapPlugin {
         app.init_resource::<MinimapViewport>()
             .add_systems(Startup, spawn_minimap)
             .add_systems(Update, (update_minimap, update_responsive_ui));
+    }
+}
+
+#[cfg(test)]
+mod test_minimap {
+    use super::*;
+
+    /// How many dots had their `Node` written by the last `update_minimap`.
+    #[derive(Resource, Default)]
+    struct Moved(usize);
+
+    fn count_moved(mut moved: ResMut<Moved>, dots: Query<(), (With<MinimapDot>, Changed<Node>)>) {
+        moved.0 = dots.iter().count();
+    }
+
+    /// A minimap panel in a world with nothing else in it.
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<MinimapViewport>()
+            .init_resource::<Moved>()
+            .add_systems(Update, (update_minimap, count_moved).chain());
+        app.world_mut().spawn((Minimap, Node::default()));
+        app
+    }
+
+    fn spawn_node(app: &mut App, id: u64, x: f32, y: f32) -> Entity {
+        app.world_mut()
+            .spawn((
+                NodeId(id),
+                Transform::from_xyz(x, y, 0.0),
+                Visibility::Inherited,
+            ))
+            .id()
+    }
+
+    /// Every dot and where it is, sorted so the order dots come in doesn't
+    /// matter.
+    fn dots(app: &mut App) -> Vec<(Entity, [f32; 2])> {
+        let world = app.world_mut();
+        let panel = world
+            .query_filtered::<Entity, With<Minimap>>()
+            .single(world)
+            .unwrap();
+        let mut dots: Vec<(Entity, [f32; 2])> = world
+            .query_filtered::<(Entity, &Node, &ChildOf), With<MinimapDot>>()
+            .iter(world)
+            .map(|(entity, node, parent)| {
+                assert_eq!(parent.parent(), panel, "a dot is outside the minimap");
+                let (Val::Px(left), Val::Px(top)) = (node.left, node.top) else {
+                    panic!("a dot isn't placed in pixels: {node:?}");
+                };
+                (entity, [left, top])
+            })
+            .collect();
+        dots.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        dots
+    }
+
+    /// Where the dot for a node at `(x, y)` goes in the default viewport.
+    fn dot_at(x: f32, y: f32) -> [f32; 2] {
+        let viewport = MinimapViewport::default();
+        let scale = viewport.width.min(viewport.height) / (FIXED_WORLD * 2.0) * 0.9;
+        [
+            (x + FIXED_WORLD) * scale - 3.0,
+            (FIXED_WORLD - y) * scale - 3.0,
+        ]
+    }
+
+    #[test]
+    fn every_visible_node_gets_a_dot() {
+        let mut app = app();
+        spawn_node(&mut app, 1, -1000.0, 0.0);
+        spawn_node(&mut app, 2, 0.0, 500.0);
+        let hidden = spawn_node(&mut app, 3, 1000.0, 0.0);
+        app.world_mut()
+            .entity_mut(hidden)
+            .insert(Visibility::Hidden);
+        app.update();
+
+        let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
+        assert_eq!(places, [dot_at(-1000.0, 0.0), dot_at(0.0, 500.0)]);
+    }
+
+    #[test]
+    fn a_world_at_rest_leaves_its_dots_alone() {
+        let mut app = app();
+        let node = spawn_node(&mut app, 1, -1000.0, 0.0);
+        spawn_node(&mut app, 2, 0.0, 500.0);
+        // One frame to spawn the dots, one for their spawning to stop counting
+        // as a change.
+        app.update();
+        app.update();
+        let before = dots(&mut app);
+
+        app.update();
+        // The same entities, and not one of them written to: a `Node` that
+        // changes has its whole tree laid out again.
+        assert_eq!(dots(&mut app), before);
+        assert_eq!(app.world().resource::<Moved>().0, 0);
+
+        // A node that moves takes its dot with it, and only its own.
+        app.world_mut()
+            .entity_mut(node)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation
+            .x = -500.0;
+        app.update();
+        assert_eq!(app.world().resource::<Moved>().0, 1);
+        let after = dots(&mut app);
+        assert_eq!(after[0], (before[0].0, dot_at(-500.0, 0.0)));
+        assert_eq!(after[1], before[1]);
+    }
+
+    #[test]
+    fn dots_come_and_go_with_their_nodes() {
+        let mut app = app();
+        let first = spawn_node(&mut app, 1, -1000.0, 0.0);
+        let second = spawn_node(&mut app, 2, 0.0, 500.0);
+        app.update();
+        assert_eq!(dots(&mut app).len(), 2);
+
+        // Hiding a node takes its dot away, and the one left is where the
+        // node still showing is.
+        app.world_mut().entity_mut(first).insert(Visibility::Hidden);
+        app.update();
+        let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
+        assert_eq!(places, [dot_at(0.0, 500.0)]);
+
+        app.world_mut().entity_mut(second).despawn();
+        app.update();
+        assert!(dots(&mut app).is_empty());
+
+        // And a node that appears gets one.
+        spawn_node(&mut app, 3, 1000.0, -500.0);
+        app.world_mut()
+            .entity_mut(first)
+            .insert(Visibility::Inherited);
+        app.update();
+        let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
+        assert_eq!(places, [dot_at(-1000.0, 0.0), dot_at(1000.0, -500.0)]);
     }
 }

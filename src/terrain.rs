@@ -203,13 +203,15 @@ fn colors_for(path: &[String], depth: usize) -> (Color, Color) {
     (fill, label)
 }
 
-/// Build an empty mesh with the right topology/usage; geometry is filled in by
-/// [`update_terrain_bounds`].
-fn empty_blob_mesh() -> Mesh {
-    Mesh::new(
+/// Build the blob mesh for the given rim radii, with the right topology/usage.
+/// [`update_terrain_bounds`] rewrites the geometry whenever the rim moves.
+fn blob_mesh(radii: &[f32; RIM]) -> Mesh {
+    let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
-    )
+    );
+    write_blob_mesh(&mut mesh, radii);
+    mesh
 }
 
 /// Rewrite `mesh` as a centroid-fan blob from the given rim radii (local space,
@@ -305,7 +307,10 @@ pub fn rebuild_terrains(
             continue;
         }
         let (fill, label_color) = colors_for(path, *depth);
-        let mesh = meshes.add(empty_blob_mesh());
+        // Drawn as it starts out, so the mesh always matches the region's
+        // radii and `update_terrain_bounds` only has to write what changes.
+        let radii = [MIN_RADIUS; RIM];
+        let mesh = meshes.add(blob_mesh(&radii));
         let z = FILL_Z + *depth as f32;
         let centroid = seeds
             .get(path)
@@ -317,7 +322,7 @@ pub fn rebuild_terrains(
                 path: path.clone(),
                 depth: *depth,
                 centroid,
-                radii: [MIN_RADIUS; RIM],
+                radii,
             },
             Mesh2d(mesh),
             MeshMaterial2d(materials.add(ColorMaterial::from(fill))),
@@ -422,16 +427,22 @@ pub fn update_terrain_bounds(
 
         // Ease current bounds toward the (rounded) target.
         region.centroid = region.centroid.lerp(target_centroid, t);
+        let mut radii = region.radii;
         for i in 0..RIM {
-            let current = region.radii[i];
-            region.radii[i] = current + (smoothed[i] - current) * t;
+            radii[i] += (smoothed[i] - radii[i]) * t;
         }
 
         transform.translation.x = region.centroid.x;
         transform.translation.y = region.centroid.y;
 
-        if let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) {
-            write_blob_mesh(&mut mesh, &region.radii);
+        // The easing stops at the target a second or two after the members
+        // do, and from then on the mesh is already right. Writing it anyway
+        // would mark it changed, and a changed mesh is uploaded again.
+        if radii != region.radii {
+            region.radii = radii;
+            if let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) {
+                write_blob_mesh(&mut mesh, &region.radii);
+            }
         }
 
         // Place the label against the blob's top edge (inside it, by
@@ -504,6 +515,123 @@ mod test {
             centroid: Vec2::ZERO,
             radii,
         }
+    }
+
+    /// How many times a terrain's mesh has been rewritten.
+    #[derive(Resource, Default)]
+    struct Rewrites(usize);
+
+    fn count_rewrites(mut events: MessageReader<AssetEvent<Mesh>>, mut rewrites: ResMut<Rewrites>) {
+        rewrites.0 += events
+            .read()
+            .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+            .count();
+    }
+
+    /// The terrain systems on their own, at sixty frames a second.
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<ColorMaterial>()
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(1.0 / 60.0),
+            ))
+            .init_resource::<TerrainLevels>()
+            .init_resource::<TerrainLabelPlacement>()
+            .init_resource::<Rewrites>()
+            // The sprite plugin's doing in the program, and what makes a region
+            // something `update_terrain_bounds` can see.
+            .register_required_components::<Mesh2d, Visibility>()
+            .add_systems(
+                PostUpdate,
+                (rebuild_terrains, update_terrain_bounds).chain(),
+            )
+            .add_systems(Last, count_rewrites);
+        app
+    }
+
+    fn spawn_member(app: &mut App, key: &str, x: f32, y: f32) -> Entity {
+        app.world_mut()
+            .spawn((
+                TerrainMember {
+                    segments: vec![(key.to_string(), key.to_string())],
+                },
+                Transform::from_xyz(x, y, 0.0),
+            ))
+            .id()
+    }
+
+    /// How many vertices the mesh of the only terrain has.
+    fn drawn_vertices(app: &mut App) -> usize {
+        let world = app.world_mut();
+        let handle = world
+            .query_filtered::<&Mesh2d, With<TerrainRegion>>()
+            .single(world)
+            .expect("there is one terrain")
+            .0
+            .clone();
+        world
+            .resource::<Assets<Mesh>>()
+            .get(&handle)
+            .expect("the terrain has a mesh")
+            .count_vertices()
+    }
+
+    #[test]
+    fn a_terrain_is_drawn_even_if_it_never_has_to_grow() {
+        // One member, so the terrain wants to be the smallest circle there is,
+        // which is what it starts out as: its rim never moves.
+        let mut app = app();
+        spawn_member(&mut app, "a", 0.0, 0.0);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(drawn_vertices(&mut app), RIM + 1);
+        assert_eq!(app.world().resource::<Rewrites>().0, 0);
+    }
+
+    #[test]
+    fn a_terrain_at_rest_stops_rewriting_its_mesh() {
+        let mut app = app();
+        let member = spawn_member(&mut app, "a", 0.0, 0.0);
+        spawn_member(&mut app, "a", 600.0, 0.0);
+
+        // Ten seconds, which is far longer than the rim takes to ease out to
+        // its members.
+        for _ in 0..600 {
+            app.update();
+        }
+        let growing = app.world().resource::<Rewrites>().0;
+        assert!(growing > 0, "the terrain never grew to take in its members");
+        let region = app
+            .world_mut()
+            .query::<&TerrainRegion>()
+            .single(app.world())
+            .unwrap();
+        assert!(
+            region.radius_toward(Vec2::new(600.0, 0.0)) > 300.0,
+            "{:?}",
+            region.radii
+        );
+
+        // A changed mesh is uploaded again, so one that is right is left be.
+        for _ in 0..60 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<Rewrites>().0, growing);
+
+        // Until a member moves.
+        app.world_mut()
+            .entity_mut(member)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation
+            .y = -400.0;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(app.world().resource::<Rewrites>().0 > growing);
     }
 
     #[test]
