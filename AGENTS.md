@@ -57,13 +57,17 @@ depth.
   leaving them to `link::render_links`, from which they are hidden: as arrows
   from edge to edge, stopping at a terrain's rim, with a gap for the label.
 - `sync_estate` reconciles the world with the graph, keyed by path, so a reload
-  keeps whatever is unchanged where it was. It never runs while the left button
+  keeps the entity of whatever is unchanged, and the estate is arranged again
+  around where it was. It never runs while the left button
   is down: the selection and drag systems hold on to the entity under a press.
 - Estates are arranged by `estate_layout`, and the plugin switches the force
-  layout and the terrain layout off. Neither comes to rest in the time anyone
-  waits for a picture. The estate layout keeps sibling _units_ (a closed node,
-  or an open composite and everything in it) apart as a constraint, pulls
-  linked ones together, and cools (`LayoutHeat`) so it always settles.
+  layout and the terrain layout off. Nothing is simulated: `arrange` is a pure
+  function of the graph and what is open, so the same estate is the same
+  picture every time. Siblings are rectangles (a cell for a closed node, the
+  room its terrain takes for an open composite) packed on a lattice with
+  linked ones side by side. Each node glides to its `Slot` and is then left
+  alone; a dragged node takes its slot with it until the estate is next
+  arranged. Estate nodes are kinematic bodies, so the physics never moves one.
 
 **The model** (`model`) is the typed description of a virtual estate that a
 `.ron` file is written in: `Estate([ ... ])` around a flat list of `Element`s.

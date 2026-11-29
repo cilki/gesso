@@ -4,659 +4,839 @@
 //! node at a time under a user who is watching. An estate arrives all at once,
 //! is redrawn whenever its file is saved, and may be drawn once and never
 //! looked at again (`gesso render`), so it needs an arrangement that is
-//! readable within a second and stays put. [`EstatePlugin`](crate::estate::EstatePlugin)
-//! switches the force layout and the terrain layout off and runs this instead.
+//! readable at once and stays put. [`EstatePlugin`](crate::estate::EstatePlugin)
+//! switches the force layout and the terrain layout off and uses this instead.
 //!
-//! The layout works on _units_. A closed node is a unit, and so is an open
-//! composite together with everything inside it, which moves as one piece. The
-//! units inside the same thing are _siblings_, and every rule is between
-//! siblings, so the estate is arranged one level at a time: the top level
-//! first, then the inside of each open composite on its own.
+//! Nothing here is simulated. [`arrange`] works out where everything goes, as
+//! a pure function of the graph and of what is open in it: the same estate is
+//! the same picture every time. Each node is then given its place as a
+//! [`Slot`], and [`glide_to_slots`] moves it there and leaves it alone.
 //!
-//! - Two siblings are kept apart: by a comfortable gap if both are nodes, and
-//!   by enough that their terrains don't touch if either is an open composite.
-//! - Two linked siblings are drawn together until they are a link's length
-//!   apart.
-//! - Siblings that have drifted further from the middle of their group than
-//!   the group needs are drawn back in, so nothing is left out on its own.
+//! The estate is arranged one level at a time, from the inside out. Whatever is
+//! inside the same thing is a group of _siblings_, and each sibling is a
+//! rectangle: a cell for a closed node, and for an open composite as much as
+//! the terrain around its own arrangement takes up. [`pack`] puts the
+//! rectangles of a group on a lattice,
 //!
-//! Keeping apart is a constraint, satisfied almost completely every frame,
-//! while the other two only pull gently. So a unit linked to several others
-//! ends up among them without ever being pulled onto one, and a group is
-//! never drawn in tighter than it can pack.
+//! - never overlapping,
+//! - with linked siblings next to each other, in line where they can be, and
+//! - otherwise in the order of the file, in rows, in as small and as
+//!   screen-shaped an area as they fit.
 //!
-//! The pulls also fade. Links can ask for more than fits (ten nodes all linked
-//! to one can't all be a link's length from it and a gap from each other), and
-//! an arrangement that keeps trying never comes to rest. So the layout has
-//! [`LayoutHeat`]: full when something changes, gone a few seconds later,
-//! leaving only the constraints, which are satisfied and so move nothing.
+//! A link between nodes inside two different things counts as a link between
+//! those two things, so what is related ends up close whether or not it is
+//! open.
 //!
-//! Like [`crate::terrain_layout`], this moves `Transform`s directly.
+//! A node the user is dragging is theirs: its slot follows it, so it stays
+//! where it is put down. That lasts until the estate is next arranged (when
+//! something is opened or closed, or the file changes).
 
 use crate::drag::Dragging;
-use crate::estate::{EstateGraph, EstateNode, EstateTerrain};
-use crate::link::Link;
-use crate::node::NodeId;
-use crate::terrain::{BASE_PADDING, LEVEL_PADDING, TerrainLevels};
+use crate::estate::{EstateNode, Presence};
+use crate::graph::Graph;
+use crate::terrain::{BASE_PADDING, LEVEL_PADDING, RIM, enclosing_rim};
+use bevy::platform::collections::HashMap as FastMap;
 use bevy::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-/// The closest two sibling nodes settle to, center to center. Wide enough that
-/// the cards under two nodes side by side don't overlap.
-const NODE_GAP: f32 = 240.0;
+/// The room a closed node is given: its icon in the middle, the card under it,
+/// and enough left over for the cards of two neighbors not to touch.
+pub const CELL: f32 = 280.0;
 
-/// The closest a node comes to the edge of a sibling's terrain.
-const NODE_CLEARANCE: f32 = 110.0;
+/// How many steps of the lattice a cell is across. A finer lattice packs open
+/// composites, which come in every size, more tightly; a coarser one keeps
+/// more nodes in line with each other.
+const CELL_STEPS: i32 = 2;
 
-/// The closest the edges of two sibling terrains come. More than the terrain
-/// layout asks for, so it has nothing left to correct.
-const TERRAIN_CLEARANCE: f32 = 90.0;
+/// One step of the lattice, in world units.
+const STEP: f32 = CELL / CELL_STEPS as f32;
 
-/// How far apart the edges of two linked units may be before the link pulls
-/// them together.
-const LINK_LENGTH: f32 = 380.0;
+/// The room left clear around a terrain, on each side.
+const TERRAIN_MARGIN: f32 = 20.0;
 
-/// How much room a group of siblings is given before the ones on the outside
-/// are drawn in, as a multiple of the radius its members would need if they
-/// packed perfectly. Loose enough that drawing in never competes with keeping
-/// apart.
-const GROUP_SLACK: f32 = 1.5;
+/// The room left above a terrain for its name.
+const TERRAIN_LABEL_ROOM: f32 = 36.0;
 
-/// Fraction of a too-long link, or of a sibling's distance outside its group,
-/// closed per second.
-const PULL_RATE: f32 = 2.5;
+/// How much wider than tall a group of siblings is allowed to grow, which is
+/// roughly the shape of the window it is seen through.
+const ASPECT: f32 = 1.6;
 
-/// Ceiling on how fast a link pulls, in world units per second. Low enough
-/// that the constraints always win.
-const MAX_PULL_SPEED: f32 = 300.0;
+/// How many times [`pack`] goes over an arrangement looking for a move that
+/// shortens its links. It nearly always runs out of moves first.
+const TIDY_ROUNDS: usize = 12;
 
-/// How long the pulls take to fade once nothing is changing, in seconds.
-const COOLING_SECS: f32 = 5.0;
+/// Fraction of the way to its slot a node covers per second, which makes it
+/// slow down as it arrives.
+const GLIDE_RATE: f32 = 8.0;
 
-/// How strongly the layout is still pulling, from 1 (something just changed)
-/// down to 0 (it has come to rest).
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
-pub struct LayoutHeat(pub f32);
+/// The slowest a node glides, in world units per second, so that arriving
+/// takes a moment rather than forever.
+const GLIDE_MIN_SPEED: f32 = 120.0;
 
-impl Default for LayoutHeat {
-    fn default() -> Self {
-        Self(1.0)
-    }
+/// Where the layout has put a node. [`glide_to_slots`] takes the node there.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Slot(pub Vec2);
+
+/// A rectangle of lattice steps. `y` grows downward, so the rows of a group
+/// read from the top like the lines of the file they come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
 }
 
-/// How many times a frame the keep-apart constraints are gone over, and how
-/// much of each shortfall one pass closes. Together they close nearly all of
-/// it, without the overshoot of closing it in one step when constraints
-/// disagree.
-const PASSES: usize = 4;
-const STIFFNESS: f32 = 0.5;
-
-/// Ceiling on how fast the layout moves a node, in world units per second, so
-/// that even a large correction is something the eye can follow.
-const MAX_SPEED: f32 = 900.0;
-
-/// A node as the layout sees it.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Body {
-    pub position: Vec2,
-    /// Every open composite the node is inside, outermost first. Nodes whose
-    /// innermost one is the same are siblings.
-    pub inside: Vec<usize>,
-    /// Held nodes push others but aren't moved: the user has hold of them.
-    pub held: bool,
+/// How two stretches of one axis lie: the steps between them, and whether one
+/// is wholly alongside the other, so that a straight line can join them.
+fn along(a: i32, a_len: i32, b: i32, b_len: i32) -> (i32, bool) {
+    let gap = (b - (a + a_len)).max(a - (b + b_len)).max(0);
+    let in_line = (a <= b && b + b_len <= a + a_len) || (b <= a && a + a_len <= b + b_len);
+    (gap, in_line)
 }
 
-/// One end of a link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum End {
-    /// The body at this index.
-    Body(usize),
-    /// An open composite: every body with this in its [`Body::inside`].
-    Ground(usize),
+/// What a link between two rectangles costs: one when they are side by side
+/// and in line, more for every step between them, and one more again when the
+/// link would have to turn a corner.
+fn apart(a: &Span, b: &Span) -> i32 {
+    let (gap_x, in_column) = along(a.x, a.w, b.x, b.w);
+    let (gap_y, in_row) = along(a.y, a.h, b.y, b.h);
+    1 + gap_x + gap_y + i32::from(!in_column && !in_row)
 }
 
-/// Something the layout moves as one piece.
-struct Unit {
-    /// The bodies that move with it.
-    members: Vec<usize>,
-    /// What it is inside; units with the same value are siblings.
-    parent: Option<usize>,
-    /// How far past its outermost member its terrain is drawn. Zero for a
-    /// node, which has no terrain.
-    padding: f32,
-    /// Whether a member is held, which pins the whole unit.
-    held: bool,
+/// Rectangles on the lattice, and which of them has each step of it.
+struct Lattice {
+    spans: Vec<Option<Span>>,
+    taken: FastMap<(i32, i32), usize>,
 }
 
-impl Unit {
-    fn is_ground(&self) -> bool {
-        self.padding > 0.0
+impl Lattice {
+    /// Whether `unit` could be at `span`: nothing else has any of it.
+    fn free(&self, unit: usize, span: &Span) -> bool {
+        (span.y..span.y + span.h).all(|y| {
+            (span.x..span.x + span.w)
+                .all(|x| self.taken.get(&(x, y)).is_none_or(|owner| *owner == unit))
+        })
     }
 
-    /// The middle of the unit, and how far its edge is from there.
-    fn circle(&self, positions: &[Vec2]) -> (Vec2, f32) {
-        let center = self
-            .members
-            .iter()
-            .map(|&member| positions[member])
-            .sum::<Vec2>()
-            / self.members.len() as f32;
-        let reach = self
-            .members
-            .iter()
-            .map(|&member| positions[member].distance(center))
-            .fold(0.0, f32::max);
-        (center, reach + self.padding)
-    }
-}
-
-/// The units `bodies` make up, by the link end that names each.
-fn units(bodies: &[Body], levels: usize) -> BTreeMap<End, Unit> {
-    let mut units = BTreeMap::new();
-    for (index, body) in bodies.iter().enumerate() {
-        units.insert(
-            End::Body(index),
-            Unit {
-                members: vec![index],
-                parent: body.inside.last().copied(),
-                padding: 0.0,
-                held: body.held,
-            },
-        );
-        for (place, &composite) in body.inside.iter().enumerate() {
-            let depth = place + 1;
-            let ground = units.entry(End::Ground(composite)).or_insert_with(|| Unit {
-                members: Vec::new(),
-                parent: place.checked_sub(1).map(|outer| body.inside[outer]),
-                // What the terrain module pads a terrain of this depth by.
-                padding: BASE_PADDING + levels.saturating_sub(depth) as f32 * LEVEL_PADDING,
-                held: false,
-            });
-            ground.members.push(index);
-            ground.held |= body.held;
-        }
-    }
-    units
-}
-
-/// A direction for two units in exactly the same place to part along, fixed by
-/// which two they are so they don't change their minds between frames.
-fn fallback_axis(a: usize, b: usize) -> Vec2 {
-    let angle = (a * 31 + b * 17) as f32 * 0.618;
-    Vec2::new(angle.cos(), angle.sin())
-}
-
-/// Move two units along `step`: `a` by it and `b` against it, each by half, or
-/// one of them all the way if the other is held.
-fn shift(positions: &mut [Vec2], a: &Unit, b: &Unit, step: Vec2) {
-    let (share_a, share_b) = match (a.held, b.held) {
-        (false, false) => (0.5, 0.5),
-        (false, true) => (1.0, 0.0),
-        (true, false) => (0.0, 1.0),
-        (true, true) => return,
-    };
-    for &member in &a.members {
-        positions[member] += step * share_a;
-    }
-    for &member in &b.members {
-        positions[member] -= step * share_b;
-    }
-}
-
-/// How far each body should move this frame.
-///
-/// `levels` is how many levels of terrain are drawn, which sets how far each
-/// one is padded. `heat` scales the pulls, from 1 down to none at 0.
-pub(crate) fn relax(
-    bodies: &[Body],
-    links: &[(End, End)],
-    levels: usize,
-    heat: f32,
-    dt: f32,
-) -> Vec<Vec2> {
-    let mut positions: Vec<Vec2> = bodies.iter().map(|body| body.position).collect();
-    let units = units(bodies, levels);
-
-    // Links pull.
-    let pull = (PULL_RATE * dt).min(0.5) * heat;
-    let max_pull = MAX_PULL_SPEED * dt * heat;
-    for (from, to) in links {
-        let (Some(from), Some(to)) = (units.get(from), units.get(to)) else {
-            continue;
+    fn lift(&mut self, unit: usize) {
+        let Some(span) = self.spans[unit].take() else {
+            return;
         };
-        if from.parent != to.parent {
-            continue;
+        for y in span.y..span.y + span.h {
+            for x in span.x..span.x + span.w {
+                self.taken.remove(&(x, y));
+            }
         }
-        let (from_center, from_edge) = from.circle(&positions);
-        let (to_center, to_edge) = to.circle(&positions);
-        let delta = to_center - from_center;
-        let distance = delta.length();
-        let length = LINK_LENGTH + from_edge + to_edge;
-        if distance <= length {
-            continue;
-        }
-        let closing = ((distance - length) * pull).min(max_pull);
-        shift(&mut positions, from, to, delta / distance * closing);
     }
 
-    let mut siblings: BTreeMap<Option<usize>, Vec<&Unit>> = BTreeMap::new();
-    for unit in units.values() {
-        siblings.entry(unit.parent).or_default().push(unit);
+    fn put(&mut self, unit: usize, span: Span) {
+        self.lift(unit);
+        for y in span.y..span.y + span.h {
+            for x in span.x..span.x + span.w {
+                self.taken.insert((x, y), unit);
+            }
+        }
+        self.spans[unit] = Some(span);
     }
 
-    // Groups draw in.
-    for group in siblings.values() {
-        if group.len() < 2 {
+    /// The corners of the smallest rectangle around everything: `(left, top,
+    /// right, bottom)`, the last two exclusive.
+    fn extent(&self) -> (i32, i32, i32, i32) {
+        self.spans.iter().flatten().fold(
+            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            |(left, top, right, bottom), span| {
+                (
+                    left.min(span.x),
+                    top.min(span.y),
+                    right.max(span.x + span.w),
+                    bottom.max(span.y + span.h),
+                )
+            },
+        )
+    }
+}
+
+/// How good a place for a rectangle is, the lower the better: what its links
+/// cost there, how big the whole becomes, how far up and to the left it grows
+/// it, and then the row and the column.
+type Rank = (i32, f32, i32, i32, i32);
+
+/// Put rectangles of `sizes` (in lattice steps) on the lattice without
+/// overlapping, keeping the ones `links` join close together. Returns the top
+/// left corner of each.
+///
+/// The most linked goes down first, and then whichever has the most links to
+/// what is already down, into the free place that costs its links the least
+/// (see [`apart`]). Between places that cost the same, it takes the one that
+/// keeps the whole the smallest, then the one that grows it down and to the
+/// right rather than up and to the left, then the topmost and leftmost. So
+/// rectangles with no links at all fill rows in the order they were given.
+///
+/// What goes down early is placed knowing nothing of what follows, so the
+/// result is gone over afterwards: a rectangle is moved to a free place, or
+/// swapped with one of its own size, whenever that makes the links shorter.
+pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, i32)> {
+    let count = sizes.len();
+
+    // Who each is linked to, and by how many links.
+    let mut linked: Vec<Vec<(usize, i32)>> = vec![Vec::new(); count];
+    for &(a, b) in links {
+        if a == b || a >= count || b >= count {
             continue;
         }
-        let circles: Vec<(Vec2, f32)> = group.iter().map(|unit| unit.circle(&positions)).collect();
-        let middle = circles.iter().map(|(center, _)| *center).sum::<Vec2>() / group.len() as f32;
-        // Circles of these sizes, each with half a gap around it, cover this
-        // much; a disc of the same area is the least the group can take up.
-        let area: f32 = circles
+        for (from, to) in [(a, b), (b, a)] {
+            match linked[from].iter_mut().find(|(other, _)| *other == to) {
+                Some((_, weight)) => *weight += 1,
+                None => linked[from].push((to, 1)),
+            }
+        }
+    }
+    let total = |unit: usize| linked[unit].iter().map(|(_, weight)| weight).sum::<i32>();
+    // What the links of `unit` cost with it at `span`, counting only links to
+    // what is down, and leaving out any to `except`.
+    let cost = |lattice: &Lattice, unit: usize, span: &Span, except: Option<usize>| -> i32 {
+        linked[unit]
             .iter()
-            .map(|(_, edge)| (edge + NODE_GAP / 2.0).powi(2))
-            .sum();
-        let room = area.sqrt() * GROUP_SLACK;
-        for (unit, (center, edge)) in group.iter().zip(circles) {
-            if unit.held {
-                continue;
-            }
-            let delta = middle - center;
-            let outside = delta.length() + edge - room;
-            if outside <= 0.0 {
-                continue;
-            }
-            let closing = (outside * pull).min(max_pull);
-            let step = delta.normalize_or_zero() * closing;
-            for &member in &unit.members {
-                positions[member] += step;
-            }
-        }
-    }
+            .filter(|(other, _)| Some(*other) != except)
+            .filter_map(|&(other, weight)| {
+                Some(weight * apart(span, lattice.spans[other].as_ref()?))
+            })
+            .sum()
+    };
 
-    // Siblings keep apart.
-    for _ in 0..PASSES {
-        for group in siblings.values() {
-            for (place, a) in group.iter().enumerate() {
-                for (offset, b) in group[place + 1..].iter().enumerate() {
-                    let (a_center, a_edge) = a.circle(&positions);
-                    let (b_center, b_edge) = b.circle(&positions);
-                    let apart = a_edge
-                        + b_edge
-                        + match (a.is_ground(), b.is_ground()) {
-                            (false, false) => NODE_GAP,
-                            (true, true) => TERRAIN_CLEARANCE,
-                            _ => NODE_CLEARANCE,
-                        };
-                    let delta = b_center - a_center;
-                    let distance = delta.length();
-                    if distance >= apart {
-                        continue;
-                    }
-                    let axis = if distance < 1e-3 {
-                        fallback_axis(place, place + 1 + offset)
-                    } else {
-                        delta / distance
-                    };
-                    shift(&mut positions, a, b, -axis * (apart - distance) * STIFFNESS);
+    let mut lattice = Lattice {
+        spans: vec![None; count],
+        taken: FastMap::default(),
+    };
+    for _ in 0..count {
+        // Next is the one with the most links to what is down, then the most
+        // links, then the biggest, then the first.
+        let Some(unit) = (0..count)
+            .filter(|&unit| lattice.spans[unit].is_none())
+            .max_by_key(|&unit| {
+                let down: i32 = linked[unit]
+                    .iter()
+                    .filter(|(other, _)| lattice.spans[*other].is_some())
+                    .map(|(_, weight)| weight)
+                    .sum();
+                (
+                    down,
+                    total(unit),
+                    sizes[unit].0 * sizes[unit].1,
+                    std::cmp::Reverse(unit),
+                )
+            })
+        else {
+            break;
+        };
+        let (w, h) = (sizes[unit].0.max(1), sizes[unit].1.max(1));
+
+        if lattice.taken.is_empty() {
+            lattice.put(unit, Span { x: 0, y: 0, w, h });
+            continue;
+        }
+        let (left, top, right, bottom) = lattice.extent();
+
+        let mut best: Option<(Rank, Span)> = None;
+        for y in (top - h)..=bottom {
+            for x in (left - w)..=right {
+                let span = Span { x, y, w, h };
+                if !lattice.free(unit, &span) {
+                    continue;
+                }
+                let width = (right.max(x + w) - left.min(x)) as f32;
+                let height = (bottom.max(y + h) - top.min(y)) as f32;
+                let key = (
+                    cost(&lattice, unit, &span, None),
+                    width.max(height * ASPECT),
+                    (left - x).max(0) + (top - y).max(0),
+                    y,
+                    x,
+                );
+                let better = best.as_ref().is_none_or(|(best, _)| {
+                    key.0
+                        .cmp(&best.0)
+                        .then(key.1.total_cmp(&best.1))
+                        .then((key.2, key.3, key.4).cmp(&(best.2, best.3, best.4)))
+                        .is_lt()
+                });
+                if better {
+                    best = Some((key, span));
                 }
             }
         }
+        // Beyond the far corner of everything there is always room.
+        let span = best.map_or(
+            Span {
+                x: right,
+                y: top,
+                w,
+                h,
+            },
+            |(_, span)| span,
+        );
+        lattice.put(unit, span);
     }
 
-    let limit = MAX_SPEED * dt;
-    bodies
-        .iter()
-        .zip(positions)
-        .map(|(body, position)| {
-            if body.held {
-                Vec2::ZERO
-            } else {
-                (position - body.position).clamp_length_max(limit)
+    // Everything is down. Go over it for moves that shorten the links.
+    for _ in 0..TIDY_ROUNDS {
+        let mut improved = false;
+        let (left, top, right, bottom) = lattice.extent();
+
+        for (unit, links) in linked.iter().enumerate() {
+            let Some(span) = lattice.spans[unit] else {
+                continue;
+            };
+
+            // Somewhere else, without growing the whole. The best place is
+            // somewhere among what it is linked to, so that is as far as this
+            // looks.
+            let (mut near_left, mut near_top, mut near_right, mut near_bottom) =
+                (right, bottom, left, top);
+            for (other, _) in links {
+                if let Some(other) = &lattice.spans[*other] {
+                    near_left = near_left.min(other.x - span.w);
+                    near_top = near_top.min(other.y - span.h);
+                    near_right = near_right.max(other.x + other.w);
+                    near_bottom = near_bottom.max(other.y + other.h);
+                }
             }
-        })
+            // Each place there is either free, or taken by something that
+            // could change places with this if it is the same size. A link
+            // between the two is as long either way round.
+            let here = cost(&lattice, unit, &span, None);
+            let mut best: Option<(i32, Span, Option<usize>)> = None;
+            for y in near_top.max(top)..=near_bottom.min(bottom - span.h) {
+                for x in near_left.max(left)..=near_right.min(right - span.w) {
+                    let there = Span { x, y, ..span };
+                    let (saved, other) = if lattice.free(unit, &there) {
+                        (here - cost(&lattice, unit, &there, None), None)
+                    } else {
+                        let Some(&other) = lattice.taken.get(&(x, y)) else {
+                            continue;
+                        };
+                        if other == unit || lattice.spans[other] != Some(there) {
+                            continue;
+                        }
+                        let before = cost(&lattice, unit, &span, Some(other))
+                            + cost(&lattice, other, &there, Some(unit));
+                        let after = cost(&lattice, unit, &there, Some(other))
+                            + cost(&lattice, other, &span, Some(unit));
+                        (before - after, Some(other))
+                    };
+                    if saved > best.map_or(0, |(saved, _, _)| saved) {
+                        best = Some((saved, there, other));
+                    }
+                }
+            }
+            if let Some((_, there, other)) = best {
+                lattice.lift(unit);
+                if let Some(other) = other {
+                    lattice.put(other, span);
+                }
+                lattice.put(unit, there);
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    lattice
+        .spans
+        .into_iter()
+        .map(|span| span.map_or((0, 0), |span| (span.x, span.y)))
         .collect()
 }
 
-/// Move every estate node a step toward a readable arrangement.
-#[allow(clippy::too_many_arguments)]
-pub fn relax_estate_layout(
-    time: Res<Time>,
-    graph: Res<EstateGraph>,
-    levels: Res<TerrainLevels>,
-    mut heat: ResMut<LayoutHeat>,
-    added: Query<(), Added<EstateNode>>,
-    links: Query<&Link>,
-    terrains: Query<(&EstateTerrain, &NodeId)>,
-    mut nodes: Query<(&EstateNode, &NodeId, &mut Transform, Has<Dragging>)>,
-) {
-    let mut ends: HashMap<NodeId, End> = HashMap::new();
-    for (terrain, id) in &terrains {
-        if let Some(composite) = graph.0.index_of(&terrain.path) {
-            ends.insert(*id, End::Ground(composite));
+/// Some siblings, arranged: where each node on screen among them and inside
+/// them is, and the corners of what is drawn of them.
+struct Block {
+    /// Graph index and position, for every node.
+    nodes: Vec<(usize, Vec2)>,
+    /// The corners of what is drawn, in the frame the nodes are in.
+    min: Vec2,
+    max: Vec2,
+    /// How much room it is given, which is more than it is drawn in.
+    room: Vec2,
+}
+
+impl Block {
+    fn shifted(mut self, by: Vec2) -> Self {
+        for (_, position) in &mut self.nodes {
+            *position += by;
+        }
+        self.min += by;
+        self.max += by;
+        self
+    }
+}
+
+/// How many levels of terrain are drawn with this much open, which sets how
+/// far each terrain is padded: the depth of the deepest node on screen.
+pub fn terrain_levels(graph: &Graph, presence: &[Presence]) -> usize {
+    graph
+        .nodes
+        .iter()
+        .zip(presence)
+        .filter(|(_, presence)| **presence == Presence::Node)
+        .map(|(node, _)| node.depth)
+        .max()
+        .unwrap_or(0)
+        .max(1)
+}
+
+/// What arranging needs to know about the whole graph.
+struct Arranging<'a> {
+    graph: &'a Graph,
+    presence: &'a [Presence],
+    levels: usize,
+    /// Every link, as a link between the two siblings its ends are or are
+    /// inside, by what those siblings are inside.
+    links: HashMap<Option<usize>, Vec<(usize, usize)>>,
+}
+
+impl Arranging<'_> {
+    /// Arrange `members`, which are siblings, around the origin.
+    fn group(&self, parent: Option<usize>, members: &[usize]) -> Block {
+        let blocks: Vec<Block> = members.iter().map(|&member| self.unit(member)).collect();
+
+        let steps = |room: f32| ((room / STEP - 1e-3).ceil() as i32).max(1);
+        let sizes: Vec<(i32, i32)> = blocks
+            .iter()
+            .map(|block| (steps(block.room.x), steps(block.room.y)))
+            .collect();
+        let place: HashMap<usize, usize> = members
+            .iter()
+            .enumerate()
+            .map(|(place, &member)| (member, place))
+            .collect();
+        let links: Vec<(usize, usize)> = self
+            .links
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .filter_map(|(from, to)| Some((*place.get(from)?, *place.get(to)?)))
+            .collect();
+        let corners = pack(&sizes, &links);
+
+        let mut group = Block {
+            nodes: Vec::new(),
+            min: Vec2::MAX,
+            max: Vec2::MIN,
+            room: Vec2::ZERO,
+        };
+        for ((block, (w, h)), (x, y)) in blocks.into_iter().zip(sizes).zip(corners) {
+            // What is drawn of it goes in the middle of the room it was given.
+            let middle = Vec2::new(
+                (x as f32 + w as f32 / 2.0) * STEP,
+                -(y as f32 + h as f32 / 2.0) * STEP,
+            );
+            let drawn = block.min.midpoint(block.max);
+            let block = block.shifted(middle - drawn);
+            group.min = group.min.min(block.min);
+            group.max = group.max.max(block.max);
+            group.nodes.extend(block.nodes);
+        }
+        if group.nodes.is_empty() {
+            group.min = Vec2::ZERO;
+            group.max = Vec2::ZERO;
+        }
+        let middle = group.min.midpoint(group.max);
+        group.shifted(-middle)
+    }
+
+    /// One sibling: a node, or an open composite with what is inside it
+    /// arranged and its terrain measured.
+    fn unit(&self, index: usize) -> Block {
+        let node = &self.graph.nodes[index];
+        if self.presence[index] != Presence::Terrain || node.children.is_empty() {
+            return Block {
+                nodes: vec![(index, Vec2::ZERO)],
+                min: Vec2::ZERO,
+                max: Vec2::ZERO,
+                room: Vec2::splat(CELL),
+            };
+        }
+
+        let mut block = self.group(Some(index), &node.children);
+
+        // The terrain that will be drawn around these nodes, which is rounder
+        // than they are and reaches further than the outermost of them.
+        let padding =
+            BASE_PADDING + self.levels.saturating_sub(node.depth + 1) as f32 * LEVEL_PADDING;
+        let points: Vec<Vec2> = block.nodes.iter().map(|(_, position)| *position).collect();
+        let (centroid, radii) = enclosing_rim(&points, padding);
+        for (bucket, radius) in radii.iter().enumerate() {
+            let angle = bucket as f32 / RIM as f32 * std::f32::consts::TAU;
+            let rim = centroid + Vec2::from_angle(angle) * *radius;
+            block.min = block.min.min(rim);
+            block.max = block.max.max(rim);
+        }
+        block.max.y += TERRAIN_LABEL_ROOM;
+        block.room = block.max - block.min + Vec2::splat(2.0 * TERRAIN_MARGIN);
+        block
+    }
+}
+
+/// Where every node on screen goes, by its index in the graph, with the whole
+/// arrangement centered on the origin. `None` for what isn't drawn as a node:
+/// what is hidden, and open composites, which are wherever their children are.
+pub fn arrange(graph: &Graph, presence: &[Presence]) -> Vec<Option<Vec2>> {
+    let mut links: HashMap<Option<usize>, Vec<(usize, usize)>> = HashMap::new();
+    for link in &graph.links {
+        // Up from both ends until they are inside the same thing. Links join
+        // nodes of one depth, so both get there together.
+        let (mut from, mut to) = (link.from, link.to);
+        let siblings = loop {
+            let (above_from, above_to) = (graph.nodes[from].parent, graph.nodes[to].parent);
+            if above_from == above_to {
+                break from != to;
+            }
+            match (above_from, above_to) {
+                (Some(above_from), Some(above_to)) => (from, to) = (above_from, above_to),
+                _ => break false,
+            }
+        };
+        if siblings {
+            links
+                .entry(graph.nodes[from].parent)
+                .or_default()
+                .push((from, to));
         }
     }
-    let mut bodies = Vec::new();
-    for (node, id, transform, held) in &nodes {
-        ends.insert(*id, End::Body(bodies.len()));
-        bodies.push(Body {
-            position: transform.translation.truncate(),
-            inside: graph
-                .0
-                .index_of(&node.path)
-                .map(|index| graph.0.ancestors(index))
-                .unwrap_or_default(),
-            held,
-        });
-    }
-    if bodies.len() < 2 {
-        return;
-    }
 
-    // Anything new on screen, or the user moving something, is a reason to
-    // arrange again. Otherwise the layout cools.
-    let disturbed = !added.is_empty() || bodies.iter().any(|body| body.held);
-    let wanted = if disturbed {
-        1.0
-    } else {
-        (heat.0 - time.delta_secs() / COOLING_SECS).max(0.0)
+    let arranging = Arranging {
+        graph,
+        presence,
+        levels: terrain_levels(graph, presence),
+        links,
     };
-    if heat.0 != wanted {
-        heat.0 = wanted;
-    }
-
-    let links: Vec<(End, End)> = links
-        .iter()
-        .filter_map(|link| Some((*ends.get(&link.from)?, *ends.get(&link.to)?)))
+    let roots: Vec<usize> = (0..graph.nodes.len())
+        .filter(|&index| graph.nodes[index].parent.is_none())
+        .filter(|&index| presence[index] != Presence::Hidden)
         .collect();
 
-    // A long frame (a stall, a breakpoint) is treated as a normal one, so the
-    // layout never takes a leap.
-    let dt = time.delta_secs().min(1.0 / 30.0);
-    let moves = relax(&bodies, &links, levels.0, heat.0, dt);
+    let mut positions = vec![None; graph.nodes.len()];
+    for (index, position) in arranging.group(None, &roots).nodes {
+        positions[index] = Some(position);
+    }
+    positions
+}
 
-    for ((_, _, mut transform, _), movement) in nodes.iter_mut().zip(moves) {
-        if movement.length_squared() > 1e-6 {
-            transform.translation.x += movement.x;
-            transform.translation.y += movement.y;
+/// Take every estate node a step toward its [`Slot`], and no further once it
+/// is there.
+///
+/// A node being dragged takes its slot with it instead.
+pub fn glide_to_slots(
+    time: Res<Time>,
+    mut nodes: Query<(&mut Slot, &mut Transform, Has<Dragging>), With<EstateNode>>,
+) {
+    // A long frame (a stall, a breakpoint) is treated as a normal one, so
+    // nothing takes a leap.
+    let dt = time.delta_secs().min(1.0 / 30.0);
+    let closing = 1.0 - (-GLIDE_RATE * dt).exp();
+
+    for (mut slot, mut transform, held) in &mut nodes {
+        let position = transform.translation.truncate();
+        if held {
+            if slot.0 != position {
+                slot.0 = position;
+            }
+            continue;
         }
+        if position == slot.0 {
+            continue;
+        }
+        let distance = position.distance(slot.0);
+        let step = (distance * closing).max(GLIDE_MIN_SPEED * dt);
+        // Exactly there, not nearly: a node that has arrived is never written
+        // to again.
+        let next = if step >= distance {
+            slot.0
+        } else {
+            position + (slot.0 - position) / distance * step
+        };
+        transform.translation.x = next.x;
+        transform.translation.y = next.y;
     }
 }
 
 #[cfg(test)]
 mod test_estate_layout {
     use super::*;
+    use crate::estate::{Opened, presence};
+    use crate::model::Estate;
 
-    const DT: f32 = 1.0 / 60.0;
+    /// The size of a closed node, in lattice steps.
+    const NODE: (i32, i32) = (CELL_STEPS, CELL_STEPS);
 
-    /// A link between the first two bodies.
-    const LINK: (End, End) = (End::Body(0), End::Body(1));
-
-    fn body(x: f32, y: f32, inside: &[usize]) -> Body {
-        Body {
-            position: Vec2::new(x, y),
-            inside: inside.to_vec(),
-            held: false,
-        }
+    fn overlap(a: &Span, b: &Span) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
     }
 
-    /// Run the layout until it stops moving anything, or for twenty seconds.
-    /// Returns how many frames that took.
-    fn settle(bodies: &mut [Body], links: &[(End, End)], levels: usize) -> usize {
-        for frame in 0..1200 {
-            let moves = relax(bodies, links, levels, 1.0, DT);
-            if moves.iter().all(|movement| movement.length() < 1e-3) {
-                return frame;
-            }
-            for (body, movement) in bodies.iter_mut().zip(moves) {
-                body.position += movement;
-            }
-        }
-        1200
+    fn spans(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<Span> {
+        pack(sizes, links)
+            .into_iter()
+            .zip(sizes)
+            .map(|((x, y), &(w, h))| Span { x, y, w, h })
+            .collect()
     }
 
-    fn middle(bodies: &[Body]) -> Vec2 {
-        bodies.iter().map(|body| body.position).sum::<Vec2>() / bodies.len() as f32
+    fn graph(text: &str) -> Graph {
+        let (graph, problems) = Graph::build(&Estate::from_ron(text).unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        graph
+    }
+
+    fn example(name: &str) -> Graph {
+        graph(&std::fs::read_to_string(format!("examples/estates/{name}.ron")).unwrap())
+    }
+
+    fn all_open(graph: &Graph) -> Vec<Presence> {
+        let mut opened = Opened::default();
+        opened.open_all(graph);
+        presence(graph, &opened)
+    }
+
+    fn at(graph: &Graph, arranged: &[Option<Vec2>], path: &str) -> Vec2 {
+        arranged[graph.index_of(path).unwrap()].unwrap_or_else(|| panic!("{path} isn't a node"))
     }
 
     #[test]
-    fn crowded_nodes_spread_out() {
-        let mut bodies = [
-            body(0.0, 0.0, &[]),
-            body(30.0, 0.0, &[]),
-            body(0.0, 30.0, &[]),
+    fn rectangles_with_no_links_fill_rows_in_the_order_given() {
+        assert_eq!(
+            pack(&[NODE; 6], &[]),
+            [(0, 0), (2, 0), (4, 0), (0, 2), (2, 2), (4, 2)]
+        );
+    }
+
+    #[test]
+    fn linked_rectangles_are_side_by_side_and_in_line() {
+        // The first and the last of six, which on their own would be at
+        // opposite corners.
+        let spans = spans(&[NODE; 6], &[(0, 5)]);
+        assert_eq!(apart(&spans[0], &spans[5]), 1, "{spans:?}");
+    }
+
+    #[test]
+    fn what_is_linked_to_one_rectangle_goes_around_it() {
+        let spans = spans(&[NODE; 9], &[(4, 0), (4, 2), (4, 6), (4, 8)]);
+        for leaf in [0, 2, 6, 8] {
+            assert_eq!(apart(&spans[4], &spans[leaf]), 1, "{leaf} in {spans:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_costs_more_the_further_and_the_less_in_line() {
+        let node = |x, y| Span { x, y, w: 2, h: 2 };
+        let beside = apart(&node(0, 0), &node(2, 0));
+        let askew = apart(&node(0, 0), &node(2, 1));
+        let diagonal = apart(&node(0, 0), &node(2, 2));
+        let further = apart(&node(0, 0), &node(4, 0));
+        assert!(beside < askew && askew <= diagonal && beside < further);
+
+        // Anywhere along the side of something bigger is in line with it.
+        let big = Span {
+            x: 2,
+            y: -2,
+            w: 6,
+            h: 6,
+        };
+        assert_eq!(apart(&node(0, 0), &big), beside);
+        assert_eq!(apart(&node(0, -3), &big), askew);
+    }
+
+    #[test]
+    fn nothing_overlaps_whatever_the_sizes_and_links() {
+        let sizes = [
+            NODE,
+            (5, 4),
+            NODE,
+            (3, 7),
+            NODE,
+            NODE,
+            (9, 2),
+            NODE,
+            (1, 1),
+            (4, 4),
+            NODE,
+            NODE,
         ];
-        let frames = settle(&mut bodies, &[], 1);
-        assert!(frames < 1200, "the layout never settled");
-        for a in 0..bodies.len() {
-            for b in (a + 1)..bodies.len() {
-                let distance = bodies[a].position.distance(bodies[b].position);
+        let links = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 9),
+            (9, 6),
+            (6, 1),
+            (10, 1),
+            (11, 1),
+            (5, 1),
+            (7, 1),
+            (8, 1),
+            (1, 9),
+            (1, 9),
+        ];
+        let spans = spans(&sizes, &links);
+        for (a, span) in spans.iter().enumerate() {
+            for (offset, other) in spans[a + 1..].iter().enumerate() {
                 assert!(
-                    distance > NODE_GAP - 1.0,
-                    "{a} and {b} are {distance} apart"
+                    !overlap(span, other),
+                    "{a} and {} overlap in {spans:?}",
+                    a + 1 + offset
                 );
             }
         }
     }
 
     #[test]
-    fn a_link_draws_its_ends_together() {
-        let mut bodies = [body(0.0, 0.0, &[]), body(2000.0, 0.0, &[])];
-        let frames = settle(&mut bodies, &[LINK], 1);
-        assert!(frames < 1200, "the layout never settled");
-        let distance = bodies[0].position.distance(bodies[1].position);
-        assert!(distance < LINK_LENGTH + 1.0, "{distance}");
-        // But not into each other.
-        assert!(distance > NODE_GAP - 1.0, "{distance}");
-    }
-
-    #[test]
-    fn a_link_between_nodes_inside_different_things_pulls_nothing() {
-        // Arranging one level at a time means a link only acts within a level:
-        // with it or without it, the same thing happens.
-        let bodies = [body(0.0, 0.0, &[1]), body(5000.0, 0.0, &[2])];
-        assert_eq!(
-            relax(&bodies, &[LINK], 1, 1.0, DT),
-            relax(&bodies, &[], 1, 1.0, DT)
-        );
-    }
-
-    #[test]
-    fn nodes_on_the_same_spot_still_part() {
-        let mut bodies = [body(5.0, 5.0, &[]), body(5.0, 5.0, &[])];
-        settle(&mut bodies, &[], 1);
-        assert!(bodies[0].position.distance(bodies[1].position) > NODE_GAP - 1.0);
-    }
-
-    #[test]
-    fn a_held_node_stays_where_the_user_has_it() {
-        let mut bodies = [body(0.0, 0.0, &[]), body(30.0, 0.0, &[])];
-        bodies[0].held = true;
-        settle(&mut bodies, &[], 1);
-        assert_eq!(bodies[0].position, Vec2::ZERO);
-        // The other one made all the room.
-        assert!(bodies[1].position.x > NODE_GAP - 1.0);
-    }
-
-    #[test]
-    fn a_settled_layout_is_left_alone() {
-        let bodies = [body(0.0, 0.0, &[]), body(NODE_GAP + 1.0, 0.0, &[])];
-        assert_eq!(
-            relax(&bodies, &[LINK], 1, 1.0, DT),
-            [Vec2::ZERO, Vec2::ZERO]
-        );
-    }
-
-    #[test]
-    fn a_node_leaves_a_terrain_it_is_not_inside() {
-        // Four children of composite 7 around the origin, and a top-level node
-        // caught in the middle of them.
-        let mut bodies = [
-            body(-300.0, 0.0, &[7]),
-            body(300.0, 0.0, &[7]),
-            body(0.0, -300.0, &[7]),
-            body(0.0, 300.0, &[7]),
-            body(10.0, 0.0, &[]),
-        ];
-        let frames = settle(&mut bodies, &[], 1);
-        assert!(frames < 1200, "the layout never settled");
-
-        let center = middle(&bodies[..4]);
-        let reach = bodies[..4]
+    fn going_over_it_again_shortens_the_links() {
+        // Four, every two of them linked except the first and the last. They
+        // fit in a square with those two at opposite corners: a link along
+        // each side, and one across. Putting them down one at a time doesn't
+        // find that, and leaves a link longer than it need be.
+        let links = [(1, 3), (1, 0), (2, 0), (2, 3), (2, 1)];
+        let spans = spans(&[NODE; 4], &links);
+        let total: i32 = links
             .iter()
-            .map(|body| body.position.distance(center))
-            .fold(0.0, f32::max);
-        // The terrain kept its shape while the node left it.
-        assert!((reach - 300.0).abs() < 1.0, "{reach}");
-        let distance = bodies[4].position.distance(center);
-        assert!(
-            distance > reach + BASE_PADDING + NODE_CLEARANCE - 1.0,
-            "the node is {distance} from the middle of a terrain reaching {reach}"
+            .map(|&(a, b)| apart(&spans[a], &spans[b]))
+            .sum();
+        assert_eq!(total, 4 + 2, "{spans:?}");
+    }
+
+    #[test]
+    fn closed_nodes_are_a_cell_apart_around_the_origin() {
+        let graph = graph(r#"Estate([Host(id: "a"), Host(id: "b"), Host(id: "c")])"#);
+        let arranged = arrange(&graph, &presence(&graph, &Opened::default()));
+        assert_eq!(
+            arranged,
+            [
+                Some(Vec2::new(-CELL, 0.0)),
+                Some(Vec2::ZERO),
+                Some(Vec2::new(CELL, 0.0)),
+            ]
         );
     }
 
     #[test]
-    fn two_open_composites_keep_their_terrains_apart() {
-        let mut bodies = [
-            body(-120.0, 0.0, &[1]),
-            body(120.0, 0.0, &[1]),
-            body(0.0, -120.0, &[2]),
-            body(0.0, 120.0, &[2]),
-        ];
-        let frames = settle(&mut bodies, &[], 1);
-        assert!(frames < 1200, "the layout never settled");
-
-        let between = middle(&bodies[..2]).distance(middle(&bodies[2..]));
-        let edges = 2.0 * (120.0 + BASE_PADDING);
-        assert!(between > edges + TERRAIN_CLEARANCE - 1.0, "{between}");
-        // Each moved as one piece.
-        assert!((bodies[0].position.distance(bodies[1].position) - 240.0).abs() < 1.0);
-        assert!((bodies[2].position.distance(bodies[3].position) - 240.0).abs() < 1.0);
+    fn a_link_between_what_is_inside_two_things_draws_the_two_together() {
+        // Six hosts, which unlinked would have `a` and `f` at opposite
+        // corners. The link is between their services, which aren't even on
+        // screen.
+        let graph = graph(
+            r#"Estate([
+                Host(id: "a", services: [Http()]),
+                Host(id: "b"),
+                Host(id: "c"),
+                Host(id: "d"),
+                Host(id: "e"),
+                Host(id: "f", services: [Ssh()]),
+                Link(from: "a/http", to: "f/ssh"),
+            ])"#,
+        );
+        let arranged = arrange(&graph, &presence(&graph, &Opened::default()));
+        let between = at(&graph, &arranged, "a").distance(at(&graph, &arranged, "f"));
+        assert_eq!(between, CELL);
     }
 
     #[test]
-    fn what_is_inside_a_composite_is_arranged_on_its_own() {
-        // Composite 2 is open inside composite 1, which makes it a sibling of
-        // 1's two other children. Its own child is a sibling of nobody: how
-        // close that is to 1's children is composite 2's business, and it is
-        // far enough from both.
-        let bodies = [
-            body(0.0, 0.0, &[1]),
-            body(NODE_GAP + 1.0, 0.0, &[1]),
-            body(0.0, BASE_PADDING + NODE_CLEARANCE + 1.0, &[1, 2]),
-        ];
-        assert_eq!(relax(&bodies, &[], 2, 1.0, DT), [Vec2::ZERO; 3]);
+    fn an_open_composite_is_given_the_room_its_terrain_takes() {
+        for name in ["homelab", "saas", "gesso"] {
+            let graph = example(name);
+            let presence = all_open(&graph);
+            let arranged = arrange(&graph, &presence);
+            let levels = terrain_levels(&graph, &presence);
 
-        // Any closer and composite 2 is moved off, taking its child with it.
-        let mut crowded = bodies.clone();
-        crowded[2].position.y -= 50.0;
-        let moves = relax(&crowded, &[], 2, 1.0, DT);
-        assert!(moves[2].y > 0.0 && moves[0].y < 0.0, "{moves:?}");
-    }
+            // Every terrain that will be drawn, as the corners of the box
+            // around it.
+            let mut terrains: Vec<(usize, Vec2, Vec2)> = Vec::new();
+            for (index, node) in graph.nodes.iter().enumerate() {
+                if presence[index] != Presence::Terrain {
+                    continue;
+                }
+                let members: Vec<Vec2> = (0..graph.nodes.len())
+                    .filter(|&inside| graph.ancestors(inside).contains(&index))
+                    .filter_map(|inside| arranged[inside])
+                    .collect();
+                let padding =
+                    BASE_PADDING + levels.saturating_sub(node.depth + 1) as f32 * LEVEL_PADDING;
+                let (centroid, radii) = enclosing_rim(&members, padding);
+                let (mut min, mut max) = (Vec2::MAX, Vec2::MIN);
+                for (bucket, radius) in radii.iter().enumerate() {
+                    let angle = bucket as f32 / RIM as f32 * std::f32::consts::TAU;
+                    let rim = centroid + Vec2::from_angle(angle) * *radius;
+                    (min, max) = (min.min(rim), max.max(rim));
+                }
+                terrains.push((index, min, max));
+            }
+            assert!(!terrains.is_empty(), "{name} has nothing to open");
 
-    #[test]
-    fn an_outer_terrain_is_padded_for_the_levels_inside_it() {
-        let bodies = [body(0.0, 0.0, &[1]), body(0.0, 0.0, &[1, 2])];
-        let units = units(&bodies, 2);
-        assert_eq!(units[&End::Ground(2)].padding, BASE_PADDING);
-        assert_eq!(units[&End::Ground(1)].padding, BASE_PADDING + LEVEL_PADDING);
-        assert_eq!(units[&End::Ground(1)].members, [0, 1]);
-        assert_eq!(units[&End::Ground(2)].parent, Some(1));
-        assert_eq!(units[&End::Ground(1)].parent, None);
-        assert_eq!(units[&End::Body(1)].parent, Some(2));
-    }
+            let within = |inner: usize, outer: usize| {
+                inner == outer || graph.ancestors(inner).contains(&outer)
+            };
+            for &(terrain, min, max) in &terrains {
+                let path = &graph.nodes[terrain].path;
+                // No node that isn't inside it stands on it.
+                for (index, position) in arranged.iter().enumerate() {
+                    let Some(position) = position else { continue };
+                    let on_it = position.cmpge(min).all() && position.cmple(max).all();
+                    assert!(
+                        !on_it || within(index, terrain),
+                        "{name}: {} is on the terrain of {path}",
+                        graph.nodes[index].path
+                    );
+                }
+                // And no terrain overlaps one it isn't inside.
+                for &(other, other_min, other_max) in &terrains {
+                    if within(terrain, other) || within(other, terrain) {
+                        continue;
+                    }
+                    let apart = min.cmpge(other_max).any() || other_min.cmpge(max).any();
+                    assert!(
+                        apart,
+                        "{name}: the terrains of {path} and {} overlap",
+                        graph.nodes[other].path
+                    );
+                }
+            }
 
-    #[test]
-    fn a_link_to_an_open_composite_pulls_all_of_it() {
-        // A node far to the left, linked to composite 7, whose two children
-        // are far to the right. Both are top-level.
-        let mut bodies = [
-            body(-3000.0, 0.0, &[]),
-            body(0.0, -120.0, &[7]),
-            body(0.0, 120.0, &[7]),
-        ];
-        let frames = settle(&mut bodies, &[(End::Body(0), End::Ground(7))], 1);
-        assert!(frames < 1200, "the layout never settled");
-
-        let distance = bodies[0].position.distance(middle(&bodies[1..]));
-        let edge = 120.0 + BASE_PADDING;
-        assert!(distance < edge + LINK_LENGTH + 1.0, "{distance}");
-        assert!(distance > edge + NODE_CLEARANCE - 1.0, "{distance}");
-        // The children came along together.
-        assert!((bodies[1].position.distance(bodies[2].position) - 240.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn a_stray_is_drawn_back_to_its_group() {
-        let mut bodies = [
-            body(0.0, 0.0, &[]),
-            body(NODE_GAP, 0.0, &[]),
-            body(0.0, NODE_GAP, &[]),
-            body(9000.0, 0.0, &[]),
-        ];
-        let frames = settle(&mut bodies, &[], 1);
-        assert!(frames < 1200, "the layout never settled");
-
-        let center = middle(&bodies);
-        for (index, body) in bodies.iter().enumerate() {
-            let distance = body.position.distance(center);
-            assert!(distance < 2.0 * NODE_GAP, "{index} is {distance} out");
-        }
-        // And the group it came back to is still spread out.
-        for a in 0..bodies.len() {
-            for b in (a + 1)..bodies.len() {
-                assert!(bodies[a].position.distance(bodies[b].position) > NODE_GAP - 1.0);
+            // Nor is any node on top of another.
+            let nodes: Vec<Vec2> = arranged.iter().flatten().copied().collect();
+            for (a, position) in nodes.iter().enumerate() {
+                for other in &nodes[a + 1..] {
+                    let apart = (*position - *other).abs().max_element();
+                    assert!(apart >= 2.0 * BASE_PADDING, "{name}: {apart}");
+                }
             }
         }
     }
 
     #[test]
-    fn a_group_with_room_is_left_alone() {
-        // Eight nodes on the ring a composite opens them onto, each a gap from
-        // the next.
-        let radius = (NODE_GAP + 0.1) / (2.0 * (std::f32::consts::PI / 8.0).sin());
-        let bodies: Vec<Body> = (0..8)
-            .map(|i| {
-                let angle = i as f32 / 8.0 * std::f32::consts::TAU;
-                body(radius * angle.cos(), radius * angle.sin(), &[3])
-            })
-            .collect();
-        for movement in relax(&bodies, &[], 1, 1.0, DT) {
-            assert!(movement.length() < 1e-3, "{movement}");
+    fn the_same_estate_is_arranged_the_same_way_twice() {
+        for name in ["homelab", "saas", "gesso"] {
+            let graph = example(name);
+            for presence in [presence(&graph, &Opened::default()), all_open(&graph)] {
+                assert_eq!(arrange(&graph, &presence), arrange(&graph, &presence));
+            }
         }
     }
 
     #[test]
-    fn a_cold_layout_only_keeps_things_apart() {
-        // Linked and far apart, which a warm layout would do something about.
-        let apart = [body(0.0, 0.0, &[]), body(5000.0, 0.0, &[])];
-        assert_ne!(relax(&apart, &[LINK], 1, 1.0, DT), [Vec2::ZERO; 2]);
-        assert_eq!(relax(&apart, &[LINK], 1, 0.0, DT), [Vec2::ZERO; 2]);
-
-        // Too close is still too close.
-        let crowded = [body(0.0, 0.0, &[]), body(50.0, 0.0, &[])];
-        assert_ne!(relax(&crowded, &[], 1, 0.0, DT), [Vec2::ZERO; 2]);
-    }
-
-    #[test]
-    fn a_link_never_pulls_a_node_onto_another() {
-        // A node far to the left, linked to one far to the right, with a third
-        // standing between them. The other two are held, so only the first
-        // can move, and its link drags it straight at the one in the way.
-        let mut bodies = [
-            body(-2000.0, 0.0, &[]),
-            body(2000.0, 0.0, &[]),
-            body(0.0, 0.0, &[]),
-        ];
-        bodies[1].held = true;
-        bodies[2].held = true;
-        let frames = settle(&mut bodies, &[LINK], 1);
-        assert!(frames < 1200, "the layout never settled");
-
-        let distance = bodies[0].position.distance(bodies[2].position);
-        assert!(distance > NODE_GAP - 1.0, "{distance}");
-        // It did get as far as the one in the way.
-        assert!(distance < NODE_GAP + 1.0, "{distance}");
+    fn terrains_are_padded_for_the_deepest_node_on_screen() {
+        let graph = graph(
+            r#"Estate([Repository(id: "shop", components: [
+                Component(id: "api", components: [Component(id: "auth")]),
+            ])])"#,
+        );
+        let mut opened = Opened::default();
+        assert_eq!(terrain_levels(&graph, &presence(&graph, &opened)), 1);
+        opened.open(&graph, "shop");
+        assert_eq!(terrain_levels(&graph, &presence(&graph, &opened)), 1);
+        opened.open(&graph, "shop/api");
+        assert_eq!(terrain_levels(&graph, &presence(&graph, &opened)), 2);
     }
 }

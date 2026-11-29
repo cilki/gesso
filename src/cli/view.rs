@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use bevy::asset::AssetApp;
 use bevy::asset::io::{AssetSourceBuilder, AssetSourceId};
 use bevy::prelude::*;
+use bevy::render::RenderPlugin;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::{PresentMode, PrimaryWindow, WindowResolution};
 use gesso::GessoPlugins;
@@ -33,7 +34,7 @@ const RELOAD_DELAY_SECS: f32 = 0.15;
 const RENDER_SIZE: (u32, u32) = (1600, 1000);
 
 /// `render` waits at least this long before judging whether the layout has
-/// settled, so icons have loaded and the layout has started moving.
+/// settled, so icons have loaded.
 const SETTLE_MIN_SECS: f32 = 1.0;
 /// The layout counts as settled once nothing has moved faster than
 /// [`STILL_SPEED`] for this long.
@@ -157,12 +158,24 @@ fn app(path: &Path, fixed_size: Option<(u32, u32)>) -> App {
         AssetSourceId::Default,
         AssetSourceBuilder::new(|| Box::new(EmbeddedDirReader::new(vec![gesso::assets::dir()]))),
     );
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    let mut plugins = DefaultPlugins.set(WindowPlugin {
         primary_window: Some(window),
         ..default()
-    }))
-    .add_plugins(GessoPlugins)
-    .add_plugins(EstatePlugin);
+    });
+    if fixed_size.is_some() {
+        // The renderer normally compiles its pipelines in the background and
+        // draws nothing that needs one until it is ready. The viewer fills in
+        // a few frames late. `render` takes its picture as soon as the estate
+        // is in place, which is now at once, and on a slow machine that
+        // picture came out black.
+        plugins = plugins.set(RenderPlugin {
+            synchronous_pipeline_compilation: true,
+            ..default()
+        });
+    }
+    app.add_plugins(plugins)
+        .add_plugins(GessoPlugins)
+        .add_plugins(EstatePlugin);
     app
 }
 
@@ -356,8 +369,8 @@ fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
 }
 
 /// Hold `render` to the frame rate a display would, since it isn't waiting on
-/// one. The layout adds its forces up once a frame, so it settles differently
-/// (and worse) when frames come as fast as the machine can make them.
+/// one: left to itself it would draw the same picture as fast as the machine
+/// can, for as long as it waits.
 fn pace(mut last_frame: Local<Option<Instant>>) {
     if let Some(last) = *last_frame {
         std::thread::sleep(FRAME.saturating_sub(last.elapsed()));
