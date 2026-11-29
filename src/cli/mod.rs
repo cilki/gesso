@@ -171,13 +171,14 @@ mod test_load {
             .collect()
     }
 
-    /// The skill and the README teach by example, so their examples have to be
-    /// ones gesso accepts.
+    /// The skill teaches by example, so its examples have to be ones gesso
+    /// accepts. The README has none at the moment; it is counted so that one
+    /// added to it is checked too.
     #[test]
     fn the_documented_examples_are_clean() {
         let documents = [
             ("SKILL.md", include_str!("../../SKILL.md"), 2),
-            ("README.md", include_str!("../../README.md"), 1),
+            ("README.md", include_str!("../../README.md"), 0),
         ];
         for (name, markdown, expected) in documents {
             let blocks = ron_blocks(markdown);
