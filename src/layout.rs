@@ -20,9 +20,6 @@ pub struct LayoutConfig {
 
     /// Maximum force magnitude to prevent instability
     pub max_force: f32,
-
-    /// Velocity threshold for considering layout stable
-    pub stability_threshold: f32,
 }
 
 impl Default for LayoutConfig {
@@ -33,25 +30,6 @@ impl Default for LayoutConfig {
             rest_length: 200.0,
             damping: 0.85,
             max_force: 1000.0,
-            stability_threshold: 0.5,
-        }
-    }
-}
-
-/// Track whether the layout has stabilized
-#[derive(Resource)]
-pub struct LayoutState {
-    pub is_stable: bool,
-    pub frames_stable: u32,
-    pub required_stable_frames: u32,
-}
-
-impl Default for LayoutState {
-    fn default() -> Self {
-        Self {
-            is_stable: false,
-            frames_stable: 0,
-            required_stable_frames: 30, // ~0.5 seconds at 60 FPS
         }
     }
 }
@@ -153,59 +131,14 @@ pub fn apply_damping(mut nodes: Query<&mut Velocity, With<NodeId>>, config: Res<
     }
 }
 
-/// Check if the layout has stabilized (average velocity below threshold)
-pub fn check_stabilization(
-    nodes: Query<&Velocity, With<NodeId>>,
-    config: Res<LayoutConfig>,
-    mut state: ResMut<LayoutState>,
-) {
-    if nodes.is_empty() {
-        state.is_stable = true;
-        return;
-    }
-
-    // Calculate average velocity magnitude in single pass
-    let mut total_velocity: f32 = 0.0;
-    let mut count: u32 = 0;
-    for v in nodes.iter() {
-        total_velocity += v.linear.length();
-        count += 1;
-    }
-    let avg_velocity = total_velocity / count as f32;
-
-    // Check if below stability threshold
-    if avg_velocity < config.stability_threshold {
-        state.frames_stable += 1;
-        if state.frames_stable >= state.required_stable_frames {
-            state.is_stable = true;
-        }
-    } else {
-        state.frames_stable = 0;
-        state.is_stable = false;
-    }
-}
-
-/// Reset layout stability when nodes are added/removed or layout is changed
-pub fn reset_layout_stability(mut state: ResMut<LayoutState>) {
-    state.is_stable = false;
-    state.frames_stable = 0;
-}
-
 /// Installs the force-directed layout.
 pub struct LayoutPlugin;
 
 impl Plugin for LayoutPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<LayoutConfig>()
-            .init_resource::<LayoutState>()
-            .add_systems(
-                Update,
-                (
-                    apply_repulsion_forces,
-                    apply_spring_forces,
-                    apply_damping,
-                    check_stabilization,
-                ),
-            );
+        app.init_resource::<LayoutConfig>().add_systems(
+            Update,
+            (apply_repulsion_forces, apply_spring_forces, apply_damping),
+        );
     }
 }
