@@ -7,6 +7,7 @@
 //! - two or more selected nodes get a flat shading disc each, which reads better
 //!   as a batch than a ring per node
 //! - a node marked [`Offline`] gets a dimming scrim
+//! - a node marked [`NeedsCredentials`] gets a warning ring
 //!
 //! Selection *state* (the [`Selected`] marker, the click handling, the count
 //! badge) lives in [`super::drag`]; this module only renders it.
@@ -14,8 +15,10 @@
 use crate::node::{NeedsCredentials, NodeHitbox, Offline, Selected};
 use crate::ui::theme::{Role, Theme};
 use bevy::asset::RenderAssetUsages;
+use bevy::ecs::system::SystemParam;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use std::collections::HashSet;
 
 /// How far the shading disc extends past the node's hitbox.
 const RING_MARGIN: f32 = 5.0;
@@ -55,7 +58,7 @@ const CREDENTIAL_RING_INNER: f32 = 2.0;
 const CREDENTIAL_RING_OUTER: f32 = 6.0;
 
 /// How a selected node is drawn.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SelectionStyle {
     /// Single selection: an animated dashed ring.
     Ring,
@@ -63,11 +66,76 @@ pub enum SelectionStyle {
     Shade,
 }
 
-/// Visual component for a selected node's ring or shading disc.
-#[derive(Component)]
+/// Marks a selected node's ring or shading disc.
+#[derive(Component, Clone, Copy, PartialEq)]
 pub struct SelectionRing {
-    pub node_entity: Entity,
     pub style: SelectionStyle,
+}
+
+/// Marks the dimming scrim drawn over an offline node.
+#[derive(Component, Clone, Copy, PartialEq)]
+pub struct OfflineScrim;
+
+/// Marks the warning ring drawn around a node missing credentials.
+#[derive(Component, Clone, Copy, PartialEq)]
+pub struct CredentialWarning;
+
+/// What it takes to put an effect on a node, whichever effect it is.
+#[derive(SystemParam)]
+pub struct EffectPainter<'w, 's> {
+    commands: Commands<'w, 's>,
+    theme: Res<'w, Theme>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<ColorMaterial>>,
+}
+
+impl EffectPainter<'_, '_> {
+    /// Draw `effect` on every node in `nodes` and on nothing else: effects whose
+    /// node stopped asking for them (or asks for a different one now) are
+    /// despawned, and the ones that are missing are spawned.
+    ///
+    /// An effect is a child of the node it decorates, which is also how it is
+    /// matched back to that node. `mesh` is given the node's own hitbox radius,
+    /// so a small node doesn't get the visual drawn for a full-size one, and `z`
+    /// is relative to the node.
+    fn sync<M: Component, E: Component + PartialEq + Copy>(
+        &mut self,
+        nodes: &Query<(Entity, &NodeHitbox), With<M>>,
+        drawn: &Query<(Entity, &E, &ChildOf, &MeshMaterial2d<ColorMaterial>)>,
+        effect: E,
+        color: Color,
+        z: f32,
+        mesh: impl Fn(f32) -> Mesh,
+    ) {
+        // `ColorMaterial` is outside the `ThemedBg` recolor machinery (which only
+        // covers `bevy_ui`), so a theme swap has to repaint these by hand.
+        let repaint = self.theme.is_changed();
+
+        let mut decorated = HashSet::new();
+        for (entity, existing, child_of, material) in drawn {
+            let node = child_of.parent();
+            if *existing != effect || !nodes.contains(node) {
+                self.commands.entity(entity).despawn();
+                continue;
+            }
+            decorated.insert(node);
+            if repaint && let Some(mut material) = self.materials.get_mut(&material.0) {
+                material.color = color;
+            }
+        }
+
+        for (node, hitbox) in nodes {
+            if decorated.contains(&node) {
+                continue;
+            }
+            self.commands.entity(node).with_child((
+                effect,
+                Mesh2d(self.meshes.add(mesh(hitbox.radius))),
+                MeshMaterial2d(self.materials.add(color)),
+                Transform::from_xyz(0.0, 0.0, z),
+            ));
+        }
+    }
 }
 
 /// A ring of [`DASH_COUNT`] arc segments between `inner` and `outer`, centered on
@@ -116,69 +184,42 @@ fn dashed_ring_mesh(inner: f32, outer: f32) -> Mesh {
 
 /// Spawn / despawn selection visuals to match the [`Selected`] markers.
 pub fn update_selection_visuals(
-    mut commands: Commands,
-    theme: Res<Theme>,
-    selected_nodes: Query<(Entity, &NodeHitbox), With<Selected>>,
-    selection_rings: Query<(Entity, &SelectionRing, &MeshMaterial2d<ColorMaterial>)>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut painter: EffectPainter,
+    selected: Query<(Entity, &NodeHitbox), With<Selected>>,
+    rings: Query<(
+        Entity,
+        &SelectionRing,
+        &ChildOf,
+        &MeshMaterial2d<ColorMaterial>,
+    )>,
 ) {
-    let color = theme.color(Role::Accent).with_alpha(SELECTION_ALPHA);
-
-    // `ColorMaterial` is outside the `ThemedBg` recolor machinery (which only
-    // covers `bevy_ui`), so a theme swap has to repaint these by hand.
-    if theme.is_changed() {
-        for (_, _, handle) in selection_rings.iter() {
-            if let Some(mut material) = materials.get_mut(&handle.0) {
-                material.color = color;
-            }
-        }
-    }
-
     // A batch of nodes reads better shaded than ringed, so the style depends on
     // how many are selected. Counted from the markers themselves rather than from
     // `SelectionSet`, so the visual can't disagree with what's drawn.
-    let style = if selected_nodes.iter().count() > 1 {
+    let style = if selected.iter().count() > 1 {
         SelectionStyle::Shade
     } else {
         SelectionStyle::Ring
     };
+    let color = painter
+        .theme
+        .color(Role::Accent)
+        .with_alpha(SELECTION_ALPHA);
 
-    // Remove visuals for nodes no longer selected, or drawn in the other style.
-    for (ring_entity, ring, _) in selection_rings.iter() {
-        if !selected_nodes.contains(ring.node_entity) || ring.style != style {
-            commands.entity(ring_entity).despawn();
-        }
-    }
-
-    // Add visuals for newly selected nodes.
-    for (node_entity, hitbox) in selected_nodes.iter() {
-        let has_visual = selection_rings
-            .iter()
-            .any(|(_, ring, _)| ring.node_entity == node_entity && ring.style == style);
-        if has_visual {
-            continue;
-        }
-
-        // Sized from the node's own hitbox, so a small node doesn't get the
-        // visual drawn for a full-size one.
-        let mesh = match style {
-            SelectionStyle::Ring => dashed_ring_mesh(
-                hitbox.radius + DASH_RING_INNER,
-                hitbox.radius + DASH_RING_OUTER,
-            ),
-            SelectionStyle::Shade => Mesh::from(Circle::new(hitbox.radius + RING_MARGIN)),
-        };
-
-        commands.entity(node_entity).with_children(|parent| {
-            parent.spawn((
-                Mesh2d(meshes.add(mesh)),
-                MeshMaterial2d(materials.add(ColorMaterial::from(color))),
-                Transform::from_xyz(0.0, 0.0, -0.1), // Behind the node
-                SelectionRing { node_entity, style },
-            ));
-        });
-    }
+    // Behind the node.
+    painter.sync(
+        &selected,
+        &rings,
+        SelectionRing { style },
+        color,
+        -0.1,
+        |radius| match style {
+            SelectionStyle::Ring => {
+                dashed_ring_mesh(radius + DASH_RING_INNER, radius + DASH_RING_OUTER)
+            }
+            SelectionStyle::Shade => Circle::new(radius + RING_MARGIN).into(),
+        },
+    );
 }
 
 /// Slowly rotate single-selection rings.
@@ -192,62 +233,28 @@ pub fn spin_selection_rings(time: Res<Time>, mut rings: Query<(&SelectionRing, &
     }
 }
 
-/// Marks the dimming scrim drawn over an offline node.
-#[derive(Component)]
-pub struct OfflineScrim {
-    pub node_entity: Entity,
-}
-
 /// Spawn / despawn the dimming scrim to match the [`Offline`] markers.
 pub fn update_offline_visuals(
-    mut commands: Commands,
-    theme: Res<Theme>,
-    offline_nodes: Query<(Entity, &NodeHitbox), With<Offline>>,
-    scrims: Query<(Entity, &OfflineScrim, &MeshMaterial2d<ColorMaterial>)>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut painter: EffectPainter,
+    offline: Query<(Entity, &NodeHitbox), With<Offline>>,
+    scrims: Query<(
+        Entity,
+        &OfflineScrim,
+        &ChildOf,
+        &MeshMaterial2d<ColorMaterial>,
+    )>,
 ) {
     // Fading toward the app background rather than toward black, which would read
     // as a highlight under a light theme.
-    let color = theme.color(Role::Background).with_alpha(OFFLINE_ALPHA);
+    let color = painter
+        .theme
+        .color(Role::Background)
+        .with_alpha(OFFLINE_ALPHA);
 
-    if theme.is_changed() {
-        for (_, _, handle) in scrims.iter() {
-            if let Some(mut material) = materials.get_mut(&handle.0) {
-                material.color = color;
-            }
-        }
-    }
-
-    for (scrim_entity, scrim, _) in scrims.iter() {
-        if !offline_nodes.contains(scrim.node_entity) {
-            commands.entity(scrim_entity).despawn();
-        }
-    }
-
-    for (node_entity, hitbox) in offline_nodes.iter() {
-        let has_scrim = scrims
-            .iter()
-            .any(|(_, scrim, _)| scrim.node_entity == node_entity);
-        if has_scrim {
-            continue;
-        }
-
-        commands.entity(node_entity).with_children(|parent| {
-            parent.spawn((
-                Mesh2d(meshes.add(Circle::new(hitbox.radius))),
-                MeshMaterial2d(materials.add(ColorMaterial::from(color))),
-                Transform::from_xyz(0.0, 0.0, 0.1), // In front of the node
-                OfflineScrim { node_entity },
-            ));
-        });
-    }
-}
-
-/// Marks the warning ring drawn around a node missing credentials.
-#[derive(Component)]
-pub struct CredentialWarning {
-    pub node_entity: Entity,
+    // In front of the node.
+    painter.sync(&offline, &scrims, OfflineScrim, color, 0.1, |radius| {
+        Circle::new(radius).into()
+    });
 }
 
 /// Spawn / despawn the credential-warning ring to match the
@@ -257,51 +264,25 @@ pub struct CredentialWarning {
 /// (and of the offline scrim) so a node that still needs credentials reads
 /// distinctly from the accent selection ring and the background offline scrim.
 pub fn update_credential_visuals(
-    mut commands: Commands,
-    theme: Res<Theme>,
-    flagged_nodes: Query<(Entity, &NodeHitbox), With<NeedsCredentials>>,
-    rings: Query<(Entity, &CredentialWarning, &MeshMaterial2d<ColorMaterial>)>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
+    mut painter: EffectPainter,
+    flagged: Query<(Entity, &NodeHitbox), With<NeedsCredentials>>,
+    rings: Query<(
+        Entity,
+        &CredentialWarning,
+        &ChildOf,
+        &MeshMaterial2d<ColorMaterial>,
+    )>,
 ) {
-    let color = theme.color(Role::Warn).with_alpha(CREDENTIAL_ALPHA);
+    let color = painter.theme.color(Role::Warn).with_alpha(CREDENTIAL_ALPHA);
 
-    if theme.is_changed() {
-        for (_, _, handle) in rings.iter() {
-            if let Some(mut material) = materials.get_mut(&handle.0) {
-                material.color = color;
-            }
-        }
-    }
-
-    for (ring_entity, ring, _) in rings.iter() {
-        if !flagged_nodes.contains(ring.node_entity) {
-            commands.entity(ring_entity).despawn();
-        }
-    }
-
-    for (node_entity, hitbox) in flagged_nodes.iter() {
-        let has_ring = rings
-            .iter()
-            .any(|(_, ring, _)| ring.node_entity == node_entity);
-        if has_ring {
-            continue;
-        }
-
-        let mesh = Mesh::from(Annulus::new(
-            hitbox.radius + CREDENTIAL_RING_INNER,
-            hitbox.radius + CREDENTIAL_RING_OUTER,
-        ));
-
-        commands.entity(node_entity).with_children(|parent| {
-            parent.spawn((
-                Mesh2d(meshes.add(mesh)),
-                MeshMaterial2d(materials.add(ColorMaterial::from(color))),
-                Transform::from_xyz(0.0, 0.0, 0.2), // In front, above the offline scrim
-                CredentialWarning { node_entity },
-            ));
-        });
-    }
+    // In front, above the offline scrim.
+    painter.sync(&flagged, &rings, CredentialWarning, color, 0.2, |radius| {
+        Annulus::new(
+            radius + CREDENTIAL_RING_INNER,
+            radius + CREDENTIAL_RING_OUTER,
+        )
+        .into()
+    });
 }
 
 /// Installs the node effects.
@@ -340,5 +321,133 @@ mod test_node_effects {
         // Every index must address a vertex that exists; an off-by-one in the
         // per-dash base would otherwise only show up as corrupt geometry.
         assert!(indices.iter().all(|i| (*i as usize) < expected_vertices));
+    }
+
+    /// The effect systems on their own, with nothing to draw them.
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<ColorMaterial>()
+            .init_resource::<Theme>()
+            .add_plugins(NodeEffectsPlugin);
+        app
+    }
+
+    fn spawn_node(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn((NodeHitbox { radius: 50.0 }, Transform::default()))
+            .id()
+    }
+
+    /// The nodes carrying an effect of this kind, one entry per effect.
+    fn drawn_on<E: Component>(app: &mut App) -> Vec<Entity> {
+        let world = app.world_mut();
+        let mut nodes: Vec<Entity> = world
+            .query_filtered::<&ChildOf, With<E>>()
+            .iter(world)
+            .map(ChildOf::parent)
+            .collect();
+        nodes.sort();
+        nodes
+    }
+
+    fn selection_styles(app: &mut App) -> Vec<SelectionStyle> {
+        let world = app.world_mut();
+        world
+            .query::<&SelectionRing>()
+            .iter(world)
+            .map(|ring| ring.style)
+            .collect()
+    }
+
+    #[test]
+    fn one_selected_node_is_ringed_and_a_batch_is_shaded() {
+        let mut app = app();
+        let first = spawn_node(&mut app);
+        let second = spawn_node(&mut app);
+        app.update();
+        assert!(drawn_on::<SelectionRing>(&mut app).is_empty());
+
+        app.world_mut().entity_mut(first).insert(Selected);
+        // More than one frame: an effect that is there is not drawn again.
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(drawn_on::<SelectionRing>(&mut app), [first]);
+        assert_eq!(selection_styles(&mut app), [SelectionStyle::Ring]);
+
+        // The ring on the first node is swapped for a disc, not kept beside it.
+        app.world_mut().entity_mut(second).insert(Selected);
+        for _ in 0..3 {
+            app.update();
+        }
+        let mut both = [first, second];
+        both.sort();
+        assert_eq!(drawn_on::<SelectionRing>(&mut app), both);
+        assert_eq!(selection_styles(&mut app), [SelectionStyle::Shade; 2]);
+
+        app.world_mut().entity_mut(first).remove::<Selected>();
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(drawn_on::<SelectionRing>(&mut app), [second]);
+        assert_eq!(selection_styles(&mut app), [SelectionStyle::Ring]);
+    }
+
+    #[test]
+    fn the_scrim_and_the_warning_follow_their_markers() {
+        let mut app = app();
+        let node = spawn_node(&mut app);
+        let other = spawn_node(&mut app);
+        app.world_mut()
+            .entity_mut(node)
+            .insert((Offline, NeedsCredentials));
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(drawn_on::<OfflineScrim>(&mut app), [node]);
+        assert_eq!(drawn_on::<CredentialWarning>(&mut app), [node]);
+
+        // Each effect answers to its own marker and to nothing else.
+        app.world_mut().entity_mut(node).remove::<Offline>();
+        app.world_mut().entity_mut(other).insert(Offline);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(drawn_on::<OfflineScrim>(&mut app), [other]);
+        assert_eq!(drawn_on::<CredentialWarning>(&mut app), [node]);
+
+        app.world_mut()
+            .entity_mut(node)
+            .remove::<NeedsCredentials>();
+        app.update();
+        assert!(drawn_on::<CredentialWarning>(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_theme_change_repaints_what_is_already_drawn() {
+        let mut app = app();
+        let node = spawn_node(&mut app);
+        app.world_mut().entity_mut(node).insert(Offline);
+        app.update();
+
+        let background = Color::srgb(0.9, 0.9, 0.8);
+        app.world_mut().resource_mut::<Theme>().palette.background = background;
+        app.update();
+
+        let world = app.world_mut();
+        let material = world
+            .query_filtered::<&MeshMaterial2d<ColorMaterial>, With<OfflineScrim>>()
+            .single(world)
+            .expect("the scrim is still the only one")
+            .0
+            .clone();
+        let painted = world
+            .resource::<Assets<ColorMaterial>>()
+            .get(&material)
+            .expect("the scrim has a material")
+            .color;
+        assert_eq!(painted, background.with_alpha(OFFLINE_ALPHA));
     }
 }
