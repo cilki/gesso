@@ -29,7 +29,7 @@
 use crate::drag::{
     DragState, SelectionSet, cursor_world_position, is_visible, node_at, update_node_drag,
 };
-use crate::estate_layout::{LayoutHeat, relax_estate_layout};
+use crate::estate_layout::{Slot, arrange, glide_to_slots, terrain_levels};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, ZoomLevel, handle_camera, handle_zoom};
 use crate::layout::LayoutConfig;
@@ -50,16 +50,9 @@ use bevy::gizmos::config::GizmoConfigStore;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
+use bevy_rapier2d::prelude::RigidBody;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-/// How far apart the children of a composite appear when it is opened, each
-/// from the next around the ring they appear on. The gap the layout settles
-/// siblings to, so opening doesn't start with a scramble.
-const OPEN_RING_SPACING: f32 = 240.0;
-
-/// The smallest ring children appear on, however few they are.
-const OPEN_RING_MIN_RADIUS: f32 = 130.0;
 
 /// How far from the middle of the view a composite may be and still be the one
 /// a scroll opens, when the cursor isn't over one.
@@ -94,7 +87,7 @@ const LINK_COLOR: Color = Color::srgb(0.6, 0.6, 0.6);
 const LINK_LABEL_COLOR: Color = Color::srgb(0.75, 0.75, 0.75);
 
 /// The graph being drawn. Replace it to draw another; nodes that are in both
-/// stay where they are.
+/// are kept, and glide to wherever the new arrangement puts them.
 #[derive(Resource, Default, Clone)]
 pub struct EstateGraph(pub Arc<Graph>);
 
@@ -323,32 +316,30 @@ impl Plugin for EstatePlugin {
         app.init_resource::<EstateGraph>()
             .init_resource::<Opened>()
             .init_resource::<CameraFlight>()
-            .init_resource::<LayoutHeat>()
             .init_resource::<LinkSegments>()
-            // The estate layout arranges every node this plugin spawns. Left
-            // on, the force layout would slowly pull that arrangement apart.
+            // The estate layout gives every node this plugin spawns its place.
+            // Left on, the force layout would push them all off it again.
             .insert_resource(LayoutConfig {
                 repulsion_strength: 0.0,
                 spring_strength: 0.0,
                 ..default()
             })
             // The same goes for the terrain layout, which would pull the
-            // children of a composite in closer than the estate layout lets
-            // them be and so never come to rest.
+            // children of a composite in closer than the estate layout puts
+            // them.
             .insert_resource(TerrainLayoutConfig {
                 separation: false,
                 cohesion: false,
             })
-            // A composite's children open onto a ring, so one of them is
+            // A composite's children are arranged in rows, so one of them is
             // usually in the top of the terrain, where its name would go. The
-            // layout keeps the ground around a terrain clear, so the name goes
-            // there.
+            // layout leaves room above every terrain, so the name goes there.
             .insert_resource(TerrainLabelPlacement::ABOVE)
             // Like the terrain layout it runs ahead of, it writes transforms,
             // so it follows the drag systems placing the held node.
             .add_systems(
                 Update,
-                relax_estate_layout
+                glide_to_slots
                     .after(update_node_drag)
                     .before(relax_terrain_overlap),
             )
@@ -383,19 +374,6 @@ impl Plugin for EstatePlugin {
     }
 }
 
-/// Where a composite's `index`th child of `count` appears around `center`.
-fn ring_position(center: Vec2, index: usize, count: usize) -> Vec2 {
-    if count <= 1 {
-        // Off-center, so a lone child doesn't sit exactly on the stand-in.
-        return center + Vec2::new(0.0, -1.0);
-    }
-    // The ring on which neighbors are exactly the spacing apart.
-    let radius = (OPEN_RING_SPACING / (2.0 * (std::f32::consts::PI / count as f32).sin()))
-        .max(OPEN_RING_MIN_RADIUS);
-    let angle = index as f32 / count as f32 * std::f32::consts::TAU + std::f32::consts::FRAC_PI_2;
-    center + Vec2::new(angle.cos(), angle.sin()) * radius
-}
-
 /// The terrains a node sits in: one per thing it is inside, outermost first.
 fn terrain_member(graph: &Graph, index: usize) -> TerrainMember {
     TerrainMember {
@@ -427,7 +405,6 @@ pub fn sync_estate(
     mut selection: ResMut<SelectionSet>,
     mut drag: ResMut<DragState>,
     mut active: ResMut<ActiveNodePanel>,
-    mut heat: ResMut<LayoutHeat>,
     nodes: Query<(Entity, &EstateNode, &Transform)>,
     terrains: Query<(Entity, &EstateTerrain, &Transform)>,
     links: Query<Entity, Or<(With<EstateLink>, With<EstateLinkLabel>)>>,
@@ -448,8 +425,6 @@ pub fn sync_estate(
         return;
     }
     *pending = None;
-    // Whatever changed, it is worth arranging again.
-    heat.0 = 1.0;
 
     let graph = &graph.0;
 
@@ -511,15 +486,15 @@ pub fn sync_estate(
 
     let presence = presence(graph, &opened);
 
-    // Where everything on screen is now, which is where whatever replaces it
-    // should appear.
-    let mut positions: HashMap<&str, Vec2> = HashMap::new();
-    let mut kept_nodes: HashSet<&str> = HashSet::new();
+    // Where everything on screen is now, and as what.
+    let mut was_node: HashMap<&str, Vec2> = HashMap::new();
+    let mut was_terrain: HashMap<&str, Vec2> = HashMap::new();
+    let mut kept_nodes: HashMap<&str, Entity> = HashMap::new();
     let mut kept_terrains: HashSet<&str> = HashSet::new();
     let mut despawned: HashSet<Entity> = HashSet::new();
 
     for (entity, node, transform) in &nodes {
-        positions.insert(node.path.as_str(), transform.translation.truncate());
+        was_node.insert(node.path.as_str(), transform.translation.truncate());
         let index = graph.index_of(&node.path);
         let wanted = index.is_some_and(|index| {
             let graph_node = &graph.nodes[index];
@@ -529,7 +504,7 @@ pub fn sync_estate(
                 && graph_node.children.len() == node.children
         });
         if let (true, Some(index)) = (wanted, index) {
-            kept_nodes.insert(node.path.as_str());
+            kept_nodes.insert(node.path.as_str(), entity);
             if graph_changed {
                 commands.entity(entity).insert((
                     NodeIdentity(graph.nodes[index].name.clone()),
@@ -542,7 +517,7 @@ pub fn sync_estate(
         }
     }
     for (entity, terrain, transform) in &terrains {
-        positions.insert(terrain.path.as_str(), transform.translation.truncate());
+        was_terrain.insert(terrain.path.as_str(), transform.translation.truncate());
         let wanted = graph
             .index_of(&terrain.path)
             .is_some_and(|index| presence[index] == Presence::Terrain);
@@ -566,52 +541,90 @@ pub fn sync_estate(
         }
     }
 
-    // Spread new top-level nodes over an area that grows with how many there
-    // are, so a large estate doesn't start as a pile.
-    let roots = graph.nodes.iter().filter(|node| node.parent.is_none());
-    let spread = 260.0 * (roots.count() as f32).sqrt();
-
-    let mut deepest = 0;
-    for (index, node) in graph.nodes.iter().enumerate() {
-        if presence[index] == Presence::Hidden {
-            continue;
+    // Where everything goes, relative to everything else. An open composite
+    // is in the middle of the nodes inside it, which is where its stand-in
+    // will be kept.
+    let arranged = arrange(graph, &presence);
+    let mut inside: Vec<(Vec2, usize)> = vec![(Vec2::ZERO, 0); graph.nodes.len()];
+    for (index, position) in arranged.iter().enumerate() {
+        if let Some(position) = position {
+            for ancestor in graph.ancestors(index) {
+                inside[ancestor].0 += *position;
+                inside[ancestor].1 += 1;
+            }
         }
+    }
+    let arranged_at = |index: usize| match presence[index] {
+        Presence::Hidden => None,
+        Presence::Node => arranged[index],
+        Presence::Terrain => {
+            let (sum, count) = inside[index];
+            (count > 0).then(|| sum / count as f32)
+        }
+    };
 
-        // Parents come first in the graph, so a parent placed by this loop is
-        // already in `positions` when its children ask.
-        let position = positions
-            .get(node.path.as_str())
-            .copied()
-            .unwrap_or_else(|| match node.parent {
-                Some(parent) => {
-                    let parent = &graph.nodes[parent];
-                    let center = positions
-                        .get(parent.path.as_str())
-                        .copied()
-                        .unwrap_or(Vec2::ZERO);
-                    let place = parent.children.iter().position(|&child| child == index);
-                    ring_position(center, place.unwrap_or(0), parent.children.len())
-                }
-                None => Vec2::new(
-                    (rand::random::<f32>() - 0.5) * spread,
-                    (rand::random::<f32>() - 0.5) * spread,
-                ),
-            });
-        positions.insert(node.path.as_str(), position);
+    // The arrangement says nothing about where in the world it is, so it is
+    // put where it disturbs the least. What was just opened or closed is what
+    // the user is looking at, and stays exactly where it is while everything
+    // else makes room. Failing that (a reload), the whole stays where it was
+    // on average.
+    let mut turned = (Vec2::ZERO, 0);
+    let mut stayed = (Vec2::ZERO, 0);
+    for (index, node) in graph.nodes.iter().enumerate() {
+        let Some(to) = arranged_at(index) else {
+            continue;
+        };
+        let (as_node, as_terrain) = (
+            was_node.get(node.path.as_str()),
+            was_terrain.get(node.path.as_str()),
+        );
+        let (same, other) = match presence[index] {
+            Presence::Node => (as_node, as_terrain),
+            _ => (as_terrain, as_node),
+        };
+        if let Some(from) = other {
+            turned = (turned.0 + (*from - to), turned.1 + 1);
+        } else if let Some(from) = same {
+            stayed = (stayed.0 + (*from - to), stayed.1 + 1);
+        }
+    }
+    let origin = match (turned, stayed) {
+        ((sum, count @ 1..), _) | (_, (sum, count @ 1..)) => sum / count as f32,
+        _ => Vec2::ZERO,
+    };
+
+    for (index, node) in graph.nodes.iter().enumerate() {
+        let Some(place) = arranged_at(index).map(|arranged| origin + arranged) else {
+            continue;
+        };
+        let path = node.path.as_str();
 
         match presence[index] {
             Presence::Hidden => {}
             Presence::Node => {
-                deepest = deepest.max(node.depth);
-                if kept_nodes.contains(node.path.as_str()) {
+                if let Some(&entity) = kept_nodes.get(path) {
+                    commands.entity(entity).insert(Slot(place));
                     continue;
                 }
+                // It comes into view where it was, if it was there in some
+                // form; out of whatever was opened to show it; or, when
+                // nothing was there before, already in its place.
+                let start = was_node
+                    .get(path)
+                    .or_else(|| was_terrain.get(path))
+                    .copied()
+                    .or_else(|| {
+                        graph.ancestors(index).into_iter().rev().find_map(|above| {
+                            was_node.get(graph.nodes[above].path.as_str()).copied()
+                        })
+                    })
+                    .unwrap_or(place);
                 let entity = spawn_node(
                     &asset_server,
                     &mut commands,
                     node_id(&node.path),
                     node.icon.clone(),
-                    Some(position.extend(0.0)),
+                    Some(start.extend(0.0)),
                     (
                         EstateNode {
                             path: node.path.clone(),
@@ -620,8 +633,16 @@ pub fn sync_estate(
                         },
                         NodeIdentity(node.name.clone()),
                         terrain_member(graph, index),
+                        Slot(place),
                     ),
                 );
+                // Only the layout and the user move an estate node. As the
+                // dynamic body a node is by default, the physics moves it
+                // too whenever it overlaps another, which the children of a
+                // composite do for a moment as it opens.
+                commands
+                    .entity(entity)
+                    .insert(RigidBody::KinematicPositionBased);
                 if !node.children.is_empty() {
                     commands.entity(entity).with_children(|parent| {
                         parent.spawn((
@@ -634,15 +655,16 @@ pub fn sync_estate(
                 }
             }
             Presence::Terrain => {
-                if kept_terrains.contains(node.path.as_str()) {
+                if kept_terrains.contains(path) {
                     continue;
                 }
+                let start = was_node.get(path).copied().unwrap_or(place);
                 commands.spawn((
                     EstateTerrain {
                         path: node.path.clone(),
                     },
                     node_id(&node.path),
-                    Transform::from_translation(position.extend(0.0)),
+                    Transform::from_translation(start.extend(0.0)),
                     // Hidden so nothing draws it; links ask only where it is.
                     Visibility::Hidden,
                 ));
@@ -651,7 +673,7 @@ pub fn sync_estate(
     }
 
     // Outer terrains are padded by how far above the deepest level they sit.
-    let wanted_levels = TerrainLevels(deepest.max(1));
+    let wanted_levels = TerrainLevels(terrain_levels(graph, &presence));
     if *levels != wanted_levels {
         *levels = wanted_levels;
     }
@@ -1230,6 +1252,7 @@ impl NodePanel for EstatePanel {
 #[cfg(test)]
 mod test_estate {
     use super::*;
+    use crate::drag::Dragging;
     use crate::model::Estate;
 
     fn graph() -> Graph {
@@ -1454,19 +1477,6 @@ mod test_estate {
     }
 
     #[test]
-    fn children_open_around_their_composite() {
-        let center = Vec2::new(100.0, -50.0);
-        let ring: Vec<Vec2> = (0..4).map(|i| ring_position(center, i, 4)).collect();
-        // Each is the spacing from the next, all the way round.
-        for i in 0..4 {
-            let distance = ring[i].distance(ring[(i + 1) % 4]);
-            assert!((distance - OPEN_RING_SPACING).abs() < 1e-2, "{distance}");
-        }
-        // A couple of children still open onto a ring worth the name.
-        assert!(ring_position(center, 0, 2).distance(center) >= OPEN_RING_MIN_RADIUS);
-    }
-
-    #[test]
     fn the_view_fits_what_it_is_given() {
         let window = Vec2::new(1000.0, 500.0);
         let points = [Vec2::new(-500.0, 0.0), Vec2::new(500.0, 100.0)];
@@ -1487,7 +1497,10 @@ mod test_estate {
         use super::*;
         use bevy::input::mouse::MouseScrollUnit;
         use bevy::input::touch::TouchPhase;
+        use bevy::time::TimeUpdateStrategy;
+        use bevy_rapier2d::prelude::{NoUserData, RapierPhysicsPlugin};
         use bevy_svg::prelude::Svg;
+        use std::time::Duration;
 
         const SHOP: &str = r#"Estate([
             Host(id: "web", services: [Http(), Ssh()]),
@@ -1507,9 +1520,21 @@ mod test_estate {
             graph
         }
 
+        /// Sixty frames a second, whatever the machine running the test
+        /// manages.
+        const FRAME: Duration = Duration::from_micros(16_667);
+
         fn app(text: &str) -> App {
+            let mut app = unstarted(text);
+            app.update();
+            app
+        }
+
+        /// The app before its first frame, for a test that adds to it.
+        fn unstarted(text: &str) -> App {
             let mut app = App::new();
             app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
                 .init_asset::<Svg>()
                 .add_message::<MouseWheel>()
                 .init_resource::<UiPointerState>()
@@ -1523,7 +1548,6 @@ mod test_estate {
                 .init_resource::<ActiveNodePanel>()
                 .add_plugins(EstatePlugin)
                 .insert_resource(EstateGraph::new(graph(text)));
-            app.update();
             app
         }
 
@@ -1583,17 +1607,24 @@ mod test_estate {
             position(app, entity)
         }
 
-        /// Put the three top-level nodes where they can't overlap. They start
-        /// out wherever chance put them, which can be on top of each other.
-        fn spread_out(app: &mut App) {
-            for (path, x) in [("web", -1000.0), ("shop", 0.0), ("assets", 1000.0)] {
-                let entity = node(app, path);
-                app.world_mut()
-                    .get_mut::<Transform>(entity)
-                    .unwrap()
-                    .translation = Vec3::new(x, 0.0, 0.0);
+        /// Run for three seconds, which is longer than anything takes to
+        /// glide to its slot.
+        fn settle(app: &mut App) {
+            for _ in 0..180 {
+                app.update();
             }
-            app.update();
+        }
+
+        /// Where every node on screen is, by path.
+        fn everywhere(app: &mut App) -> Vec<(String, Vec2)> {
+            let world = app.world_mut();
+            let mut places: Vec<(String, Vec2)> = world
+                .query::<(&EstateNode, &Transform)>()
+                .iter(world)
+                .map(|(node, transform)| (node.path.clone(), transform.translation.truncate()))
+                .collect();
+            places.sort_by(|a, b| a.0.cmp(&b.0));
+            places
         }
 
         fn open(app: &mut App, path: &str) {
@@ -1665,9 +1696,13 @@ mod test_estate {
                 ])
             );
 
-            // The children appear around where the node was, in its terrain.
+            // The children come out of where the node was, into its terrain,
+            // which ends up around that spot.
             let api = node(&mut app, "shop/api");
-            assert!(position(&app, api).distance(was_at) < 200.0);
+            assert_eq!(position(&app, api), was_at);
+            settle(&mut app);
+            assert!(position(&app, api).distance(was_at) > 100.0);
+            assert!(where_terrain(&mut app, "shop").distance(was_at) < 1.0);
             assert_eq!(
                 app.world().get::<TerrainMember>(api).unwrap().segments,
                 [("shop".to_string(), "Shop".to_string())]
@@ -1683,15 +1718,15 @@ mod test_estate {
         #[test]
         fn a_link_is_drawn_only_while_both_its_ends_are_on_screen() {
             let mut app = app(SHOP);
-            spread_out(&mut app);
+            app.update();
             // `shop` to `assets` and `shop` to `web`. The third link is
             // between two of `shop`'s components, which aren't on screen.
             assert_eq!(app.world().resource::<LinkSegments>().0.len(), 2);
 
             // Open, `shop` still has its two links, and the one inside it
-            // appears.
+            // appears once its ends have come apart.
             open(&mut app, "shop");
-            app.update();
+            settle(&mut app);
             assert_eq!(app.world().resource::<LinkSegments>().0.len(), 3);
 
             // Each stops short of the node it points at.
@@ -1710,6 +1745,111 @@ mod test_estate {
                 }),
                 "{ends:?} around {web}"
             );
+        }
+
+        #[test]
+        fn the_same_estate_is_drawn_the_same_way_every_time() {
+            let mut first = app(SHOP);
+            let mut second = app(SHOP);
+            assert_eq!(everywhere(&mut first), everywhere(&mut second));
+
+            // And it starts out arranged: nothing has anywhere to go.
+            let at_once = everywhere(&mut first);
+            settle(&mut first);
+            assert_eq!(everywhere(&mut first), at_once);
+
+            for app in [&mut first, &mut second] {
+                open(app, "shop/api");
+                settle(app);
+            }
+            assert_eq!(everywhere(&mut first), everywhere(&mut second));
+        }
+
+        #[test]
+        fn nodes_arrive_at_their_slots_and_stay_there() {
+            let mut app = app(SHOP);
+            open(&mut app, "shop");
+            // They have somewhere to go...
+            let leaving = everywhere(&mut app);
+            settle(&mut app);
+            let arrived = everywhere(&mut app);
+            assert_ne!(leaving, arrived);
+
+            // ...and get exactly there, not nearly.
+            let world = app.world_mut();
+            for (node, slot, transform) in world
+                .query::<(&EstateNode, &Slot, &Transform)>()
+                .iter(world)
+            {
+                assert_eq!(transform.translation.truncate(), slot.0, "{}", node.path);
+            }
+            for _ in 0..600 {
+                app.update();
+            }
+            assert_eq!(everywhere(&mut app), arrived);
+        }
+
+        #[test]
+        fn the_physics_leaves_nodes_where_the_layout_put_them() {
+            // With the physics every node has a body in, as in the program.
+            let mut app = unstarted(SHOP);
+            app.add_plugins((
+                TransformPlugin,
+                RapierPhysicsPlugin::<NoUserData>::default(),
+            ));
+            app.update();
+
+            // The two children come out of the same spot, one on top of the
+            // other, which two bodies free to move would not stand for.
+            open(&mut app, "shop");
+            settle(&mut app);
+            let arrived = everywhere(&mut app);
+            let world = app.world_mut();
+            for (node, slot, transform) in world
+                .query::<(&EstateNode, &Slot, &Transform)>()
+                .iter(world)
+            {
+                assert_eq!(transform.translation.truncate(), slot.0, "{}", node.path);
+            }
+            settle(&mut app);
+            assert_eq!(everywhere(&mut app), arrived);
+        }
+
+        #[test]
+        fn a_dragged_node_stays_where_it_is_put_down() {
+            let mut app = app(SHOP);
+            let web = node(&mut app, "web");
+            let put = position(&app, web) + Vec2::new(333.0, -77.0);
+
+            app.world_mut().entity_mut(web).insert(Dragging);
+            app.world_mut()
+                .get_mut::<Transform>(web)
+                .unwrap()
+                .translation = put.extend(0.0);
+            app.update();
+            app.world_mut().entity_mut(web).remove::<Dragging>();
+            settle(&mut app);
+
+            assert_eq!(position(&app, web), put);
+        }
+
+        #[test]
+        fn opening_makes_room_without_moving_what_was_opened() {
+            let mut app = app(SHOP);
+            let was_at = where_node(&mut app, "shop");
+            open(&mut app, "shop/api");
+            settle(&mut app);
+
+            // The terrain is where the node was, and nothing else is in it.
+            let middle = where_terrain(&mut app, "shop");
+            assert!(middle.distance(was_at) < 1.0, "{middle} from {was_at}");
+            let places = everywhere(&mut app);
+            for (a, (path, at)) in places.iter().enumerate() {
+                for (other, other_at) in &places[a + 1..] {
+                    let apart = (*at - *other_at).abs().max_element();
+                    assert!(apart > 200.0, "{path} and {other} are {apart} apart");
+                }
+            }
         }
 
         #[test]

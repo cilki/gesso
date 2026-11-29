@@ -36,7 +36,7 @@ const RELOAD_DELAY_SECS: f32 = 0.15;
 const RENDER_SIZE: (u32, u32) = (1600, 1000);
 
 /// `render` waits at least this long before judging whether the layout has
-/// settled, so icons have loaded and the layout has started moving.
+/// settled, so icons have loaded.
 const SETTLE_MIN_SECS: f32 = 1.0;
 /// The layout counts as settled once nothing has moved faster than
 /// [`STILL_SPEED`] for this long.
@@ -388,8 +388,8 @@ fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
 }
 
 /// Hold `render` to the frame rate a display would, since it isn't waiting on
-/// one. The layout adds its forces up once a frame, so it settles differently
-/// (and worse) when frames come as fast as the machine can make them.
+/// one: left to itself it would draw the same picture as fast as the machine
+/// can, for as long as it waits.
 fn pace(mut last_frame: Local<Option<Instant>>) {
     if let Some(last) = *last_frame {
         std::thread::sleep(FRAME.saturating_sub(last.elapsed()));

@@ -338,6 +338,46 @@ pub fn rebuild_terrains(
     }
 }
 
+/// The shape a terrain settles to around `members`, which must not be empty:
+/// its centroid and its rim radii, `padding` beyond the outermost member.
+///
+/// A pure function of where the members are, so a layout can ask how much room
+/// a terrain will take before anything is drawn.
+pub fn enclosing_rim(members: &[Vec2], padding: f32) -> (Vec2, [f32; RIM]) {
+    let centroid = members.iter().copied().sum::<Vec2>() / members.len() as f32;
+
+    // Target rim radii: for each member, require the buckets around its
+    // bearing to reach it (plus padding). Spreading the influence over a wide
+    // arc of neighbors keeps the rim rounded rather than spiking toward each
+    // node.
+    let mut target = [MIN_RADIUS; RIM];
+    for pos in members {
+        let delta = *pos - centroid;
+        let dist = delta.length() + padding;
+        let bucket = rim_bucket(delta);
+        for offset in -MEMBER_SPREAD..=MEMBER_SPREAD {
+            let i = (bucket as i32 + offset).rem_euclid(RIM as i32) as usize;
+            if dist > target[i] {
+                target[i] = dist;
+            }
+        }
+    }
+
+    // Round the target with several passes of a [1,2,1] smoothing kernel. The
+    // generous padding keeps every node enclosed despite the peak flattening.
+    let mut smoothed = target;
+    for _ in 0..SMOOTH_PASSES {
+        let previous = smoothed;
+        for i in 0..RIM {
+            let prev = previous[(i + RIM - 1) % RIM];
+            let next = previous[(i + 1) % RIM];
+            smoothed[i] = (prev + 2.0 * previous[i] + next) / 4.0;
+        }
+    }
+
+    (centroid, smoothed)
+}
+
 /// Recompute each terrain's enclosing target from its descendant node positions,
 /// lerp the smoothed bounds toward it, rewrite the blob mesh, and reposition the
 /// label. This is what keeps every node inside its terrain and makes the bounds
@@ -393,37 +433,8 @@ pub fn update_terrain_bounds(
             *visibility = Visibility::Inherited;
         }
 
-        let target_centroid = members.iter().copied().sum::<Vec2>() / members.len() as f32;
         let padding = BASE_PADDING + (levels.0.saturating_sub(region.depth)) as f32 * LEVEL_PADDING;
-
-        // Target rim radii: for each member, require the buckets around its
-        // bearing to reach it (plus padding). Spreading the influence over a wide
-        // arc of neighbors keeps the rim rounded rather than spiking toward each
-        // node.
-        let mut target = [MIN_RADIUS; RIM];
-        for pos in &members {
-            let delta = *pos - target_centroid;
-            let dist = delta.length() + padding;
-            let bucket = rim_bucket(delta);
-            for offset in -MEMBER_SPREAD..=MEMBER_SPREAD {
-                let i = (bucket as i32 + offset).rem_euclid(RIM as i32) as usize;
-                if dist > target[i] {
-                    target[i] = dist;
-                }
-            }
-        }
-
-        // Round the target with several passes of a [1,2,1] smoothing kernel. The
-        // generous padding keeps every node enclosed despite the peak flattening.
-        let mut smoothed = target;
-        for _ in 0..SMOOTH_PASSES {
-            let previous = smoothed;
-            for i in 0..RIM {
-                let prev = previous[(i + RIM - 1) % RIM];
-                let next = previous[(i + 1) % RIM];
-                smoothed[i] = (prev + 2.0 * previous[i] + next) / 4.0;
-            }
-        }
+        let (target_centroid, smoothed) = enclosing_rim(&members, padding);
 
         // Ease current bounds toward the (rounded) target.
         region.centroid = region.centroid.lerp(target_centroid, t);
