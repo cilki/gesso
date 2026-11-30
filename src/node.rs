@@ -194,18 +194,9 @@ pub fn scale_node_svgs(
                 // This ensures the entire SVG (including non-square ones) stays within bounds
                 let scale = NODE_VISUAL_DIAMETER / max_dimension;
 
-                // Apply uniform scale to maintain aspect ratio
+                // Apply uniform scale to maintain aspect ratio. `Origin::Center`
+                // centres the mesh on the entity, so it needs no translation.
                 transform.scale = Vec3::splat(scale);
-
-                // Calculate the scaled size
-                let scaled_size = svg_size * scale;
-
-                // Since Origin::Center doesn't seem to work, manually offset the child transform
-                // SVGs render from top-left, so to center it we need to shift it:
-                // - Left by half the width (negative x)
-                // - Up by half the height (positive y in Bevy's coordinate system)
-                transform.translation.x = -scaled_size.x / 2.0;
-                transform.translation.y = scaled_size.y / 2.0;
 
                 // Remove the NeedsScaling marker since we're done
                 commands.entity(entity).remove::<NeedsScaling>();
