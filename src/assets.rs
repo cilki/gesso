@@ -89,3 +89,34 @@ impl AssetReader for EmbeddedDirReader {
         Ok(self.is_dir(path))
     }
 }
+
+#[cfg(test)]
+mod test_assets {
+    use super::*;
+
+    fn files(dir: &'static Dir<'static>, found: &mut Vec<&'static File<'static>>) {
+        found.extend(dir.files());
+        for inner in dir.dirs() {
+            files(inner, found);
+        }
+    }
+
+    /// A node is drawn by `bevy_svg`, whose parser is given no fonts, so a
+    /// `<text>` is dropped from it without an error: the SSH icon showed an
+    /// empty terminal. The panel's icon, drawn by resvg with the system fonts,
+    /// still has the text, which hides the difference. Letters on an icon have
+    /// to be drawn as paths.
+    #[test]
+    fn no_icon_has_a_text_element() {
+        let mut icons = Vec::new();
+        files(dir(), &mut icons);
+        assert!(!icons.is_empty());
+
+        let with_text: Vec<_> = icons
+            .iter()
+            .filter(|file| file.contents_utf8().is_some_and(|svg| svg.contains("<text")))
+            .map(|file| file.path())
+            .collect();
+        assert!(with_text.is_empty(), "icons with a <text>: {with_text:?}");
+    }
+}

@@ -18,10 +18,7 @@
   <rect x="26" y="26" width="12" height="12" rx="2" fill="#fecdd3" stroke="#be123c" stroke-width="1.5"/>
 
   <!-- VM labels -->
-  <text x="13" y="18" font-family="sans-serif" font-size="6" fill="#be123c">VM</text>
-  <text x="29" y="18" font-family="sans-serif" font-size="6" fill="#be123c">VM</text>
-  <text x="13" y="34" font-family="sans-serif" font-size="6" fill="#be123c">VM</text>
-  <text x="29" y="34" font-family="sans-serif" font-size="6" fill="#be123c">VM</text>
+  <path d="M 12.5 15.5 L 14 19.5 L 15.5 15.5 M 16.5 19.5 V 15.5 L 18.25 17.75 L 20 15.5 V 19.5 M 28.5 15.5 L 30 19.5 L 31.5 15.5 M 32.5 19.5 V 15.5 L 34.25 17.75 L 36 15.5 V 19.5 M 12.5 31.5 L 14 35.5 L 15.5 31.5 M 16.5 35.5 V 31.5 L 18.25 33.75 L 20 31.5 V 35.5 M 28.5 31.5 L 30 35.5 L 31.5 31.5 M 32.5 35.5 V 31.5 L 34.25 33.75 L 36 31.5 V 35.5" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#be123c" stroke-width="1"/>
 
   <!-- Status indicators -->
   <circle cx="19" cy="13" r="1.5" fill="#4ade80"/>

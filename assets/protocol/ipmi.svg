@@ -26,7 +26,7 @@
 
   <!-- BMC chip indicator -->
   <rect x="10" y="29" width="12" height="6" rx="1" fill="#c7d2fe" stroke="#4338ca" stroke-width="1"/>
-  <text x="12" y="34" font-family="sans-serif" font-size="5" fill="#4338ca">BMC</text>
+  <path d="M 11.3 30.5 V 33.5 H 12.8 Q 13.8 33.5, 13.8 32.75 Q 13.8 32, 12.8 32 H 11.3 M 11.3 30.5 H 12.6 Q 13.5 30.5, 13.5 31.25 Q 13.5 32, 12.6 32 M 14.6 33.5 V 30.5 L 15.9 32 L 17.2 30.5 V 33.5 M 20.6 31 Q 20.2 30.5, 19.4 30.5 Q 18.2 30.5, 18.2 32 Q 18.2 33.5, 19.4 33.5 Q 20.2 33.5, 20.6 33" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#4338ca" stroke-width="0.7"/>
 
   <!-- Network port -->
   <rect x="32" y="30" width="6" height="4" rx="0.5" fill="#1e1b4b" stroke="#818cf8" stroke-width="1"/>
