@@ -14,11 +14,12 @@
 //!
 //! The plot itself is rasterized into an [`Image`] shown by an [`ImageNode`]:
 //! the texture holds only the line and its area fill on a transparent
-//! background, so the frame recolors through the normal [`ThemedBg`] path and
+//! background, so the frame recolors through the normal
+//! [`ThemedBg`](super::theme::ThemedBg) path and
 //! only the line waits for the next redraw after a theme change.
 
-use super::theme::{Role, Theme, ThemedBg, ThemedBorder};
-use super::widgets::text;
+use super::theme::{Role, Theme};
+use super::widgets::captioned_box;
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -139,56 +140,24 @@ impl BindChart {
 pub fn chart(theme: &Theme, label: impl Into<String>) -> impl Bundle {
     (
         Chart,
-        Node {
-            flex_direction: FlexDirection::Column,
-            width: Val::Percent(100.0),
-            row_gap: Val::Px(theme.metrics.space_xs),
-            ..default()
-        },
-        children![
-            // Label on the left, caption on the right.
-            (
-                Node {
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(theme.metrics.space_sm),
-                    width: Val::Percent(100.0),
-                    ..default()
-                },
-                children![
-                    text(theme, label, theme.metrics.font_sm, Role::Text),
-                    (
-                        ChartCaption,
-                        text(theme, "", theme.metrics.font_sm, Role::TextMuted),
-                    ),
-                ],
-            ),
-            // Plot frame, with the rasterized plot as its only child. The
-            // texture handle is allocated lazily by the driver, since spawn
+        captioned_box(
+            theme,
+            label,
+            ChartCaption,
+            "",
+            PLOT_HEIGHT,
+            // The texture handle is allocated lazily by the driver, since spawn
             // sites don't have `Assets<Image>` access.
             (
+                ChartPlot,
                 Node {
                     width: Val::Percent(100.0),
-                    height: Val::Px(PLOT_HEIGHT),
-                    border: UiRect::all(Val::Px(1.0)),
+                    height: Val::Percent(100.0),
                     ..default()
                 },
-                BackgroundColor(theme.color(Role::Surface)),
-                ThemedBg(Role::Surface),
-                BorderColor::all(theme.color(Role::Border)),
-                ThemedBorder(Role::Border),
-                children![(
-                    ChartPlot,
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                    ImageNode::default(),
-                )],
+                ImageNode::default(),
             ),
-        ],
+        ),
     )
 }
 
@@ -197,14 +166,14 @@ pub fn chart(theme: &Theme, label: impl Into<String>) -> impl Bundle {
 pub fn drive_bind_chart(
     theme: Res<Theme>,
     mut images: ResMut<Assets<Image>>,
-    mut charts: Query<(&mut BindChart, &Children)>,
+    mut charts: Query<(Entity, &mut BindChart)>,
     children: Query<&Children>,
     mut plots: Query<&mut ImageNode, With<ChartPlot>>,
     mut captions: Query<&mut Text, With<ChartCaption>>,
 ) {
     let now = Instant::now();
     let retheme = theme.is_changed();
-    for (mut bind, chart_children) in &mut charts {
+    for (chart, mut bind) in &mut charts {
         let due = bind.next_refresh.is_none_or(|at| now >= at);
         if !due && !retheme {
             continue;
@@ -224,25 +193,17 @@ pub fn drive_bind_chart(
 
         let buffer = rasterize(series, bind.window, theme.color(bind.role));
 
-        // A chart's parts are grandchildren (the header row, then the plot
-        // frame), so walk one level down from each direct child rather than
-        // assuming an order or a depth.
-        for row in chart_children.iter() {
-            let Ok(parts) = children.get(row) else {
-                continue;
-            };
-            for part in parts.iter() {
-                if let Ok(mut plot) = plots.get_mut(part) {
-                    if plot.image == Handle::default() {
-                        plot.image = images.add(plot_image(buffer.clone()));
-                    } else if let Some(mut image) = images.get_mut(&plot.image) {
-                        image.data = Some(buffer.clone());
-                    }
-                } else if let Ok(mut caption) = captions.get_mut(part)
-                    && caption.0 != series.caption
-                {
-                    caption.0 = series.caption.clone();
+        for part in children.iter_descendants(chart) {
+            if let Ok(mut plot) = plots.get_mut(part) {
+                if plot.image == Handle::default() {
+                    plot.image = images.add(plot_image(buffer.clone()));
+                } else if let Some(mut image) = images.get_mut(&plot.image) {
+                    image.data = Some(buffer.clone());
                 }
+            } else if let Ok(mut caption) = captions.get_mut(part)
+                && caption.0 != series.caption
+            {
+                caption.0 = series.caption.clone();
             }
         }
     }
