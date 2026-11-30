@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow, bail};
 use bevy::asset::AssetApp;
 use bevy::asset::io::{AssetSourceBuilder, AssetSourceId};
 use bevy::prelude::*;
+use bevy::render::RenderPlugin;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::{PresentMode, PrimaryWindow, WindowResolution};
 use gesso::GessoPlugins;
@@ -151,16 +152,30 @@ fn app(path: &Path, fixed_size: Option<(u32, u32)>) -> App {
         window.present_mode = PresentMode::AutoNoVsync;
     }
 
+    // The renderer skips whatever needs a pipeline that is still compiling,
+    // and until the last one is ready the window stays black. On a slow GPU
+    // that outlasts `render`'s wait for the layout, and a small estate, which
+    // settles at once, was captured as a black picture. Compiling each
+    // pipeline on the frame that first needs it makes every frame complete.
+    let render = RenderPlugin {
+        synchronous_pipeline_compilation: fixed_size.is_some(),
+        ..default()
+    };
+
     let mut app = App::new();
     // Must be registered before `AssetPlugin` (part of `DefaultPlugins`).
     app.register_asset_source(
         AssetSourceId::Default,
         AssetSourceBuilder::new(|| Box::new(EmbeddedDirReader::new(vec![gesso::assets::dir()]))),
     );
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(window),
-        ..default()
-    }))
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(window),
+                ..default()
+            })
+            .set(render),
+    )
     .add_plugins(GessoPlugins)
     .add_plugins(EstatePlugin);
     app
