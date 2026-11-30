@@ -7,7 +7,7 @@
 //! Heavier widgets (text input, scroll view, dropdown, floating panel, modal,
 //! list view) are added in later migration phases as their consumers arrive.
 
-use super::theme::{Role, Theme, ThemedBorder, ThemedButton, ThemedText};
+use super::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedButton, ThemedText};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy_ui_widgets::Button;
@@ -43,7 +43,7 @@ pub fn panel(theme: &Theme) -> impl Bundle {
             ..default()
         },
         BackgroundColor(theme.color(Role::Panel)),
-        super::theme::ThemedBg(Role::Panel),
+        ThemedBg(Role::Panel),
         BorderColor::all(theme.color(Role::Border)),
         ThemedBorder(Role::Border),
     )
@@ -63,6 +63,61 @@ pub fn section(theme: &Theme, title: impl Into<String>) -> impl Bundle {
             ..default()
         },
         children![text(theme, title, theme.metrics.font_lg, Role::Text)],
+    )
+}
+
+/// The shape gauges and charts share: `label` on the left and a caption on the
+/// right, over a bordered box `height` pixels tall holding `content`.
+///
+/// The caption starts as `caption` and carries `caption_marker`, so a driver
+/// can find it again among the widget's descendants.
+pub(super) fn captioned_box(
+    theme: &Theme,
+    label: impl Into<String>,
+    caption_marker: impl Bundle,
+    caption: impl Into<String>,
+    height: f32,
+    content: impl Bundle,
+) -> impl Bundle {
+    (
+        Node {
+            flex_direction: FlexDirection::Column,
+            width: Val::Percent(100.0),
+            row_gap: Val::Px(theme.metrics.space_xs),
+            ..default()
+        },
+        children![
+            (
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(theme.metrics.space_sm),
+                    width: Val::Percent(100.0),
+                    ..default()
+                },
+                children![
+                    text(theme, label, theme.metrics.font_sm, Role::Text),
+                    (
+                        caption_marker,
+                        text(theme, caption, theme.metrics.font_sm, Role::TextMuted),
+                    ),
+                ],
+            ),
+            (
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Px(height),
+                    border: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BackgroundColor(theme.color(Role::Surface)),
+                ThemedBg(Role::Surface),
+                BorderColor::all(theme.color(Role::Border)),
+                ThemedBorder(Role::Border),
+                children![content],
+            ),
+        ],
     )
 }
 

@@ -9,8 +9,8 @@
 //! attaches a projection that [`drive_bind_gauge`] re-evaluates each frame, in
 //! the same shape as [`super::bind::bind_text`].
 
-use super::theme::{Role, Theme, ThemedBg, ThemedBorder};
-use super::widgets::text;
+use super::theme::{Role, Theme, ThemedBg};
+use super::widgets::captioned_box;
 use bevy::prelude::*;
 use std::sync::Arc;
 
@@ -105,98 +105,53 @@ pub fn gauge(theme: &Theme, label: impl Into<String>, value: GaugeValue) -> impl
     let fraction = value.fraction.clamp(0.0, 1.0);
     (
         Gauge,
-        Node {
-            flex_direction: FlexDirection::Column,
-            width: Val::Percent(100.0),
-            row_gap: Val::Px(theme.metrics.space_xs),
-            ..default()
-        },
-        children![
-            // Label on the left, caption on the right.
+        captioned_box(
+            theme,
+            label,
+            GaugeCaption,
+            value.caption,
+            TRACK_HEIGHT,
             (
+                GaugeFill,
                 Node {
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(theme.metrics.space_sm),
-                    width: Val::Percent(100.0),
+                    width: Val::Percent(fraction * 100.0),
+                    height: Val::Percent(100.0),
                     ..default()
                 },
-                children![
-                    text(theme, label, theme.metrics.font_sm, Role::Text),
-                    (
-                        GaugeCaption,
-                        text(theme, value.caption, theme.metrics.font_sm, Role::TextMuted),
-                    ),
-                ],
+                BackgroundColor(theme.color(role)),
+                // The fill's role tracks the value, so the driver below moves
+                // it between Accent/Warn/Error as the gauge fills.
+                ThemedBg(role),
             ),
-            // Track, with the fill as its only child.
-            (
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Px(TRACK_HEIGHT),
-                    border: UiRect::all(Val::Px(1.0)),
-                    ..default()
-                },
-                BackgroundColor(theme.color(Role::Surface)),
-                ThemedBg(Role::Surface),
-                BorderColor::all(theme.color(Role::Border)),
-                ThemedBorder(Role::Border),
-                children![(
-                    GaugeFill,
-                    Node {
-                        width: Val::Percent(fraction * 100.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                    BackgroundColor(theme.color(role)),
-                    // The fill's role tracks the value, so the driver below moves
-                    // it between Accent/Warn/Error as the gauge fills.
-                    ThemedBg(role),
-                )],
-            ),
-        ],
+        ),
     )
 }
 
-/// Re-evaluate every [`BindGauge`] and update its fill width, fill color, and
-/// caption when the value changes.
+/// Re-evaluate every [`BindGauge`] and update its fill width, fill role, and
+/// caption when the value changes. The theme repaints a fill whose role moved.
 pub fn drive_bind_gauge(
-    theme: Res<Theme>,
-    binds: Query<(&BindGauge, &Children)>,
+    binds: Query<(Entity, &BindGauge)>,
     children: Query<&Children>,
-    mut fills: Query<(&mut Node, &mut ThemedBg, &mut BackgroundColor), With<GaugeFill>>,
+    mut fills: Query<(&mut Node, &mut ThemedBg), With<GaugeFill>>,
     mut captions: Query<&mut Text, With<GaugeCaption>>,
 ) {
-    for (bind, gauge_children) in &binds {
+    for (gauge, bind) in &binds {
         let value = (bind.0)();
         let width = Val::Percent(value.fraction.clamp(0.0, 1.0) * 100.0);
         let role = value.role();
 
-        // A gauge's parts are grandchildren (the header row, then the track), so
-        // walk one level down from each direct child rather than assuming an
-        // order or a depth.
-        for row in gauge_children.iter() {
-            let Ok(parts) = children.get(row) else {
-                continue;
-            };
-            for part in parts.iter() {
-                if let Ok((mut node, mut themed, mut background)) = fills.get_mut(part) {
-                    if node.width != width {
-                        node.width = width;
-                    }
-                    // Painted here as well as recorded, because the recolor
-                    // systems only run on a theme change and this is a value
-                    // change.
-                    if themed.0 != role {
-                        themed.0 = role;
-                        background.0 = theme.color(role);
-                    }
-                } else if let Ok(mut caption) = captions.get_mut(part)
-                    && caption.0 != value.caption
-                {
-                    caption.0 = value.caption.clone();
+        for part in children.iter_descendants(gauge) {
+            if let Ok((mut node, mut themed)) = fills.get_mut(part) {
+                if node.width != width {
+                    node.width = width;
                 }
+                if themed.0 != role {
+                    themed.0 = role;
+                }
+            } else if let Ok(mut caption) = captions.get_mut(part)
+                && caption.0 != value.caption
+            {
+                caption.0 = value.caption.clone();
             }
         }
     }
@@ -208,5 +163,46 @@ pub struct GaugePlugin;
 impl Plugin for GaugePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, drive_bind_gauge);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemePlugin;
+    use std::sync::Mutex;
+
+    /// A bound gauge moved from empty to nearly full: the driver has to find
+    /// the fill and the caption two levels down, resize the fill, and move it
+    /// to the error role, which the theme then paints.
+    #[test]
+    fn a_bound_gauge_follows_its_value() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, ThemePlugin, GaugePlugin));
+        let theme = Theme::default();
+
+        let value = Arc::new(Mutex::new(GaugeValue::new(0.1, "1 / 10")));
+        let projected = value.clone();
+        app.world_mut().spawn((
+            gauge(&theme, "Disk", GaugeValue::default()),
+            bind_gauge(move || projected.lock().unwrap().clone()),
+        ));
+        app.update();
+        *value.lock().unwrap() = GaugeValue::new(0.97, "97 / 100");
+        app.update();
+        app.update();
+
+        let world = app.world_mut();
+        let (node, background) = world
+            .query_filtered::<(&Node, &BackgroundColor), With<GaugeFill>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(node.width, Val::Percent(97.0));
+        assert_eq!(background.0, theme.color(Role::Error));
+        let caption = world
+            .query_filtered::<&Text, With<GaugeCaption>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(caption.0, "97 / 100");
     }
 }
