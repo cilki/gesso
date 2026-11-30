@@ -33,7 +33,7 @@
 use crate::drag::{
     DragState, SelectionSet, cursor_world_position, is_visible, node_at, update_node_drag,
 };
-use crate::estate_layout::{Slot, arrange, glide_to_slots, terrain_levels};
+use crate::estate_layout::{Laid, Moved, Slot, arrange, glide_to_slots, terrain_levels};
 use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, ZoomLevel, handle_camera, handle_zoom};
@@ -330,6 +330,7 @@ impl Plugin for EstatePlugin {
             .init_resource::<Opened>()
             .init_resource::<CameraFlight>()
             .init_resource::<LinkRoutes>()
+            .init_resource::<Moved>()
             // The estate layout gives every node this plugin spawns its place.
             // Left on, the force layout would push them all off it again.
             .insert_resource(LayoutConfig {
@@ -418,6 +419,7 @@ pub fn sync_estate(
     mut selection: ResMut<SelectionSet>,
     mut drag: ResMut<DragState>,
     mut active: ResMut<ActiveNodePanel>,
+    mut moved: ResMut<Moved>,
     nodes: Query<(Entity, &EstateNode, &Transform)>,
     terrains: Query<(Entity, &EstateTerrain, &Transform)>,
     links: Query<Entity, Or<(With<EstateLink>, With<EstateLinkLabel>)>>,
@@ -445,6 +447,7 @@ pub fn sync_estate(
         if !opened.fits(graph) {
             opened.bypass_change_detection().retain_fitting(graph);
         }
+        moved.retain_in(graph);
 
         // A new key retires every panel built from the old graph.
         *generation += 1;
@@ -498,6 +501,7 @@ pub fn sync_estate(
     }
 
     let presence = presence(graph, &opened);
+    let moved = &*moved;
 
     // Where everything on screen is now, and as what.
     let mut was_node: HashMap<&str, Vec2> = HashMap::new();
@@ -554,22 +558,30 @@ pub fn sync_estate(
         }
     }
 
-    // Where everything goes, relative to everything else. An open composite
-    // is in the middle of the nodes inside it, which is where its stand-in
-    // will be kept.
+    // Where every node goes, relative to everything else: where the layout
+    // puts it, moved by as much as the user moved everything it is inside
+    // (`laid`), and then by as much as they moved the node itself. An open
+    // composite is in the middle of the nodes inside it, which is where its
+    // stand-in will be kept.
     let arranged = arrange(graph, &presence);
+    let laid: Vec<Option<Vec2>> = arranged
+        .iter()
+        .enumerate()
+        .map(|(index, at)| at.map(|at| at + moved.around(graph, index)))
+        .collect();
     let mut inside: Vec<(Vec2, usize)> = vec![(Vec2::ZERO, 0); graph.nodes.len()];
-    for (index, position) in arranged.iter().enumerate() {
+    for (index, position) in laid.iter().enumerate() {
         if let Some(position) = position {
+            let position = *position + moved.own(graph, index);
             for ancestor in graph.ancestors(index) {
-                inside[ancestor].0 += *position;
+                inside[ancestor].0 += position;
                 inside[ancestor].1 += 1;
             }
         }
     }
     let arranged_at = |index: usize| match presence[index] {
         Presence::Hidden => None,
-        Presence::Node => arranged[index],
+        Presence::Node => laid[index].map(|at| at + moved.own(graph, index)),
         Presence::Terrain => {
             let (sum, count) = inside[index];
             (count > 0).then(|| sum / count as f32)
@@ -607,16 +619,18 @@ pub fn sync_estate(
     };
 
     for (index, node) in graph.nodes.iter().enumerate() {
-        let Some(place) = arranged_at(index).map(|arranged| origin + arranged) else {
+        let Some(place) = arranged_at(index) else {
             continue;
         };
+        let place = Slot(origin + place);
         let path = node.path.as_str();
 
         match presence[index] {
             Presence::Hidden => {}
             Presence::Node => {
+                let laid = Laid(laid[index].map_or(place.0, |at| origin + at));
                 if let Some(&entity) = kept_nodes.get(path) {
-                    commands.entity(entity).insert(Slot(place));
+                    commands.entity(entity).insert((laid, place));
                     continue;
                 }
                 // It comes into view where it was, if it was there in some
@@ -631,7 +645,7 @@ pub fn sync_estate(
                             was_node.get(graph.nodes[above].path.as_str()).copied()
                         })
                     })
-                    .unwrap_or(place);
+                    .unwrap_or(place.0);
                 let entity = spawn_node(
                     &asset_server,
                     &mut commands,
@@ -646,7 +660,8 @@ pub fn sync_estate(
                         },
                         NodeIdentity(node.name.clone()),
                         terrain_member(graph, index),
-                        Slot(place),
+                        laid,
+                        place,
                     ),
                 );
                 // Only the layout and the user move an estate node. As the
@@ -671,7 +686,7 @@ pub fn sync_estate(
                 if kept_terrains.contains(path) {
                     continue;
                 }
-                let start = was_node.get(path).copied().unwrap_or(place);
+                let start = was_node.get(path).copied().unwrap_or(place.0);
                 commands.spawn((
                     EstateTerrain {
                         path: node.path.clone(),
@@ -1981,22 +1996,114 @@ mod test_estate {
             assert_eq!(everywhere(&mut app), arrived);
         }
 
-        #[test]
-        fn a_dragged_node_stays_where_it_is_put_down() {
-            let mut app = app(SHOP);
-            let web = node(&mut app, "web");
-            let put = position(&app, web) + Vec2::new(333.0, -77.0);
-
-            app.world_mut().entity_mut(web).insert(Dragging);
+        /// Pick up the node at `path`, move it `by`, and put it down.
+        fn drag(app: &mut App, path: &str, by: Vec2) {
+            let entity = node(app, path);
+            let put = position(app, entity) + by;
+            app.world_mut().entity_mut(entity).insert(Dragging);
             app.world_mut()
-                .get_mut::<Transform>(web)
+                .get_mut::<Transform>(entity)
                 .unwrap()
                 .translation = put.extend(0.0);
             app.update();
-            app.world_mut().entity_mut(web).remove::<Dragging>();
+            app.world_mut().entity_mut(entity).remove::<Dragging>();
+            settle(app);
+        }
+
+        const MOVE: Vec2 = Vec2::new(333.0, -77.0);
+
+        #[test]
+        fn a_dragged_node_stays_where_it_is_put_down() {
+            let mut app = app(SHOP);
+            let put = where_node(&mut app, "web") + MOVE;
+            drag(&mut app, "web", MOVE);
+            assert_eq!(where_node(&mut app, "web"), put);
+            assert_eq!(app.world().resource::<Moved>().0["web"], MOVE);
+        }
+
+        #[test]
+        fn a_dragged_node_keeps_its_move_when_the_estate_is_arranged_again() {
+            let mut moved = app(SHOP);
+            drag(&mut moved, "web", MOVE);
+            let mut unmoved = app(SHOP);
+            for app in [&mut moved, &mut unmoved] {
+                open(app, "shop");
+                settle(app);
+            }
+
+            // Everything is where it would have been, and the node the user
+            // moved is as far from there as they moved it.
+            let expected: Vec<(String, Vec2)> = everywhere(&mut unmoved)
+                .into_iter()
+                .map(|(path, at)| {
+                    let at = if path == "web" { at + MOVE } else { at };
+                    (path, at)
+                })
+                .collect();
+            let got = everywhere(&mut moved);
+            assert_eq!(got.len(), expected.len());
+            for ((path, at), (_, wanted)) in got.iter().zip(&expected) {
+                assert!(
+                    at.distance(*wanted) < 1e-2,
+                    "{path} is at {at}, not {wanted}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_moved_composite_opens_where_it_was_put() {
+            let mut app = app(SHOP);
+            drag(&mut app, "shop", MOVE);
+            let put = where_node(&mut app, "shop");
+            open(&mut app, "shop");
+            settle(&mut app);
+            let middle = where_terrain(&mut app, "shop");
+            assert!(middle.distance(put) < 1.0, "{middle} from {put}");
+
+            // And closes there again.
+            app.world_mut().resource_mut::<Opened>().close("shop");
+            app.update();
+            settle(&mut app);
+            assert!(where_node(&mut app, "shop").distance(put) < 1.0);
+        }
+
+        #[test]
+        fn what_was_moved_inside_a_composite_is_there_when_it_opens_again() {
+            let mut app = app(SHOP);
+            open(&mut app, "shop");
+            settle(&mut app);
+            drag(&mut app, "shop/api", MOVE);
+            let before = everywhere(&mut app);
+
+            app.world_mut().resource_mut::<Opened>().close("shop");
+            app.update();
+            settle(&mut app);
+            open(&mut app, "shop");
             settle(&mut app);
 
-            assert_eq!(position(&app, web), put);
+            let after = everywhere(&mut app);
+            assert_eq!(after.len(), before.len());
+            for ((path, at), (_, was)) in after.iter().zip(&before) {
+                assert!(at.distance(*was) < 1e-2, "{path} is at {at}, was at {was}");
+            }
+        }
+
+        #[test]
+        fn a_reload_keeps_the_moves_of_what_is_still_there() {
+            let mut app = app(SHOP);
+            drag(&mut app, "web", MOVE);
+            drag(&mut app, "assets", -MOVE);
+
+            let reloaded = SHOP
+                .replace(r#"Bucket(id: "assets"),"#, "")
+                .replace(r#"Link(from: "shop", to: "assets", label: "uploads"),"#, "");
+            app.world_mut()
+                .insert_resource(EstateGraph::new(graph(&reloaded)));
+            app.update();
+
+            let moved = &app.world().resource::<Moved>().0;
+            assert_eq!(moved.len(), 1, "{moved:?}");
+            assert_eq!(moved["web"], MOVE);
         }
 
         #[test]
