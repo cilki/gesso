@@ -18,9 +18,13 @@
 //!   Backspace, to close the one opened last.
 //!
 //! A link is drawn whenever both of its ends are on screen, as an arrow from
-//! the edge of one to the edge of the other. An open composite counts: its
-//! links stop at the edge of its terrain, so they read as being about the
-//! whole of it rather than about whichever child is nearest the middle.
+//! the edge of one to the edge of the other, routed by
+//! [`crate::estate_route`]: across and up and down, turning at right angles,
+//! around everything else on screen. It arrives at a node's side or top,
+//! never from underneath, where the node's card would hide the arrowhead. An
+//! open composite counts as an end: its links stop at the edge of its
+//! terrain, so they read as being about the whole of it rather than about
+//! whichever child is nearest the middle.
 //!
 //! Estate nodes are arranged by [`crate::estate_layout`] rather than by the
 //! layouts in [`crate::layout`] and [`crate::terrain_layout`], which this
@@ -30,6 +34,7 @@ use crate::drag::{
     DragState, SelectionSet, cursor_world_position, is_visible, node_at, update_node_drag,
 };
 use crate::estate_layout::{Slot, arrange, glide_to_slots, terrain_levels};
+use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, ZoomLevel, handle_camera, handle_zoom};
 use crate::layout::LayoutConfig;
@@ -72,6 +77,14 @@ const FIT_MARGIN: f32 = 260.0;
 
 /// How far short of a node's edge its links stop.
 const LINK_NODE_GAP: f32 = 8.0;
+
+/// How far under a node's icon its card reaches, which links are kept out of.
+/// The card is sized in screen pixels, so this is about how far it reaches at
+/// the usual zoom.
+const CARD_ROOM: f32 = 40.0;
+
+/// The room above a terrain where its name is, which links are kept out of.
+const TERRAIN_NAME_ROOM: f32 = 36.0;
 
 /// How long the two strokes of a link's arrowhead are, and how far each is
 /// turned from the link, in radians.
@@ -316,7 +329,7 @@ impl Plugin for EstatePlugin {
         app.init_resource::<EstateGraph>()
             .init_resource::<Opened>()
             .init_resource::<CameraFlight>()
-            .init_resource::<LinkSegments>()
+            .init_resource::<LinkRoutes>()
             // The estate layout gives every node this plugin spawns its place.
             // Left on, the force layout would push them all off it again.
             .insert_resource(LayoutConfig {
@@ -748,20 +761,121 @@ fn link_segment(from: &LinkEnd, to: &LinkEnd) -> Option<(Vec2, Vec2)> {
     ((end - start).dot(to.center() - from.center()) > 0.0).then_some((start, end))
 }
 
+impl LinkEnd<'_> {
+    /// The end as something to route to. A route may leave a node from
+    /// underneath, but only `leaving` it: arriving there, the arrowhead would
+    /// be under the node's card.
+    fn routed(&self, leaving: bool) -> End {
+        let port = |side, at, tip| Port { side, at, tip };
+        match *self {
+            LinkEnd::Node { center, radius } => {
+                // `radius` already has the gap in it.
+                let icon = radius - LINK_NODE_GAP;
+                let bounds = Rect::new(
+                    center - Vec2::new(icon, icon + CARD_ROOM),
+                    center + Vec2::splat(icon),
+                );
+                let left = center - Vec2::X * radius;
+                let right = center + Vec2::X * radius;
+                let top = center + Vec2::Y * radius;
+                let mut ports = vec![
+                    port(Side::Left, left, left),
+                    port(Side::Right, right, right),
+                    port(Side::Top, top, top),
+                ];
+                if leaving {
+                    let bottom = Vec2::new(center.x, bounds.min.y - LINK_NODE_GAP);
+                    ports.push(port(Side::Bottom, bottom, bottom));
+                }
+                End { bounds, ports }
+            }
+            LinkEnd::Terrain {
+                region: Some(region),
+                ..
+            } => {
+                let middle = region.centroid;
+                let (mut min, mut max) = (middle, middle);
+                for (i, &radius) in region.radii.iter().enumerate() {
+                    let angle = i as f32 / crate::terrain::RIM as f32 * std::f32::consts::TAU;
+                    let rim = middle + Vec2::from_angle(angle) * radius;
+                    min = min.min(rim);
+                    max = max.max(rim);
+                }
+                let bounds = Rect::new(min, max + Vec2::Y * TERRAIN_NAME_ROOM);
+                // Into the box and on to the rim, which is inside it. Not from
+                // the top, where the terrain's name is.
+                let rim = |direction: Vec2| {
+                    middle + direction * (region.radius_toward(middle + direction) + LINK_NODE_GAP)
+                };
+                let left = Vec2::new(min.x - LINK_NODE_GAP, middle.y);
+                let right = Vec2::new(max.x + LINK_NODE_GAP, middle.y);
+                let bottom = Vec2::new(middle.x, min.y - LINK_NODE_GAP);
+                End {
+                    bounds,
+                    ports: vec![
+                        port(Side::Left, left, rim(-Vec2::X).max(left)),
+                        port(Side::Right, right, rim(Vec2::X).min(right)),
+                        port(Side::Bottom, bottom, rim(-Vec2::Y).max(bottom)),
+                    ],
+                }
+            }
+            LinkEnd::Terrain { center, .. } => End {
+                bounds: Rect::new(center, center),
+                ports: [
+                    (Side::Left, -Vec2::X),
+                    (Side::Right, Vec2::X),
+                    (Side::Bottom, -Vec2::Y),
+                ]
+                .into_iter()
+                .map(|(side, direction)| {
+                    let at = center + direction * LINK_NODE_GAP;
+                    port(side, at, at)
+                })
+                .collect(),
+            },
+        }
+    }
+}
+
 /// A link as it is drawn this frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinkSegment {
-    pub start: Vec2,
-    /// The end the arrowhead is on.
-    pub end: Vec2,
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkRoute {
+    /// Where it starts, turns and ends. Every stretch between two of them
+    /// runs across or up and down, unless there was no such way through, when
+    /// there are only two points and the link is drawn straight.
+    pub points: Vec<Vec2>,
     pub color: Color,
-    /// How much of the middle is left undrawn, for the label to sit in.
+    /// The stretch the label is on, from `points[label_run]` to the point
+    /// after it.
+    pub label_run: usize,
+    /// How much of the middle of that stretch is left undrawn, for the label
+    /// to sit in.
     pub gap: f32,
+}
+
+impl LinkRoute {
+    pub fn start(&self) -> Vec2 {
+        self.points[0]
+    }
+
+    /// The end the arrowhead is on.
+    pub fn end(&self) -> Vec2 {
+        self.points[self.points.len() - 1]
+    }
 }
 
 /// The links on screen this frame.
 #[derive(Resource, Default, Debug, Clone, PartialEq)]
-pub struct LinkSegments(pub Vec<LinkSegment>);
+pub struct LinkRoutes(pub Vec<LinkRoute>);
+
+/// The last routes worked out, and what from: routing is only done again when
+/// something has moved.
+#[derive(Default)]
+pub struct RouteCache {
+    obstacles: Vec<Rect>,
+    requests: Vec<Request>,
+    routes: Vec<Option<Vec<Vec2>>>,
+}
 
 /// How much of a link running along `direction` a label of `chars` characters
 /// covers, at this camera scale: the stretch of the link that is inside the
@@ -801,19 +915,26 @@ fn place_label(start: Vec2, end: Vec2, chars: usize, scale: f32) -> (Vec2, f32) 
     (middle + beside * LINK_LABEL_SIZE * scale, 0.0)
 }
 
+/// Whether `path` is somewhere inside the thing at `outer`.
+fn is_inside(path: &str, outer: &str) -> bool {
+    path.len() > outer.len() && path.starts_with(outer) && path[outer.len()..].starts_with('/')
+}
+
 /// Work out where every link whose ends are both on screen is drawn, and put
-/// its label halfway along.
+/// its label on its longest straight stretch.
 ///
 /// Labels are scaled against the camera so they stay the same size on screen:
 /// a label is only worth drawing if it can be read.
+#[allow(clippy::too_many_arguments)]
 pub fn place_links(
-    mut segments: ResMut<LinkSegments>,
+    mut drawn: ResMut<LinkRoutes>,
+    mut cache: Local<RouteCache>,
     links: Query<&Link, With<EstateLink>>,
     mut labels: Query<
         (&EstateLinkLabel, &mut Transform, &mut Visibility),
         (Without<EstateNode>, Without<EstateTerrain>),
     >,
-    nodes: Query<(&NodeId, &Transform, &NodeHitbox), With<EstateNode>>,
+    nodes: Query<(&NodeId, &EstateNode, &Transform, &NodeHitbox)>,
     terrains: Query<(&NodeId, &Transform, &EstateTerrain)>,
     regions: Query<&TerrainRegion>,
     view: Query<&Projection, With<WorldView>>,
@@ -823,28 +944,28 @@ pub fn place_links(
         _ => 1.0,
     };
 
-    let mut ends: HashMap<NodeId, LinkEnd> = HashMap::new();
-    for (id, transform, hitbox) in &nodes {
-        ends.insert(
-            *id,
-            LinkEnd::Node {
-                center: transform.translation.truncate(),
-                radius: hitbox.radius + LINK_NODE_GAP,
-            },
-        );
+    // Everything on screen, as an end and as something to go around.
+    let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
+    let mut obstacles = Vec::new();
+    for (id, node, transform, hitbox) in &nodes {
+        let end = LinkEnd::Node {
+            center: transform.translation.truncate(),
+            radius: hitbox.radius + LINK_NODE_GAP,
+        };
+        ends.insert(*id, (end, node.path.as_str()));
+        obstacles.push((end.routed(false).bounds, *id, node.path.as_str(), false));
     }
     for (id, transform, terrain) in &terrains {
-        ends.insert(
-            *id,
-            LinkEnd::Terrain {
-                center: transform.translation.truncate(),
-                // A terrain is keyed by the paths of everything it is inside
-                // and then its own, so its own path is the last key.
-                region: regions
-                    .iter()
-                    .find(|region| region.path.last() == Some(&terrain.path)),
-            },
-        );
+        let end = LinkEnd::Terrain {
+            center: transform.translation.truncate(),
+            // A terrain is keyed by the paths of everything it is inside
+            // and then its own, so its own path is the last key.
+            region: regions
+                .iter()
+                .find(|region| region.path.last() == Some(&terrain.path)),
+        };
+        ends.insert(*id, (end, terrain.path.as_str()));
+        obstacles.push((end.routed(false).bounds, *id, terrain.path.as_str(), true));
     }
 
     let labelled: HashMap<(NodeId, NodeId), usize> = labels
@@ -852,21 +973,65 @@ pub fn place_links(
         .map(|(label, _, _)| ((label.from, label.to), label.chars))
         .collect();
 
-    segments.0.clear();
-    let mut middles: HashMap<(NodeId, NodeId), Vec2> = HashMap::new();
+    let mut shown = Vec::new();
+    let mut requests = Vec::new();
     for link in &links {
-        let (Some(from), Some(to)) = (ends.get(&link.from), ends.get(&link.to)) else {
+        let (Some(&(from, from_path)), Some(&(to, to_path))) =
+            (ends.get(&link.from), ends.get(&link.to))
+        else {
             continue;
         };
-        let Some((start, end)) = link_segment(from, to) else {
-            continue;
+        // Everything but its own ends and what they are inside, which it has
+        // to cross to get out.
+        let avoid = obstacles
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, id, path, terrain))| {
+                *id != link.from
+                    && *id != link.to
+                    && !(*terrain && (is_inside(from_path, path) || is_inside(to_path, path)))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        shown.push((link, from, to));
+        requests.push(Request {
+            from: from.routed(true),
+            to: to.routed(false),
+            avoid,
+        });
+    }
+    let obstacles: Vec<Rect> = obstacles.into_iter().map(|(rect, ..)| rect).collect();
+    if cache.obstacles != obstacles || cache.requests != requests {
+        cache.routes = route_all(&obstacles, &requests);
+        cache.obstacles = obstacles;
+        cache.requests = requests;
+    }
+
+    drawn.0.clear();
+    let mut middles: HashMap<(NodeId, NodeId), Vec2> = HashMap::new();
+    for ((link, from, to), routed) in shown.into_iter().zip(&cache.routes) {
+        // With no way around, straight across as the crow flies.
+        let points = match routed {
+            Some(points) => points.clone(),
+            None => match link_segment(&from, &to) {
+                Some((start, end)) => vec![start, end],
+                None => continue,
+            },
         };
+        // The longest stretch, the first of them if there is a tie.
+        let label_run = (0..points.len() - 1)
+            .rev()
+            .max_by(|&a, &b| {
+                let length = |i: usize| points[i].distance(points[i + 1]);
+                length(a).total_cmp(&length(b))
+            })
+            .unwrap_or(0);
         let chars = labelled.get(&(link.from, link.to)).copied().unwrap_or(0);
-        let (label_at, gap) = place_label(start, end, chars, scale);
-        segments.0.push(LinkSegment {
-            start,
-            end,
+        let (label_at, gap) = place_label(points[label_run], points[label_run + 1], chars, scale);
+        drawn.0.push(LinkRoute {
+            points,
             color: link.color,
+            label_run,
             gap,
         });
         middles.insert((link.from, link.to), label_at);
@@ -896,31 +1061,32 @@ pub fn place_links(
 /// which way a link points can still be made out.
 pub fn draw_links(
     mut gizmos: Gizmos,
-    segments: Res<LinkSegments>,
+    routes: Res<LinkRoutes>,
     view: Query<&Projection, With<WorldView>>,
 ) {
     let scale = match view.single() {
         Ok(Projection::Orthographic(ortho)) => ortho.scale.max(1.0),
         _ => 1.0,
     };
-    for &LinkSegment {
-        start,
-        end,
-        color,
-        gap,
-    } in &segments.0
-    {
-        let along = (end - start).normalize_or_zero();
-        // Leave the middle clear for the label, if it is sitting there.
-        if gap > 0.0 {
-            let middle = start.midpoint(end);
-            gizmos.line_2d(start, middle - along * gap / 2.0, color);
-            gizmos.line_2d(middle + along * gap / 2.0, end, color);
-        } else {
-            gizmos.line_2d(start, end, color);
+    for route in &routes.0 {
+        let color = route.color;
+        for (run, pair) in route.points.windows(2).enumerate() {
+            let (start, end) = (pair[0], pair[1]);
+            // Leave the middle clear for the label, if it is sitting there.
+            if run == route.label_run && route.gap > 0.0 {
+                let along = (end - start).normalize_or_zero();
+                let middle = start.midpoint(end);
+                gizmos.line_2d(start, middle - along * route.gap / 2.0, color);
+                gizmos.line_2d(middle + along * route.gap / 2.0, end, color);
+            } else {
+                gizmos.line_2d(start, end, color);
+            }
         }
 
-        let back = -along * ARROW_LENGTH * scale;
+        let [.., before, end] = route.points[..] else {
+            continue;
+        };
+        let back = -(end - before).normalize_or_zero() * ARROW_LENGTH * scale;
         for turn in [ARROW_SPREAD, -ARROW_SPREAD] {
             gizmos.line_2d(end, end + Vec2::from_angle(turn).rotate(back), color);
         }
@@ -1721,22 +1887,22 @@ mod test_estate {
             app.update();
             // `shop` to `assets` and `shop` to `web`. The third link is
             // between two of `shop`'s components, which aren't on screen.
-            assert_eq!(app.world().resource::<LinkSegments>().0.len(), 2);
+            assert_eq!(app.world().resource::<LinkRoutes>().0.len(), 2);
 
             // Open, `shop` still has its two links, and the one inside it
             // appears once its ends have come apart.
             open(&mut app, "shop");
             settle(&mut app);
-            assert_eq!(app.world().resource::<LinkSegments>().0.len(), 3);
+            assert_eq!(app.world().resource::<LinkRoutes>().0.len(), 3);
 
             // Each stops short of the node it points at.
             let web = where_node(&mut app, "web");
             let ends: Vec<Vec2> = app
                 .world()
-                .resource::<LinkSegments>()
+                .resource::<LinkRoutes>()
                 .0
                 .iter()
-                .map(|segment| segment.end)
+                .map(LinkRoute::end)
                 .collect();
             assert!(
                 ends.iter().any(|end| {
@@ -2018,6 +2184,94 @@ mod test_estate {
             let worker = where_node(&mut app, "shop/worker");
             let stand_in = where_terrain(&mut app, "shop");
             assert!(stand_in.distance(api.midpoint(worker)) < 1.0);
+        }
+
+        /// One of the examples, closed or with everything open, with its
+        /// terrains drawn, once it has settled.
+        fn example(name: &str, open_all: bool) -> App {
+            let text = std::fs::read_to_string(format!("examples/estates/{name}.ron")).unwrap();
+            let mut app = unstarted(&text);
+            app.init_asset::<Mesh>()
+                .init_asset::<ColorMaterial>()
+                .add_plugins(crate::terrain::TerrainPlugin);
+            if open_all {
+                let graph = app.world().resource::<EstateGraph>().0.clone();
+                app.world_mut().resource_mut::<Opened>().open_all(&graph);
+            }
+            app.update();
+            settle(&mut app);
+            app
+        }
+
+        /// Whether the stretch from `a` to `b` passes through the inside of
+        /// the box from `min` to `max`.
+        fn cuts(min: Vec2, max: Vec2, a: Vec2, b: Vec2) -> bool {
+            let (lo, hi) = (a.min(b), a.max(b));
+            lo.x < max.x && hi.x > min.x && lo.y < max.y && hi.y > min.y
+        }
+
+        #[test]
+        fn links_run_square_and_around_every_node() {
+            for name in ["homelab", "saas", "gesso"] {
+                for open_all in [false, true] {
+                    let mut app = example(name, open_all);
+                    let world = app.world_mut();
+                    // Each node's icon and the card under it, less a hair.
+                    let boxes: Vec<(String, Vec2, Vec2)> = world
+                        .query::<(&EstateNode, &Transform, &NodeHitbox)>()
+                        .iter(world)
+                        .map(|(node, transform, hitbox)| {
+                            let center = transform.translation.truncate();
+                            let half = hitbox.radius - 0.5;
+                            (
+                                node.path.clone(),
+                                center - Vec2::new(half, half + CARD_ROOM),
+                                center + Vec2::splat(half),
+                            )
+                        })
+                        .collect();
+                    let routes = &world.resource::<LinkRoutes>().0;
+                    assert!(!routes.is_empty(), "{name}");
+                    for route in routes {
+                        let points = &route.points;
+                        for pair in points.windows(2) {
+                            let (a, b) = (pair[0], pair[1]);
+                            assert!(
+                                (a.x - b.x).abs() < 1e-3 || (a.y - b.y).abs() < 1e-3,
+                                "{name} open_all={open_all}: {points:?} isn't square"
+                            );
+                            for (path, min, max) in &boxes {
+                                assert!(
+                                    !cuts(*min, *max, a, b),
+                                    "{name} open_all={open_all}: {points:?} runs through {path}"
+                                );
+                            }
+                        }
+                        // Into a node's side or top, never from underneath.
+                        let [.., before, end] = points[..] else {
+                            panic!("{points:?}")
+                        };
+                        let at_a_node = boxes.iter().any(|(_, min, max)| {
+                            (*min - end).max(end - *max).max(Vec2::ZERO).length()
+                                < LINK_NODE_GAP + 1.0
+                        });
+                        assert!(
+                            !(at_a_node && (before.x - end.x).abs() < 1e-3 && before.y < end.y),
+                            "{name} open_all={open_all}: {points:?} arrives from below"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_same_estate_has_its_links_drawn_the_same_way() {
+            let first = example("homelab", true);
+            let second = example("homelab", true);
+            assert_eq!(
+                first.world().resource::<LinkRoutes>(),
+                second.world().resource::<LinkRoutes>()
+            );
         }
     }
 }
