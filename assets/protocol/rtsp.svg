@@ -19,7 +19,7 @@
 
   <!-- Stream indicator -->
   <circle cx="36" cy="18" r="2" fill="#f87171"/>
-  <path d="M 10.6 28.2 V 31 H 12 M 12.9 28.2 V 31 M 13.8 28.2 L 14.7 31 L 15.6 28.2 M 18 28.2 H 16.5 V 31 H 18 M 16.5 29.6 H 17.6" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#fce7f3" stroke-width="0.6"/>
+  <text x="10" y="31" font-family="sans-serif" font-size="5" fill="#fce7f3">LIVE</text>
 
   <!-- Signal waves -->
   <path d="M 38 36 Q 42 32, 38 28" fill="none" stroke="#f9a8d4" stroke-width="1.5" stroke-linecap="round"/>

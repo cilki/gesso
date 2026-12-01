@@ -26,6 +26,8 @@ cli = [
 bevy = { version = "0.20.1", features = [
   "bevy_dev_tools",
   "bevy_scene",
+  # `DEFAULT_FONT_DATA`, the font an icon's `<text>` is drawn in
+  "default_font",
   # `DiagnosticsOverlay` (the F3 overlay) moved behind this in 0.20
   "render_dev_tools",
 ] }
