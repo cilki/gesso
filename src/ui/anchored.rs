@@ -5,7 +5,7 @@
 //! The node's [`Node::left`]/[`Node::top`] follow the target's projected screen
 //! position each frame; the node is hidden when the target is off-screen.
 
-use crate::node::WorldView;
+use crate::node::{NodeHitbox, WorldView};
 use crate::ui::theme::{Role, Theme, ThemedBg, ThemedBorder};
 use crate::ui::z;
 use bevy::image::Image;
@@ -28,6 +28,22 @@ pub struct WorldAnchored {
     /// running off the edge would hide real content.
     pub clamp: bool,
 }
+
+/// How far under its target's lower edge a [`ClearsTarget`] node starts at the
+/// least, in logical pixels.
+const CLEARANCE: f32 = 4.0;
+
+/// Keeps a [`WorldAnchored`] node from riding up over the node it hangs under.
+///
+/// [`WorldAnchored::offset`] is in screen pixels and the target is drawn in
+/// world units, so an offset that puts a card just under its target from afar
+/// puts it on top of the target once the camera pushes in. A node with this
+/// marker also starts no higher than [`CLEARANCE`] pixels under the target's
+/// lower edge, which is its [`NodeHitbox`] radius below its center, wherever
+/// that lands on screen. A target without a hitbox has no edge to keep clear
+/// of, and the offset alone decides.
+#[derive(Component)]
+pub struct ClearsTarget;
 
 /// The chrome shared by every card that floats beside a world entity: an
 /// absolutely positioned, themed row anchored under `target`.
@@ -87,8 +103,14 @@ impl Plugin for AnchoredPlugin {
 pub fn update_world_anchored(
     camera: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    targets: Query<&GlobalTransform>,
-    mut anchored: Query<(&WorldAnchored, &mut Node, &mut Visibility, &ComputedNode)>,
+    targets: Query<(&GlobalTransform, Option<&NodeHitbox>)>,
+    mut anchored: Query<(
+        &WorldAnchored,
+        Has<ClearsTarget>,
+        &mut Node,
+        &mut Visibility,
+        &ComputedNode,
+    )>,
 ) {
     let Ok((camera, camera_transform)) = camera.single() else {
         return;
@@ -101,8 +123,8 @@ pub fn update_world_anchored(
     // Nothing is written for a node that is already where it belongs: `bevy_ui`
     // lays a tree out again whenever its `Node` changes, and a panel under a
     // node that isn't moving would otherwise be laid out every frame.
-    for (anchor, mut node, mut visibility, computed) in &mut anchored {
-        let Ok(target) = targets.get(anchor.target) else {
+    for (anchor, clears_target, mut node, mut visibility, computed) in &mut anchored {
+        let Ok((target, hitbox)) = targets.get(anchor.target) else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
         };
@@ -113,6 +135,17 @@ pub fn update_world_anchored(
                     screen.x - size.x / 2.0 + anchor.offset.x,
                     screen.y + anchor.offset.y,
                 );
+                // The offset is the same number of pixels at every zoom, and
+                // the target isn't: pushed in, its lower edge passes the offset.
+                if clears_target
+                    && let Some(hitbox) = hitbox
+                    && let Ok(edge) = camera.world_to_viewport(
+                        camera_transform,
+                        target.translation() - Vec3::Y * hitbox.radius,
+                    )
+                {
+                    position.y = position.y.max(edge.y + CLEARANCE);
+                }
                 // Clamped after offsetting, so a panel whose node sits at the edge
                 // slides inward instead of hanging half off the window. `max(0.0)`
                 // on the limit keeps a node larger than the viewport pinned to the
@@ -156,11 +189,17 @@ mod test_anchored {
     /// A world view camera looking at the origin through a 1280x720 window,
     /// computed the way the camera systems would have left it.
     fn app() -> App {
+        app_at(1.0)
+    }
+
+    /// The same, with the camera pushed in (`scale` under 1) or pulled out.
+    fn app_at(scale: f32) -> App {
         let mut app = App::new();
         app.init_resource::<Moved>()
             .add_systems(Update, (update_world_anchored, count_moved).chain());
 
         let mut projection = OrthographicProjection::default_2d();
+        projection.scale = scale;
         projection.update(1280.0, 720.0);
         app.world_mut().spawn((
             Camera {
@@ -232,6 +271,69 @@ mod test_anchored {
             place(&app, card),
             (Val::Px(440.0), Val::Px(365.0), Visibility::Inherited)
         );
+    }
+
+    /// How far down the window `card` starts, in pixels.
+    fn top(app: &App, card: Entity) -> f32 {
+        match place(app, card).1 {
+            Val::Px(top) => top,
+            other => panic!("the card isn't placed in pixels: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_card_that_clears_its_target_stays_under_it_in_a_close_up() {
+        // A node 100 world units across at `(100, 50)`, a card that keeps
+        // clear of it and one that doesn't, both 55 pixels under its center.
+        let tops = |scale: f32| {
+            let mut app = app_at(scale);
+            let (target, clearing) = spawn_card(&mut app, 100.0, 50.0);
+            app.world_mut()
+                .entity_mut(target)
+                .insert(NodeHitbox::from_diameter(100.0));
+            app.world_mut().entity_mut(clearing).insert(ClearsTarget);
+            let plain = app
+                .world_mut()
+                .spawn((
+                    WorldAnchored {
+                        target,
+                        offset: Vec2::new(0.0, 55.0),
+                        clamp: false,
+                    },
+                    Node::default(),
+                    Visibility::Inherited,
+                ))
+                .id();
+            app.update();
+            [top(&app, clearing), top(&app, plain)]
+        };
+        let close = |tops: [f32; 2], wanted: [f32; 2]| {
+            assert!(
+                tops.iter()
+                    .zip(wanted)
+                    .all(|(top, wanted)| (top - wanted).abs() < 1e-2),
+                "{tops:?} is not {wanted:?}"
+            );
+        };
+
+        // At a scale of 1 the node's lower edge is 50 pixels under its center,
+        // which the offset already clears; pulled out, by more.
+        close(tops(1.0), [365.0, 365.0]);
+        close(tops(2.0), [390.0, 390.0]);
+
+        // Pushed in to 0.5 the node is 200 pixels across and centered at 260:
+        // its lower edge is at 360, 45 pixels past where the offset puts a
+        // card. Only the card that asked to is moved under it.
+        close(tops(0.5), [360.0 + CLEARANCE, 315.0]);
+    }
+
+    #[test]
+    fn a_card_only_clears_a_target_that_has_an_edge() {
+        let mut app = app_at(0.5);
+        let (_, card) = spawn_card(&mut app, 100.0, 50.0);
+        app.world_mut().entity_mut(card).insert(ClearsTarget);
+        app.update();
+        assert!((top(&app, card) - 315.0).abs() < 1e-2);
     }
 
     #[test]

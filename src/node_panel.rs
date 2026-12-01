@@ -16,7 +16,7 @@ use crate::drag::{SelectionSet, is_visible};
 use crate::input::ZoomLevel;
 use crate::node::{NodeHitbox, NodeId, NodeIdentity, PanelIcon, PanelPinned, Selected, SubNode};
 use crate::ui::Activate;
-use crate::ui::anchored::{WorldAnchored, anchored_card, card_icon};
+use crate::ui::anchored::{ClearsTarget, WorldAnchored, anchored_card, card_icon};
 use crate::ui::gating::{BlocksWorldInput, ModalRoot, UiPointerState};
 use crate::ui::icon::IconCache;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget, Verbosity};
@@ -404,6 +404,9 @@ fn spawn_collapsed(
     let root = commands
         .spawn((
             anchored_card(theme, node, collapsed_offset(verbosity), padding),
+            // The offset clears the node from a scale of 1 outwards. Closer
+            // in than that, the node grows past it.
+            ClearsTarget,
             // A collapsed panel is a label, not a control: clicks belong to the
             // node underneath it.
             Pickable::IGNORE,
@@ -459,6 +462,7 @@ fn spawn_expanded(
                 offset: Vec2::new(0.0, 55.0),
                 clamp: true,
             },
+            ClearsTarget,
             Node {
                 width: Val::Px(EXPANDED_WIDTH),
                 max_height: Val::Px(window_size.y * EXPANDED_MAX_HEIGHT),
@@ -802,6 +806,23 @@ mod test_node_panel {
         app.update();
         assert_eq!(panels(&mut app), built);
         assert_eq!(panel.counts(), [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_panel_of_either_shape_keeps_clear_of_its_node() {
+        let (mut app, _) = app();
+        spawn_node(&mut app);
+        let pinned = spawn_node(&mut app);
+        app.world_mut().entity_mut(pinned).insert(PanelPinned);
+        app.update();
+
+        // A card and a detail, and neither may ride up over its node when the
+        // camera pushes in.
+        let built = panels(&mut app);
+        assert_eq!(built.len(), 2, "{built:?}");
+        for (root, _, state) in built {
+            assert!(app.world().get::<ClearsTarget>(root).is_some(), "{state:?}");
+        }
     }
 
     #[test]
