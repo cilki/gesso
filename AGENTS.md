@@ -72,8 +72,14 @@ depth.
   picture every time. Siblings are rectangles (a cell for a closed node, the
   room its terrain takes for an open composite) packed on a lattice with
   linked ones side by side. Each node glides to its `Slot` and is then left
-  alone; a dragged node takes its slot with it until the estate is next
-  arranged. Estate nodes are kinematic bodies, so the physics never moves one.
+  alone. A dragged node takes its slot with it, and how far it was moved from
+  where the layout put it is kept, by path, in `estate_layout::Moved`. Every
+  arrangement after that is offset by the moves of a node and of everything it
+  is inside, so a move survives opening, closing and reloading (as long as the
+  path is still in the file), and what was moved inside a composite goes
+  wherever the composite does. The layout doesn't make room for a moved node;
+  the links route around it. Estate nodes are kinematic bodies, so the physics
+  never moves one.
 
 **The model** (`model`) is the typed description of a virtual estate that a
 `.ron` file is written in: `Estate([ ... ])` around a flat list of `Element`s.

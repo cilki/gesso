@@ -27,9 +27,13 @@
 //! those two things, so what is related ends up close whether or not it is
 //! open.
 //!
-//! A node the user is dragging is theirs: its slot follows it, so it stays
-//! where it is put down. That lasts until the estate is next arranged (when
-//! something is opened or closed, or the file changes).
+//! A node the user drags is theirs: its slot follows it, so it stays where it
+//! is put down, and how far it was moved from where the layout put it is kept
+//! in [`Moved`]. Whenever the estate is arranged again (something is opened or
+//! closed, or the file changes), every node is put where the layout puts it
+//! now, moved by as much as the user moved it and everything it is inside.
+//! A composite that was moved and is then opened has its terrain where the
+//! node was, and what was moved inside a terrain moves with it.
 
 use crate::drag::Dragging;
 use crate::estate::{EstateNode, Presence};
@@ -76,6 +80,48 @@ const GLIDE_MIN_SPEED: f32 = 120.0;
 /// Where the layout has put a node. [`glide_to_slots`] takes the node there.
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct Slot(pub Vec2);
+
+/// Where the layout put a node before the user's own move of it: its [`Slot`]
+/// less its entry in [`Moved`]. What the user moves it by is measured from
+/// here.
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+pub struct Laid(pub Vec2);
+
+/// How far the user has moved each node from where the layout put it, by
+/// path. A move is relative to the node's place in the layout, which is
+/// itself moved by whatever the node is inside, so what was moved inside a
+/// composite goes wherever the composite does.
+///
+/// It outlives the node being on screen, so a node keeps its move while it is
+/// inside something closed, and across a reload as long as its path is in the
+/// file.
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
+pub struct Moved(pub HashMap<String, Vec2>);
+
+impl Moved {
+    /// How far the user moved the node at `index` itself.
+    pub fn own(&self, graph: &Graph, index: usize) -> Vec2 {
+        self.0
+            .get(&graph.nodes[index].path)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// How far the user moved everything the node at `index` is inside, which
+    /// takes the node along.
+    pub fn around(&self, graph: &Graph, index: usize) -> Vec2 {
+        graph
+            .ancestors(index)
+            .into_iter()
+            .map(|ancestor| self.own(graph, ancestor))
+            .sum()
+    }
+
+    /// Forget the moves of whatever isn't in `graph` any more.
+    pub fn retain_in(&mut self, graph: &Graph) {
+        self.0.retain(|path, _| graph.index_of(path).is_some());
+    }
+}
 
 /// A rectangle of lattice steps. `y` grows downward, so the rows of a group
 /// read from the top like the lines of the file they come from.
@@ -529,21 +575,24 @@ pub fn arrange(graph: &Graph, presence: &[Presence]) -> Vec<Option<Vec2>> {
 /// Take every estate node a step toward its [`Slot`], and no further once it
 /// is there.
 ///
-/// A node being dragged takes its slot with it instead.
+/// A node being dragged takes its slot with it instead, and how far it has
+/// been moved is kept in [`Moved`].
 pub fn glide_to_slots(
     time: Res<Time>,
-    mut nodes: Query<(&mut Slot, &mut Transform, Has<Dragging>), With<EstateNode>>,
+    mut moved: ResMut<Moved>,
+    mut nodes: Query<(&EstateNode, &Laid, &mut Slot, &mut Transform, Has<Dragging>)>,
 ) {
     // A long frame (a stall, a breakpoint) is treated as a normal one, so
     // nothing takes a leap.
     let dt = time.delta_secs().min(1.0 / 30.0);
     let closing = 1.0 - (-GLIDE_RATE * dt).exp();
 
-    for (mut slot, mut transform, held) in &mut nodes {
+    for (node, laid, mut slot, mut transform, held) in &mut nodes {
         let position = transform.translation.truncate();
         if held {
             if slot.0 != position {
                 slot.0 = position;
+                moved.0.insert(node.path.clone(), position - laid.0);
             }
             continue;
         }
