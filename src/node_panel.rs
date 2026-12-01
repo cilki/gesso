@@ -12,7 +12,7 @@
 //! keyed on [`NodeHitbox`], the same component selection and dragging key on,
 //! so every kind of node is covered by one host.
 
-use crate::drag::SelectionSet;
+use crate::drag::{SelectionSet, is_visible};
 use crate::input::ZoomLevel;
 use crate::node::{NodeHitbox, NodeId, NodeIdentity, PanelIcon, PanelPinned, Selected, SubNode};
 use crate::ui::Activate;
@@ -21,7 +21,7 @@ use crate::ui::gating::{BlocksWorldInput, ModalRoot, UiPointerState};
 use crate::ui::icon::IconCache;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget, Verbosity};
 use crate::ui::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedButton};
-use crate::ui::widgets::text;
+use crate::ui::widgets::{column, row, text};
 use crate::ui::z;
 use bevy::image::Image;
 use bevy::picking::Pickable;
@@ -29,6 +29,7 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_ui_widgets::Button;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Window width below which an expanded panel takes over the screen instead of
@@ -50,18 +51,6 @@ fn collapsed_offset(verbosity: Verbosity) -> Vec2 {
         _ => Vec2::new(0.0, 55.0),
     }
 }
-
-/// Icon size for a collapsed panel, in pixels.
-fn collapsed_icon_px(verbosity: Verbosity) -> u32 {
-    match verbosity {
-        Verbosity::Minimal => 14,
-        Verbosity::Normal => 20,
-        Verbosity::Detailed => 24,
-    }
-}
-
-/// Icon size for an expanded panel's header, in pixels.
-const EXPANDED_ICON_PX: u32 = 24;
 
 /// Which verbosity band an orthographic camera scale falls in.
 ///
@@ -207,15 +196,6 @@ type PanelNodes<'w, 's> = Query<
     With<NodeHitbox>,
 >;
 
-/// Whether a node with this visibility should carry a panel.
-///
-/// A panel tracks its node's projected screen position without ever consulting
-/// the node's visibility, so hidden nodes have to be filtered here or their
-/// panels float over whatever replaced them.
-fn shown(visibility: Option<&Visibility>) -> bool {
-    visibility != Some(&Visibility::Hidden)
-}
-
 /// What a node's panel should look like right now.
 ///
 /// The rules, in the order they win:
@@ -270,159 +250,126 @@ pub fn manage_node_panels(
         _ => None,
     };
 
+    // A panel tracks its node's projected screen position without ever
+    // consulting the node's visibility, so a hidden node has to be told apart
+    // here or its panel floats over whatever replaced it.
     let desired = |node: Entity, visibility: Option<&Visibility>, pinned: bool| {
         panel_state(
             solo_selected == Some(node),
             pinned,
-            shown(visibility),
+            is_visible(visibility),
             panels_visible.0,
             verbosity.0,
         )
     };
 
-    // Retire panels whose node is gone, hidden, or whose shape no longer matches.
-    // An expanded panel is only rebuilt when its target or the active panel
-    // changes, never for a verbosity change, so scrolling the wheel can't restart a terminal.
+    // Retire every panel that isn't the one its node should have now: the node
+    // is gone or hidden, the shape is another, or the active panel changed. An
+    // expanded panel's shape says nothing of verbosity, so scrolling the wheel
+    // can't restart a terminal.
+    let mut kept = HashSet::new();
     for (panel_entity, panel) in &panels {
-        let node = nodes.get(panel.node).ok();
-        let want = node.and_then(|(entity, _, _, _, _, visibility, pinned)| {
-            desired(entity, visibility, pinned)
-        });
-        let stale = match (want, panel.state) {
-            (Some(PanelState::Expanded), PanelState::Expanded) => panel.key != active.key,
-            (Some(PanelState::Collapsed(want)), PanelState::Collapsed(have)) => {
-                want != have || panel.key != active.key
-            }
-            (Some(_), _) => true,
-            (None, _) => true,
-        };
-        if !stale {
+        let want = nodes
+            .get(panel.node)
+            .ok()
+            .and_then(|(node, .., visibility, pinned)| desired(node, visibility, pinned));
+        if want == Some(panel.state) && panel.key == active.key {
+            kept.insert(panel.node);
             continue;
         }
         if panel.state == PanelState::Expanded
-            && let Some(built_by) = panel.built_by.clone()
+            && let Some(built_by) = &panel.built_by
         {
             built_by.on_collapse(&mut commands, panel.target);
         }
         commands.entity(panel_entity).despawn();
     }
 
-    let active_panel = active.panel.clone();
-    let window = windows.single().ok();
-    let window_size = window
+    let window_size = windows
+        .single()
         .map(|w| Vec2::new(w.width(), w.height()))
         .unwrap_or(Vec2::new(1280.0, 720.0));
 
+    // And build one for every node left without, in the frame that retired the
+    // old one.
     for (node, id, sub, identity, icon, visibility, pinned) in &nodes {
+        if kept.contains(&node) {
+            continue;
+        }
         let Some(state) = desired(node, visibility, pinned) else {
             continue;
         };
-        // Panels retired above are despawned through the command queue, so the
-        // stale one is still in `panels` this frame; matching on the node alone
-        // would then skip respawning it. Matching on the shape as well means the
-        // rebuild lands in the same frame as the teardown.
-        let already = panels.iter().any(|(_, panel)| {
-            panel.node == node && panel.state == state && panel.key == active.key
-        });
-        if already {
-            continue;
-        }
 
         let target = PanelTarget {
             node: id.copied(),
             sub: sub.map(|s| s.0),
         };
-        let icon_px = match state {
-            PanelState::Collapsed(verbosity) => collapsed_icon_px(verbosity),
-            PanelState::Expanded => EXPANDED_ICON_PX,
+
+        // What a panel leads with, whatever its shape: the icon and the
+        // identity line, at a size that follows the shape.
+        let (icon_px, font) = match state {
+            PanelState::Collapsed(Verbosity::Minimal) => (14, theme.metrics.font_sm),
+            PanelState::Collapsed(Verbosity::Normal) => (20, theme.metrics.font_md),
+            PanelState::Collapsed(Verbosity::Detailed) => (24, theme.metrics.font_md),
+            PanelState::Expanded => (24, theme.metrics.font_lg),
         };
-        // Both of these are only the starting values. The identity and the icon
-        // are then driven off the node by `update_panel_identities` /
-        // `update_panel_icons`, because a node's name and its icon can both
-        // arrive after the node does — a value baked in here would be whatever
-        // was known on the frame the panel happened to be spawned.
-        let fallback_icon = match active.fallback_icon.as_ref() {
+        // Both of these are only the starting values. The icon and the
+        // identity are then driven off the node by `update_panel_icons` /
+        // `update_panel_identities`, because a node's name and its icon can
+        // both arrive after the node does — a value baked in here would be
+        // whatever was known on the frame the panel happened to be spawned.
+        let fallback = match active.fallback_icon.as_ref() {
             Some(pick) => icon_cache.get_or_rasterize(&mut images, &pick(target), icon_px),
             None => Handle::default(),
         };
-        let icon = icon
-            .map(|i| i.0.clone())
-            .unwrap_or_else(|| fallback_icon.clone());
-        let identity = identity.map(|i| i.0.clone()).unwrap_or_default();
-
-        let body = match state {
-            PanelState::Collapsed(verbosity) => spawn_collapsed(
-                CardParts {
-                    commands: &mut commands,
-                    theme: &theme,
-                    node,
-                    identity,
-                    icon,
-                    fallback_icon,
-                    icon_px,
-                },
-                verbosity,
-            ),
-            PanelState::Expanded => spawn_expanded(
-                CardParts {
-                    commands: &mut commands,
-                    theme: &theme,
-                    node,
-                    identity,
-                    icon,
-                    fallback_icon,
-                    icon_px,
-                },
-                window_size,
-            ),
+        let image = icon.map_or_else(|| fallback.clone(), |icon| icon.0.clone());
+        let name = identity.map(|identity| identity.0.clone());
+        let lead = [
+            commands
+                .spawn((
+                    PanelIconImage { node, fallback },
+                    card_icon(image, icon_px as f32),
+                ))
+                .id(),
+            commands
+                .spawn((
+                    PanelIdentityLabel { node },
+                    text(&theme, name.unwrap_or_default(), font, Role::Text),
+                ))
+                .id(),
+        ];
+        let SpawnedPanel { root, body } = match state {
+            PanelState::Collapsed(verbosity) => {
+                spawn_collapsed(&mut commands, &theme, node, lead, verbosity)
+            }
+            PanelState::Expanded => spawn_expanded(&mut commands, &theme, node, lead, window_size),
         };
-        commands.entity(body.root).insert(NodePanelUi {
+        commands.entity(root).insert(NodePanelUi {
             node,
             target,
             state,
             key: active.key.clone(),
-            built_by: active_panel.clone(),
+            built_by: active.panel.clone(),
         });
 
-        let Some(active_panel) = active_panel.as_ref() else {
+        let Some(panel) = &active.panel else {
             continue;
         };
-        build_body(
-            &mut commands,
-            active_panel,
-            &theme,
-            body.body,
+        let mut ctx = PanelCtx {
+            commands: &mut commands,
+            body,
             node,
             target,
-            state,
-        );
-    }
-}
-
-/// Call into the active panel for the body of a freshly spawned panel.
-fn build_body(
-    commands: &mut Commands,
-    panel: &Arc<dyn NodePanel>,
-    theme: &Theme,
-    body: Entity,
-    node: Entity,
-    target: PanelTarget,
-    state: PanelState,
-) {
-    let mut ctx = PanelCtx {
-        commands,
-        body,
-        node,
-        target,
-        theme,
-        verbosity: match state {
-            PanelState::Collapsed(verbosity) => verbosity,
-            PanelState::Expanded => Verbosity::Detailed,
-        },
-    };
-    match state {
-        PanelState::Collapsed(_) => panel.build_summary(&mut ctx),
-        PanelState::Expanded => panel.build_detail(&mut ctx),
+            theme: &theme,
+            verbosity: match state {
+                PanelState::Collapsed(verbosity) => verbosity,
+                PanelState::Expanded => Verbosity::Detailed,
+            },
+        };
+        match state {
+            PanelState::Collapsed(_) => panel.build_summary(&mut ctx),
+            PanelState::Expanded => panel.build_detail(&mut ctx),
+        }
     }
 }
 
@@ -432,40 +379,28 @@ struct SpawnedPanel {
     body: Entity,
 }
 
-/// The chrome both panel shapes are built from.
-struct CardParts<'a, 'w, 's> {
-    commands: &'a mut Commands<'w, 's>,
-    theme: &'a Theme,
-    /// The node this panel describes.
+/// Spawn the collapsed card around `lead`, the icon and the identity line,
+/// with room under the line for a summary.
+fn spawn_collapsed(
+    commands: &mut Commands,
+    theme: &Theme,
     node: Entity,
-    identity: String,
-    icon: Handle<Image>,
-    /// The fallback icon, used whenever the node stops overriding it.
-    fallback_icon: Handle<Image>,
-    icon_px: u32,
-}
-
-/// Spawn the collapsed card: an icon, the identity line, and room for a summary.
-fn spawn_collapsed(parts: CardParts, verbosity: Verbosity) -> SpawnedPanel {
-    let CardParts {
-        commands,
-        theme,
-        node,
-        identity,
-        icon,
-        fallback_icon,
-        icon_px,
-    } = parts;
-
-    let font = match verbosity {
-        Verbosity::Minimal => theme.metrics.font_sm,
-        _ => theme.metrics.font_md,
-    };
+    [icon, identity]: [Entity; 2],
+    verbosity: Verbosity,
+) -> SpawnedPanel {
     let padding = match verbosity {
         Verbosity::Minimal => theme.metrics.space_xs,
         _ => theme.metrics.space_sm + 2.0,
     };
+    let gap = theme.metrics.space_xs;
 
+    // The summary hangs off `body` rather than off the column, so a panel
+    // that writes nothing still leaves the identity line intact.
+    let body = commands.spawn(column(gap)).id();
+    let lines = commands
+        .spawn(column(gap))
+        .add_children(&[identity, body])
+        .id();
     let root = commands
         .spawn((
             anchored_card(theme, node, collapsed_offset(verbosity), padding),
@@ -473,196 +408,120 @@ fn spawn_collapsed(parts: CardParts, verbosity: Verbosity) -> SpawnedPanel {
             // node underneath it.
             Pickable::IGNORE,
         ))
+        .add_children(&[icon, lines])
         .id();
-
-    let column = commands
-        .spawn((
-            Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(theme.metrics.space_xs),
-                ..default()
-            },
-            children![(
-                PanelIdentityLabel { node },
-                text(theme, identity, font, Role::Text)
-            )],
-        ))
-        .id();
-
-    // The summary hangs off `body` rather than off the column, so a panel
-    // that writes nothing still leaves the identity line intact.
-    let body = commands
-        .spawn(Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(theme.metrics.space_xs),
-            ..default()
-        })
-        .id();
-    commands.entity(column).add_child(body);
-
-    let icon_entity = commands
-        .spawn((
-            PanelIconImage {
-                node,
-                fallback: fallback_icon,
-            },
-            card_icon(icon, icon_px as f32),
-        ))
-        .id();
-    commands.entity(root).add_children(&[icon_entity, column]);
 
     SpawnedPanel { root, body }
 }
 
-/// Spawn the expanded panel: a header with the identity and the pin / close
-/// buttons over a scrolling body.
+/// Spawn the expanded panel: a header with `lead`, the icon and the identity
+/// line, and the pin / close buttons, over a scrolling body.
 ///
 /// On a narrow window the panel stops following its node and takes over the
 /// screen, tagged [`ModalRoot`] so world gestures are locked out until it is
 /// closed — there is no room to work in a floating panel on a phone.
-fn spawn_expanded(parts: CardParts, window_size: Vec2) -> SpawnedPanel {
-    let CardParts {
-        commands,
-        theme,
-        node,
-        identity,
-        icon,
-        fallback_icon,
-        icon_px,
-    } = parts;
-
-    let mobile = window_size.x < MOBILE_WIDTH;
-
-    let layout = if mobile {
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            top: Val::Px(0.0),
-            width: Val::Percent(100.0),
-            height: Val::Percent(100.0),
-            flex_direction: FlexDirection::Column,
-            border: UiRect::all(Val::Px(1.0)),
-            ..default()
-        }
-    } else {
-        Node {
-            position_type: PositionType::Absolute,
-            width: Val::Px(EXPANDED_WIDTH),
-            max_height: Val::Px(window_size.y * EXPANDED_MAX_HEIGHT),
-            flex_direction: FlexDirection::Column,
-            border: UiRect::all(Val::Px(1.0)),
-            ..default()
-        }
+fn spawn_expanded(
+    commands: &mut Commands,
+    theme: &Theme,
+    node: Entity,
+    lead: [Entity; 2],
+    window_size: Vec2,
+) -> SpawnedPanel {
+    let frame = Node {
+        position_type: PositionType::Absolute,
+        flex_direction: FlexDirection::Column,
+        border: UiRect::all(Val::Px(1.0)),
+        ..default()
     };
-
     let mut root = commands.spawn((
         GlobalZIndex(z::PANEL),
-        layout,
         BackgroundColor(theme.color(Role::Panel)),
         ThemedBg(Role::Panel),
         BorderColor::all(theme.color(Role::Border)),
         ThemedBorder(Role::Border),
         BlocksWorldInput,
     ));
-    if mobile {
-        root.insert(ModalRoot);
+    if window_size.x < MOBILE_WIDTH {
+        root.insert((
+            ModalRoot,
+            Node {
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..frame
+            },
+        ));
     } else {
-        root.insert(WorldAnchored {
-            target: node,
-            offset: Vec2::new(0.0, 55.0),
-            clamp: true,
-        });
+        root.insert((
+            WorldAnchored {
+                target: node,
+                offset: Vec2::new(0.0, 55.0),
+                clamp: true,
+            },
+            Node {
+                width: Val::Px(EXPANDED_WIDTH),
+                max_height: Val::Px(window_size.y * EXPANDED_MAX_HEIGHT),
+                ..frame
+            },
+        ));
     }
     let root = root.id();
 
+    let pin = commands
+        .spawn((PanelPinButton { node }, header_button(theme, "Pin")))
+        .observe(
+            move |_: On<Activate>, mut commands: Commands, pinned: Query<(), With<PanelPinned>>| {
+                let Ok(mut entity) = commands.get_entity(node) else {
+                    return;
+                };
+                if pinned.contains(node) {
+                    entity.remove::<PanelPinned>();
+                } else {
+                    entity.insert(PanelPinned);
+                }
+            },
+        )
+        .id();
+    let close = commands
+        .spawn(header_button(theme, "x"))
+        .observe(
+            move |_: On<Activate>, mut commands: Commands, mut selection: ResMut<SelectionSet>| {
+                if let Ok(mut entity) = commands.get_entity(node) {
+                    entity.remove::<PanelPinned>();
+                    entity.remove::<Selected>();
+                }
+                selection
+                    .selected_nodes
+                    .retain(|&selected| selected != node);
+            },
+        )
+        .id();
+
+    let gap = theme.metrics.space_sm;
+    let left = commands.spawn(row(gap)).add_children(&lead).id();
+    let right = commands.spawn(row(gap)).add_children(&[pin, close]).id();
     let header = commands
         .spawn((
             Node {
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
                 justify_content: JustifyContent::SpaceBetween,
-                column_gap: Val::Px(theme.metrics.space_sm),
                 width: Val::Percent(100.0),
-                padding: UiRect::axes(
-                    Val::Px(theme.metrics.space_md),
-                    Val::Px(theme.metrics.space_sm),
-                ),
-                ..default()
+                padding: UiRect::axes(Val::Px(theme.metrics.space_md), Val::Px(gap)),
+                ..row(gap)
             },
             BackgroundColor(theme.color(Role::Surface)),
             ThemedBg(Role::Surface),
         ))
+        .add_children(&[left, right])
         .id();
-
-    commands.entity(header).with_children(|bar| {
-        bar.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(theme.metrics.space_sm),
-            ..default()
-        })
-        .with_children(|left| {
-            left.spawn((
-                PanelIconImage {
-                    node,
-                    fallback: fallback_icon,
-                },
-                card_icon(icon, icon_px as f32),
-            ));
-            left.spawn((
-                PanelIdentityLabel { node },
-                text(theme, identity, theme.metrics.font_lg, Role::Text),
-            ));
-        });
-
-        bar.spawn(Node {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(theme.metrics.space_sm),
-            ..default()
-        })
-        .with_children(|right| {
-            right
-                .spawn((PanelPinButton { node }, header_button(theme, "Pin")))
-                .observe(
-                    move |_: On<Activate>,
-                          mut commands: Commands,
-                          pinned: Query<(), With<PanelPinned>>| {
-                        let Ok(mut entity) = commands.get_entity(node) else {
-                            return;
-                        };
-                        if pinned.contains(node) {
-                            entity.remove::<PanelPinned>();
-                        } else {
-                            entity.insert(PanelPinned);
-                        }
-                    },
-                );
-            right.spawn(header_button(theme, "x")).observe(
-                move |_: On<Activate>,
-                      mut commands: Commands,
-                      mut selection: ResMut<SelectionSet>| {
-                    if let Ok(mut entity) = commands.get_entity(node) {
-                        entity.remove::<PanelPinned>();
-                        entity.remove::<Selected>();
-                    }
-                    selection
-                        .selected_nodes
-                        .retain(|&selected| selected != node);
-                },
-            );
-        });
-    });
 
     let body = commands
         .spawn(Node {
-            flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
             min_height: Val::Px(0.0),
-            row_gap: Val::Px(theme.metrics.space_sm),
             padding: UiRect::all(Val::Px(theme.metrics.space_md)),
             overflow: Overflow::scroll_y(),
-            ..default()
+            ..column(gap)
         })
         .id();
 
@@ -853,5 +712,181 @@ mod test_node_panel {
             panel_state(false, false, true, true, Verbosity::Detailed),
             Some(PanelState::Collapsed(Verbosity::Detailed))
         );
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A panel that counts what the host asks of it.
+    #[derive(Default)]
+    struct Counting {
+        summaries: AtomicUsize,
+        details: AtomicUsize,
+        collapses: AtomicUsize,
+    }
+
+    impl Counting {
+        /// How many summaries were built, how many details, and how many
+        /// details were torn down.
+        fn counts(&self) -> [usize; 3] {
+            [&self.summaries, &self.details, &self.collapses]
+                .map(|count| count.load(Ordering::Relaxed))
+        }
+    }
+
+    impl NodePanel for Counting {
+        fn build_summary(&self, _: &mut PanelCtx) {
+            self.summaries.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn build_detail(&self, _: &mut PanelCtx) {
+            self.details.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_collapse(&self, _: &mut Commands, _: PanelTarget) {
+            self.collapses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The host in a world without a window, and the panel it calls into.
+    fn app() -> (App, Arc<Counting>) {
+        let panel = Arc::new(Counting::default());
+        let mut app = App::new();
+        app.init_resource::<Theme>()
+            .init_resource::<PanelsVisible>()
+            .init_resource::<PanelVerbosity>()
+            .init_resource::<SelectionSet>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<IconCache>()
+            .insert_resource(ActiveNodePanel {
+                key: "first".to_string(),
+                panel: Some(panel.clone()),
+                fallback_icon: None,
+            })
+            .add_systems(Update, manage_node_panels);
+        (app, panel)
+    }
+
+    fn spawn_node(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn((NodeHitbox::from_diameter(100.0), Visibility::Inherited))
+            .id()
+    }
+
+    /// Every panel there is: its root, its node and its shape.
+    fn panels(app: &mut App) -> Vec<(Entity, Entity, PanelState)> {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &NodePanelUi)>()
+            .iter(world)
+            .map(|(root, panel)| (root, panel.node, panel.state))
+            .collect()
+    }
+
+    #[test]
+    fn a_panel_is_built_once_and_then_left_alone() {
+        let (mut app, panel) = app();
+        let node = spawn_node(&mut app);
+        let hidden = spawn_node(&mut app);
+        app.world_mut()
+            .entity_mut(hidden)
+            .insert(Visibility::Hidden);
+        app.update();
+
+        let built = panels(&mut app);
+        assert_eq!(built.len(), 1, "{built:?}");
+        assert_eq!(
+            (built[0].1, built[0].2),
+            (node, PanelState::Collapsed(Verbosity::Normal))
+        );
+
+        app.update();
+        assert_eq!(panels(&mut app), built);
+        assert_eq!(panel.counts(), [1, 0, 0]);
+    }
+
+    #[test]
+    fn a_panel_that_changes_shape_is_replaced_in_the_same_frame() {
+        let (mut app, panel) = app();
+        let node = spawn_node(&mut app);
+        app.update();
+        let card = panels(&mut app);
+
+        // One frame takes the card away and puts the detail in its place: the
+        // node is never without a panel, and never has two.
+        app.world_mut()
+            .resource_mut::<SelectionSet>()
+            .selected_nodes
+            .push(node);
+        app.update();
+        let expanded = panels(&mut app);
+        assert_eq!(expanded.len(), 1, "{expanded:?}");
+        assert_ne!(expanded[0].0, card[0].0);
+        assert_eq!(expanded[0].2, PanelState::Expanded);
+        assert_eq!(panel.counts(), [1, 1, 0]);
+
+        // The zoom band is nothing to an expanded panel. Rebuilding it would
+        // restart whatever it is showing.
+        app.world_mut().resource_mut::<PanelVerbosity>().0 = Verbosity::Minimal;
+        app.update();
+        assert_eq!(panels(&mut app), expanded);
+        assert_eq!(panel.counts(), [1, 1, 0]);
+
+        // Deselected, the detail is torn down and the card comes back at the
+        // band the camera is in now.
+        app.world_mut()
+            .resource_mut::<SelectionSet>()
+            .selected_nodes
+            .clear();
+        app.update();
+        let collapsed = panels(&mut app);
+        assert_eq!(collapsed.len(), 1, "{collapsed:?}");
+        assert_eq!(collapsed[0].2, PanelState::Collapsed(Verbosity::Minimal));
+        assert_eq!(panel.counts(), [2, 1, 1]);
+
+        // And a card is rebuilt for a new band.
+        app.world_mut().resource_mut::<PanelVerbosity>().0 = Verbosity::Detailed;
+        app.update();
+        let detailed = panels(&mut app);
+        assert_eq!(detailed.len(), 1, "{detailed:?}");
+        assert_eq!(detailed[0].2, PanelState::Collapsed(Verbosity::Detailed));
+        assert_eq!(panel.counts(), [3, 1, 1]);
+    }
+
+    #[test]
+    fn a_new_key_rebuilds_every_panel_and_a_lost_node_retires_its_own() {
+        let (mut app, first) = app();
+        let card = spawn_node(&mut app);
+        let pinned = spawn_node(&mut app);
+        app.world_mut().entity_mut(pinned).insert(PanelPinned);
+        app.update();
+        let before = panels(&mut app);
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert_eq!(first.counts(), [1, 1, 0]);
+
+        let second = Arc::new(Counting::default());
+        *app.world_mut().resource_mut::<ActiveNodePanel>() = ActiveNodePanel {
+            key: "second".to_string(),
+            panel: Some(second.clone()),
+            fallback_icon: None,
+        };
+        app.update();
+        let after = panels(&mut app);
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert!(
+            after
+                .iter()
+                .all(|panel| before.iter().all(|old| old.0 != panel.0)),
+            "{before:?} {after:?}"
+        );
+        // The detail is torn down by the panel that built it, not by the one
+        // that is active now.
+        assert_eq!(first.counts(), [1, 1, 1]);
+        assert_eq!(second.counts(), [1, 1, 0]);
+
+        app.world_mut().entity_mut(card).despawn();
+        app.world_mut().entity_mut(pinned).despawn();
+        app.update();
+        assert!(panels(&mut app).is_empty());
+        assert_eq!(second.counts(), [1, 1, 1]);
     }
 }
