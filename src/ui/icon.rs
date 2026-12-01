@@ -23,7 +23,6 @@ use include_dir::Dir;
 use resvg::{tiny_skia, usvg};
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::LazyLock;
 
 /// Installs the icon cache.
 pub struct IconPlugin;
@@ -91,21 +90,12 @@ fn rasterize_svg(bytes: Option<&[u8]>, path: &str, size: u32) -> Option<Image> {
     rasterize_svg_bytes(bytes, size)
 }
 
-/// Rendering options shared by every rasterization, carrying a font database.
-///
-/// Several icons letter their glyph — SSH's `$_`, IPMI's `BMC`.
-/// `usvg::Options::default()` ships an *empty* font database, so those all
-/// resolved to nothing and warned once per rasterization. The system fonts are loaded once, lazily, because the scan
-/// isn't free and a build with no lettered icon on screen shouldn't pay for it.
-static SVG_OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
-    let mut options = usvg::Options::default();
-    options.fontdb_mut().load_system_fonts();
-    options
-});
-
 /// Rasterize SVG source into a square RGBA [`Image`], preserving aspect ratio.
+///
+/// Text is set in the same font a node's icon gets ([`assets::SVG_OPTIONS`]),
+/// so an icon is lettered alike on a node and on its panel.
 fn rasterize_svg_bytes(bytes: &[u8], size: u32) -> Option<Image> {
-    let tree = usvg::Tree::from_data(bytes, &SVG_OPTIONS)
+    let tree = usvg::Tree::from_data(bytes, &assets::SVG_OPTIONS)
         .map_err(|e| warn!("svg icon parse failed: {e}"))
         .ok()?;
 

@@ -90,7 +90,10 @@ ids, links to nothing, links across depths).
 
 Icons live in `assets/` and are embedded in the binary (`assets::dir()`):
 operating systems, protocols, device classes, accounts, software, and the
-generic hexagon. Draw new ones without `<text>`, which isn't drawn on a node.
+generic hexagon. An icon's `<text>` is set in the font bevy embeds (Fira Mono),
+whichever generic family it asks for, so it looks the same on every machine.
+`bevy_svg` can't be handed a font, so `EmbeddedDirReader` serves an SVG with
+its text already turned into paths (`assets::text_as_paths`).
 
 # The program
 
