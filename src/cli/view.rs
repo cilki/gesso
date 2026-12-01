@@ -3,6 +3,7 @@
 use super::{Loaded, load};
 use crate::OpenArgs;
 use anyhow::{Result, anyhow, bail};
+use bevy::app::PluginGroupBuilder;
 use bevy::asset::AssetApp;
 use bevy::asset::io::{AssetSourceBuilder, AssetSourceId};
 use bevy::prelude::*;
@@ -14,6 +15,7 @@ use gesso::assets::EmbeddedDirReader;
 use gesso::estate::{EstateGraph, EstateNode, EstatePlugin, Opened, fit_view};
 use gesso::graph::Graph;
 use gesso::input::ZoomLevel;
+use gesso::minimap::MinimapPlugin;
 use gesso::node::{NeedsScaling, WorldView};
 use gesso::ui::theme::{Role, Theme};
 use gesso::ui::widgets::text;
@@ -176,9 +178,24 @@ fn app(path: &Path, fixed_size: Option<(u32, u32)>) -> App {
             })
             .set(render),
     )
-    .add_plugins(GessoPlugins)
+    .add_plugins(world_view(fixed_size.is_some()))
     .add_plugins(EstatePlugin);
     app
+}
+
+/// The world view's plugins, for the viewer or for a `picture`.
+///
+/// A picture is fitted to everything there is, so the minimap has nothing to
+/// add to it, and it would sit on top of whatever the layout put in that
+/// corner: a node there is dimmed by the minimap's fill and has its dots
+/// drawn across it.
+fn world_view(picture: bool) -> PluginGroupBuilder {
+    let plugins = GessoPlugins.build();
+    if picture {
+        plugins.disable::<MinimapPlugin>()
+    } else {
+        plugins
+    }
 }
 
 /// What starts out open.
@@ -504,5 +521,16 @@ fn capture(
                 exit.write(AppExit::error());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test_view {
+    use super::*;
+
+    #[test]
+    fn only_the_viewer_gets_a_minimap() {
+        assert!(world_view(false).enabled::<MinimapPlugin>());
+        assert!(!world_view(true).enabled::<MinimapPlugin>());
     }
 }
