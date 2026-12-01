@@ -187,7 +187,8 @@ fn app(path: &Path, fixed_size: Option<(u32, u32)>) -> App {
 ///
 /// A picture is fitted to everything there is, so the minimap has nothing to
 /// add to it, and it would sit on top of whatever the layout put in that
-/// corner: a node there would be missing from the picture.
+/// corner: a node there is dimmed by the minimap's fill and has its dots
+/// drawn across it.
 fn world_view(picture: bool) -> PluginGroupBuilder {
     let plugins = GessoPlugins.build();
     if picture {
