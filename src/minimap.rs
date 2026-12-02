@@ -7,14 +7,29 @@
 //! belong, and nothing is written for one that is already there: `bevy_ui`
 //! lays a tree out again whenever a `Node` in it changes, and the minimap of
 //! a world that has come to rest shouldn't be laid out every frame.
+//!
+//! The panel is sized for the window, so that a narrow one (a phone) isn't
+//! half covered by it: `update_responsive_ui` picks the size, `fit_minimap`
+//! gives it to the panel, and `update_minimap` draws the map to it.
 
 use crate::node::{NodeId, WorldView};
 use crate::ui::gating::BlocksWorldInput;
 use crate::ui::z;
 use bevy::prelude::*;
 
-/// Half-extent of the fixed world area shown by the minimap, in world units.
+/// Half-extent of the square around the world's origin that the minimap is
+/// scaled to show, in world units. A panel that isn't square shows more than
+/// this along its longer side.
 const FIXED_WORLD: f32 = 2000.0;
+
+/// How thick the panel's border is, in pixels.
+const BORDER: f32 = 1.0;
+
+/// How many dots fit side by side along the panel's shorter side, which makes
+/// a dot 6 pixels across in the default panel. In a smaller panel the nodes
+/// are drawn closer together, and dots that stayed 6 pixels would run into
+/// each other.
+const DOTS_ACROSS: f32 = 25.0;
 
 /// Marker for the minimap panel.
 #[derive(Component)]
@@ -28,8 +43,20 @@ pub struct MinimapDot;
 #[derive(Component)]
 pub struct MinimapViewportRect;
 
-/// Resource controlling minimap size and placement.
-#[derive(Resource)]
+/// The smallest window, in logical pixels, that gets the minimap at its full
+/// size: there the panel is a quarter of the window's width, or three tenths
+/// of its height. A window that is narrower or shorter gets the minimap scaled
+/// down by as much as it falls short.
+const ROOMY_WINDOW: Vec2 = Vec2::new(800.0, 500.0);
+
+/// The least the minimap is scaled down to. Any smaller and the map is too
+/// small to tell its dots apart, so a window under 480 pixels wide gives up
+/// more than a quarter of its width instead.
+const SMALLEST: f32 = 0.6;
+
+/// Resource controlling minimap size and placement. The panel follows it, and
+/// `update_responsive_ui` sets it from the window whenever the window changes.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct MinimapViewport {
     pub width: f32,
     pub height: f32,
@@ -38,18 +65,30 @@ pub struct MinimapViewport {
 }
 
 impl MinimapViewport {
-    /// Responsive minimap dimensions based on window size.
+    /// The minimap for a window of this size, in logical pixels: the default
+    /// on a window with room for it, and the same thing scaled down, margin
+    /// included, on one that is narrow or short (a phone, either way up).
     pub fn from_window_size(window_width: f32, window_height: f32) -> Self {
-        let is_mobile = window_width < 800.0;
-        if is_mobile {
-            Self {
-                width: (window_width * 0.25).max(120.0),
-                height: (window_height * 0.15).max(90.0),
-                bottom_right_offset: Vec2::new(5.0, 5.0),
-            }
-        } else {
-            Self::default()
+        let full = Self::default();
+        let fit = (window_width / ROOMY_WINDOW.x)
+            .min(window_height / ROOMY_WINDOW.y)
+            .clamp(SMALLEST, 1.0);
+        Self {
+            width: (full.width * fit).round(),
+            height: (full.height * fit).round(),
+            bottom_right_offset: (full.bottom_right_offset * fit).round(),
         }
+    }
+
+    /// Where the panel goes and how big it is: its `right`, `bottom`, `width`
+    /// and `height`.
+    fn frame(&self) -> [Val; 4] {
+        [
+            Val::Px(self.bottom_right_offset.x),
+            Val::Px(self.bottom_right_offset.y),
+            Val::Px(self.width),
+            Val::Px(self.height),
+        ]
     }
 }
 
@@ -65,17 +104,18 @@ impl Default for MinimapViewport {
 
 /// Spawn the minimap panel and its (initially empty) viewport rectangle.
 pub fn spawn_minimap(mut commands: Commands, viewport: Res<MinimapViewport>) {
+    let [right, bottom, width, height] = viewport.frame();
     commands.spawn((
         Minimap,
         BlocksWorldInput,
         GlobalZIndex(z::CHROME),
         Node {
             position_type: PositionType::Absolute,
-            right: Val::Px(viewport.bottom_right_offset.x),
-            bottom: Val::Px(viewport.bottom_right_offset.y),
-            width: Val::Px(viewport.width),
-            height: Val::Px(viewport.height),
-            border: UiRect::all(Val::Px(1.0)),
+            right,
+            bottom,
+            width,
+            height,
+            border: UiRect::all(Val::Px(BORDER)),
             overflow: Overflow::clip(),
             ..default()
         },
@@ -122,11 +162,14 @@ pub fn update_minimap(
 
     let world_span = FIXED_WORLD * 2.0;
     let scale = (viewport.width / world_span).min(viewport.height / world_span) * 0.9;
+    // The world's origin goes in the middle of the panel. What is in the
+    // panel is placed from the inside of its border.
+    let center = Vec2::new(viewport.width, viewport.height) / 2.0 - BORDER;
     // World (Y up) to minimap-local pixels (Y down), relative to the panel.
-    let to_local = |wx: f32, wy: f32| -> (f32, f32) {
-        ((wx + FIXED_WORLD) * scale, (FIXED_WORLD - wy) * scale)
-    };
+    let to_local =
+        |wx: f32, wy: f32| -> (f32, f32) { (center.x + wx * scale, center.y - wy * scale) };
 
+    let dot = viewport.width.min(viewport.height) / DOTS_ACROSS;
     let mut dots = dots_query.iter_mut();
     for (transform, visibility) in nodes_query.iter() {
         // Hidden nodes get no dot either.
@@ -135,15 +178,20 @@ pub fn update_minimap(
         }
         let pos = transform.translation;
         let (lx, ly) = to_local(pos.x, pos.y);
-        let (left, top) = (Val::Px(lx - 3.0), Val::Px(ly - 3.0));
+        let wanted = [
+            Val::Px(lx - dot / 2.0),
+            Val::Px(ly - dot / 2.0),
+            Val::Px(dot),
+            Val::Px(dot),
+        ];
         match dots.next() {
             Some((_, mut node)) => {
-                if node.left != left || node.top != top {
-                    node.left = left;
-                    node.top = top;
+                if [node.left, node.top, node.width, node.height] != wanted {
+                    [node.left, node.top, node.width, node.height] = wanted;
                 }
             }
             None => {
+                let [left, top, width, height] = wanted;
                 commands.entity(panel).with_children(|parent| {
                     parent.spawn((
                         MinimapDot,
@@ -151,8 +199,8 @@ pub fn update_minimap(
                             position_type: PositionType::Absolute,
                             left,
                             top,
-                            width: Val::Px(6.0),
-                            height: Val::Px(6.0),
+                            width,
+                            height,
                             ..default()
                         },
                         BackgroundColor(Color::srgb_u8(100, 150, 255)),
@@ -191,16 +239,34 @@ pub fn update_minimap(
     }
 }
 
-/// Resize the minimap when the window is resized.
+/// Size the minimap for the window whenever the window is resized.
 pub fn update_responsive_ui(
     mut minimap_viewport: ResMut<MinimapViewport>,
     windows: Query<&Window, Changed<Window>>,
 ) {
     for window in windows.iter() {
-        let window_size = Vec2::new(window.width(), window.height());
+        // A window changes for more than its size (the pointer moving over it
+        // is a change), and the minimap is only another one for a new size.
+        minimap_viewport.set_if_neq(MinimapViewport::from_window_size(
+            window.width(),
+            window.height(),
+        ));
+    }
+}
 
-        // Update minimap viewport for new window size
-        *minimap_viewport = MinimapViewport::from_window_size(window_size.x, window_size.y);
+/// Keep the panel where the `MinimapViewport` says, and the size it says.
+///
+/// `spawn_minimap` only knows the viewport there was at startup, which is
+/// before the window has had a say in it.
+pub fn fit_minimap(
+    viewport: Res<MinimapViewport>,
+    mut panel_query: Query<&mut Node, With<Minimap>>,
+) {
+    let wanted = viewport.frame();
+    for mut node in panel_query.iter_mut() {
+        if [node.right, node.bottom, node.width, node.height] != wanted {
+            [node.right, node.bottom, node.width, node.height] = wanted;
+        }
     }
 }
 
@@ -211,13 +277,19 @@ impl Plugin for MinimapPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MinimapViewport>()
             .add_systems(Startup, spawn_minimap)
-            .add_systems(Update, (update_minimap, update_responsive_ui));
+            // In this order a resized window has its minimap, with everything
+            // in it, the right size on the same frame.
+            .add_systems(
+                Update,
+                (update_responsive_ui, fit_minimap, update_minimap).chain(),
+            );
     }
 }
 
 #[cfg(test)]
 mod test_minimap {
     use super::*;
+    use bevy::window::WindowResolution;
 
     /// How many dots had their `Node` written by the last `update_minimap`.
     #[derive(Resource, Default)]
@@ -274,7 +346,10 @@ mod test_minimap {
     fn local(x: f32, y: f32) -> [f32; 2] {
         let viewport = MinimapViewport::default();
         let scale = viewport.width.min(viewport.height) / (FIXED_WORLD * 2.0) * 0.9;
-        [(x + FIXED_WORLD) * scale, (FIXED_WORLD - y) * scale]
+        [
+            viewport.width / 2.0 - BORDER + x * scale,
+            viewport.height / 2.0 - BORDER - y * scale,
+        ]
     }
 
     /// Where the dot for a node at `(x, y)` goes in the default viewport.
@@ -357,6 +432,237 @@ mod test_minimap {
         assert_eq!(places, [dot_at(-1000.0, 0.0), dot_at(1000.0, -500.0)]);
     }
 
+    fn sized(width: f32, height: f32, offset: f32) -> MinimapViewport {
+        MinimapViewport {
+            width,
+            height,
+            bottom_right_offset: Vec2::splat(offset),
+        }
+    }
+
+    #[test]
+    fn a_window_with_room_gets_the_full_minimap() {
+        for (width, height) in [(800.0, 500.0), (1280.0, 720.0), (3840.0, 2160.0)] {
+            assert_eq!(
+                MinimapViewport::from_window_size(width, height),
+                MinimapViewport::default(),
+                "in a {width} by {height} window"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_window_gets_the_same_minimap_scaled_down() {
+        // Four fifths of the width there is room in, four fifths of the
+        // minimap, and the same for a window that is short instead: a phone
+        // on its side.
+        assert_eq!(
+            MinimapViewport::from_window_size(640.0, 720.0),
+            sized(160.0, 120.0, 8.0)
+        );
+        assert_eq!(
+            MinimapViewport::from_window_size(800.0, 400.0),
+            sized(160.0, 120.0, 8.0)
+        );
+        // A phone held upright is half the width, and the minimap stops
+        // shrinking before that, as it does in any window smaller still.
+        assert_eq!(
+            MinimapViewport::from_window_size(400.0, 800.0),
+            sized(120.0, 90.0, 6.0)
+        );
+        assert_eq!(
+            MinimapViewport::from_window_size(100.0, 100.0),
+            sized(120.0, 90.0, 6.0)
+        );
+    }
+
+    /// What the last frame wrote: how many panels had their `Node` set, and
+    /// whether the viewport was.
+    #[derive(Resource, Default, Debug, PartialEq)]
+    struct Fitted {
+        panels: usize,
+        viewport: bool,
+    }
+
+    fn count_fitted(
+        mut fitted: ResMut<Fitted>,
+        viewport: Res<MinimapViewport>,
+        panels: Query<(), (With<Minimap>, Changed<Node>)>,
+    ) {
+        *fitted = Fitted {
+            panels: panels.iter().count(),
+            viewport: viewport.is_changed(),
+        };
+    }
+
+    /// The minimap as the plugin installs it, and a window of that size.
+    fn app_in_window(width: u32, height: u32) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(MinimapPlugin)
+            .init_resource::<Fitted>()
+            .add_systems(Update, count_fitted.after(update_minimap));
+        let window = app
+            .world_mut()
+            .spawn(Window {
+                resolution: WindowResolution::new(width, height),
+                ..default()
+            })
+            .id();
+        (app, window)
+    }
+
+    /// Where the panel is and how big, as a viewport.
+    fn panel(app: &mut App) -> MinimapViewport {
+        let world = app.world_mut();
+        let node = world
+            .query_filtered::<&Node, With<Minimap>>()
+            .single(world)
+            .unwrap();
+        let [right, bottom, width, height] = [node.right, node.bottom, node.width, node.height]
+            .map(|val| match val {
+                Val::Px(px) => px,
+                other => panic!("the panel isn't placed in pixels: {other:?}"),
+            });
+        MinimapViewport {
+            width,
+            height,
+            bottom_right_offset: Vec2::new(right, bottom),
+        }
+    }
+
+    #[test]
+    fn the_panel_follows_the_window() {
+        // A window that opens narrow has the small panel from its first
+        // frame, not the one the minimap was spawned with.
+        let (mut app, window) = app_in_window(400, 800);
+        app.update();
+        assert_eq!(panel(&mut app), sized(120.0, 90.0, 6.0));
+
+        let resize = |app: &mut App, width, height| {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .resolution
+                .set(width, height);
+            app.update();
+            panel(app)
+        };
+        assert_eq!(resize(&mut app, 1280.0, 720.0), MinimapViewport::default());
+        assert_eq!(resize(&mut app, 640.0, 720.0), sized(160.0, 120.0, 8.0));
+    }
+
+    #[test]
+    fn a_window_that_keeps_its_size_leaves_the_panel_alone() {
+        let (mut app, window) = app_in_window(400, 800);
+        let fitted = |app: &App, panels, viewport| {
+            assert_eq!(
+                *app.world().resource::<Fitted>(),
+                Fitted { panels, viewport }
+            );
+        };
+        // One frame to fit the panel, one for that to stop counting as a
+        // change.
+        app.update();
+        fitted(&app, 1, true);
+        app.update();
+        fitted(&app, 0, false);
+
+        // The pointer moving is a change to the window, and none to the
+        // minimap: writing the panel's `Node` would lay its whole tree out
+        // again on every frame the pointer is over the window.
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(10.0, 10.0)));
+        app.update();
+        fitted(&app, 0, false);
+        assert_eq!(panel(&mut app), sized(120.0, 90.0, 6.0));
+    }
+
+    /// The middle of every dot and how big the dot is, from left to right.
+    fn dot_boxes(app: &mut App) -> Vec<(Vec2, Vec2)> {
+        let world = app.world_mut();
+        let mut boxes: Vec<(Vec2, Vec2)> = world
+            .query_filtered::<&Node, With<MinimapDot>>()
+            .iter(world)
+            .map(|node| {
+                let [left, top, width, height] = [node.left, node.top, node.width, node.height]
+                    .map(|val| match val {
+                        Val::Px(px) => px,
+                        other => panic!("a dot isn't placed in pixels: {other:?}"),
+                    });
+                let size = Vec2::new(width, height);
+                (Vec2::new(left, top) + size / 2.0, size)
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        boxes
+    }
+
+    #[test]
+    fn dots_are_scaled_with_the_panel() {
+        // Two nodes as far apart as two dots are wide in the default panel.
+        let apart = 6.0 / (150.0 / (FIXED_WORLD * 2.0) * 0.9);
+        let (mut app, window) = app_in_window(1280, 720);
+        spawn_node(&mut app, 1, 0.0, 0.0);
+        spawn_node(&mut app, 2, apart, 0.0);
+        app.update();
+        let gap = |app: &mut App, size: f32| {
+            let boxes = dot_boxes(app);
+            assert_eq!([boxes[0].1, boxes[1].1], [Vec2::splat(size); 2]);
+            (boxes[1].0.x - boxes[0].0.x) / size
+        };
+        assert!((gap(&mut app, 6.0) - 1.0).abs() < 1e-3);
+
+        // In the smallest panel the dots are as much smaller as the distance
+        // between them is, so they still only touch. These are the dots that
+        // were there before the window changed, made smaller.
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .resolution
+            .set(400.0, 800.0);
+        app.update();
+        assert!((gap(&mut app, 90.0 / DOTS_ACROSS) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_map_is_drawn_from_the_middle_of_the_panel() {
+        // Whatever size the window makes the panel.
+        for (width, height) in [(1280, 720), (640, 720), (400, 800)] {
+            let (mut app, _) = app_in_window(width, height);
+            spawn_node(&mut app, 1, 0.0, 0.0);
+            spawn_node(&mut app, 2, -FIXED_WORLD, FIXED_WORLD);
+            spawn_node(&mut app, 3, FIXED_WORLD, -FIXED_WORLD);
+            app.update();
+
+            let panel = panel(&mut app);
+            let inside = Vec2::new(panel.width, panel.height) - 2.0 * BORDER;
+            // From left to right: the top left corner of the square the
+            // minimap is scaled to show, the origin, the bottom right corner.
+            let dots: Vec<Vec2> = dot_boxes(&mut app)
+                .into_iter()
+                .map(|(middle, _)| middle)
+                .collect();
+            assert!(
+                dots[1].distance(inside / 2.0) < 1e-3,
+                "{} in a {width} by {height} window",
+                dots[1]
+            );
+            // The square is inside the panel, with as much to spare on one
+            // side as on the other.
+            let (before, after) = (dots[0], inside - dots[2]);
+            assert!(
+                before.min_element() > 0.0,
+                "{before} in a {width} by {height} window"
+            );
+            assert!(
+                before.distance(after) < 1e-3,
+                "{before} and {after} in a {width} by {height} window"
+            );
+        }
+    }
+
     /// Where the viewport rectangle is after a frame with the camera at
     /// `(x, y)`, looking at an 800 by 600 window at `zoom`: left, top, width
     /// and height.
@@ -417,12 +723,13 @@ mod test_minimap {
 
     #[test]
     fn a_view_off_the_edge_keeps_its_far_corner() {
-        // The view spans -2600..-1000 across and 2400..1200 down, and the
-        // minimap starts at -2000 and 2000: the rectangle starts at the
-        // minimap's corner and still ends where the view does.
+        // The view spans -3300..-1700 across and 2400..1200 down, and the
+        // default panel starts near -2933 and 2193: the rectangle starts at
+        // the panel's corner and still ends where the view does.
+        let [right, bottom] = local(-1700.0, 1200.0);
         assert_eq!(
-            rect_for_camera(-1800.0, 1800.0, 2.0),
-            rect_around(-FIXED_WORLD, FIXED_WORLD, -1000.0, 1200.0)
+            rect_for_camera(-2500.0, 1800.0, 2.0),
+            [0.0, 0.0, right, bottom]
         );
     }
 }
