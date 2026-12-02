@@ -12,7 +12,7 @@ use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::{PresentMode, PrimaryWindow, WindowResolution};
 use gesso::GessoPlugins;
 use gesso::assets::EmbeddedDirReader;
-use gesso::estate::{EstateGraph, EstateNode, EstatePlugin, Opened, fit_view};
+use gesso::estate::{EstateExtent, EstateGraph, EstateNode, EstatePlugin, Opened};
 use gesso::graph::Graph;
 use gesso::input::ZoomLevel;
 use gesso::minimap::MinimapPlugin;
@@ -430,6 +430,7 @@ fn capture(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<WorldView>>,
     nodes: Query<(Entity, &Transform), (With<EstateNode>, Without<WorldView>)>,
+    extent: EstateExtent,
     unscaled: Query<(), With<NeedsScaling>>,
     mut last_positions: Local<HashMap<Entity, Vec2>>,
 ) {
@@ -470,13 +471,7 @@ fn capture(
                 .single()
                 .map(|window| Vec2::new(window.width(), window.height()))
                 .unwrap_or(Vec2::new(RENDER_SIZE.0 as f32, RENDER_SIZE.1 as f32));
-            let fitted = fit_view(
-                nodes
-                    .iter()
-                    .map(|(_, transform)| transform.translation.truncate()),
-                window,
-                RENDER_SCALES,
-            );
+            let fitted = extent.fit(window, RENDER_SCALES);
             if let (Some((center, scale)), Ok((mut transform, mut projection))) =
                 (fitted, cameras.single_mut())
             {

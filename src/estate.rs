@@ -43,7 +43,7 @@ use crate::model::generic::DEFAULT_ICON;
 use crate::node::{NodeHitbox, NodeId, NodeIdentity, WorldView, scale_node_svgs, spawn_node};
 use crate::node_panel::ActiveNodePanel;
 use crate::terrain::{
-    TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
+    RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
     update_terrain_bounds,
 };
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
@@ -51,6 +51,7 @@ use crate::ui::gating::UiPointerState;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use crate::ui::theme::Role;
 use crate::ui::widgets::text;
+use bevy::ecs::system::SystemParam;
 use bevy::gizmos::config::GizmoConfigStore;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
@@ -74,6 +75,11 @@ const ZOOM_EPSILON: f32 = 1e-3;
 
 /// Room left around the nodes when the view is fitted to them, in world units.
 const FIT_MARGIN: f32 = 260.0;
+
+/// Room left around a terrain when the view is fitted to it. Less than a node
+/// is given, which has a card under it and links around it: nothing of a
+/// terrain is drawn past its rim and its name.
+const FIT_TERRAIN_MARGIN: f32 = 40.0;
 
 /// How far short of a node's edge its links stop.
 const LINK_NODE_GAP: f32 = 8.0;
@@ -294,27 +300,70 @@ impl CameraFlight {
     }
 }
 
-/// The view that takes in all of `points`: where to center, and the scale that
+/// The view that takes in all of `boxes`: where to center, and the scale that
 /// fits them in a window of `window` logical pixels, held within `scale_range`.
 pub fn fit_view(
-    points: impl Iterator<Item = Vec2>,
+    boxes: impl Iterator<Item = Rect>,
     window: Vec2,
     scale_range: std::ops::Range<f32>,
 ) -> Option<(Vec2, f32)> {
-    let mut bounds: Option<(Vec2, Vec2)> = None;
-    for point in points {
-        bounds = Some(match bounds {
-            Some((min, max)) => (min.min(point), max.max(point)),
-            None => (point, point),
-        });
-    }
-    let (min, max) = bounds?;
-    let size = max - min + Vec2::splat(FIT_MARGIN * 2.0);
+    let bounds =
+        boxes.reduce(|all, next| Rect::new(all.min.min(next.min), all.max.max(next.max)))?;
+    let size = bounds.max - bounds.min;
     let scale = (size.x / window.x.max(1.0)).max(size.y / window.y.max(1.0));
     Some((
-        (min + max) / 2.0,
+        bounds.min.midpoint(bounds.max),
         scale.clamp(scale_range.start, scale_range.end),
     ))
+}
+
+/// The box around a terrain as it is drawn: its rim, and its name above it.
+fn terrain_box(region: &TerrainRegion) -> Rect {
+    let middle = region.centroid;
+    let (mut min, mut max) = (middle, middle);
+    for (i, &radius) in region.radii.iter().enumerate() {
+        let angle = i as f32 / RIM as f32 * std::f32::consts::TAU;
+        let rim = middle + Vec2::from_angle(angle) * radius;
+        min = min.min(rim);
+        max = max.max(rim);
+    }
+    Rect::new(min, max + Vec2::Y * TERRAIN_NAME_ROOM)
+}
+
+/// What the estate has on screen, for the view to be fitted to.
+///
+/// That is more than the nodes. A terrain is rounder than the group of nodes
+/// inside it, so it reaches well past the outermost of them wherever the group
+/// has a corner, and an outer terrain is padded further again for every level
+/// inside it. A view fitted to the nodes alone cuts such a terrain off.
+#[derive(SystemParam)]
+pub struct EstateExtent<'w, 's> {
+    nodes: Query<'w, 's, &'static Transform, (With<EstateNode>, Without<WorldView>)>,
+    regions: Query<'w, 's, (&'static TerrainRegion, &'static Visibility)>,
+}
+
+impl EstateExtent<'_, '_> {
+    /// The view that takes all of it in: see [`fit_view`]. `None` while there
+    /// is nothing on screen.
+    pub fn fit(&self, window: Vec2, scale_range: std::ops::Range<f32>) -> Option<(Vec2, f32)> {
+        let nodes = self.nodes.iter().map(|transform| {
+            let at = transform.translation.truncate();
+            Rect::new(at - FIT_MARGIN, at + FIT_MARGIN)
+        });
+        let terrains = self
+            .regions
+            .iter()
+            // A terrain with nothing on screen inside it isn't drawn.
+            .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+            .map(|(region, _)| {
+                let drawn = terrain_box(region);
+                Rect::new(
+                    drawn.min - FIT_TERRAIN_MARGIN,
+                    drawn.max + FIT_TERRAIN_MARGIN,
+                )
+            });
+        fit_view(nodes.chain(terrains), window, scale_range)
+    }
 }
 
 /// Installs the estate view. Add after [`GessoPlugins`](crate::GessoPlugins),
@@ -809,22 +858,15 @@ impl LinkEnd<'_> {
                 ..
             } => {
                 let middle = region.centroid;
-                let (mut min, mut max) = (middle, middle);
-                for (i, &radius) in region.radii.iter().enumerate() {
-                    let angle = i as f32 / crate::terrain::RIM as f32 * std::f32::consts::TAU;
-                    let rim = middle + Vec2::from_angle(angle) * radius;
-                    min = min.min(rim);
-                    max = max.max(rim);
-                }
-                let bounds = Rect::new(min, max + Vec2::Y * TERRAIN_NAME_ROOM);
+                let bounds = terrain_box(region);
                 // Into the box and on to the rim, which is inside it. Not from
                 // the top, where the terrain's name is.
                 let rim = |direction: Vec2| {
                     middle + direction * (region.radius_toward(middle + direction) + LINK_NODE_GAP)
                 };
-                let left = Vec2::new(min.x - LINK_NODE_GAP, middle.y);
-                let right = Vec2::new(max.x + LINK_NODE_GAP, middle.y);
-                let bottom = Vec2::new(middle.x, min.y - LINK_NODE_GAP);
+                let left = Vec2::new(bounds.min.x - LINK_NODE_GAP, middle.y);
+                let right = Vec2::new(bounds.max.x + LINK_NODE_GAP, middle.y);
+                let bottom = Vec2::new(middle.x, bounds.min.y - LINK_NODE_GAP);
                 End {
                     bounds,
                     ports: vec![
@@ -1272,7 +1314,7 @@ pub fn fit_on_key(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut flight: ResMut<CameraFlight>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    nodes: Query<&Transform, With<EstateNode>>,
+    extent: EstateExtent,
 ) {
     if ui_pointer.wants_keyboard || !keyboard.just_pressed(KeyCode::Home) {
         return;
@@ -1280,10 +1322,7 @@ pub fn fit_on_key(
     let Ok(window) = windows.single() else {
         return;
     };
-    if let Some((center, scale)) = fit_view(
-        nodes
-            .iter()
-            .map(|transform| transform.translation.truncate()),
+    if let Some((center, scale)) = extent.fit(
         Vec2::new(window.width(), window.height()),
         CAMERA_ZOOM_RANGE,
     ) {
@@ -1660,22 +1699,49 @@ mod test_estate {
     #[test]
     fn the_view_fits_what_it_is_given() {
         let window = Vec2::new(1000.0, 500.0);
-        let points = [Vec2::new(-500.0, 0.0), Vec2::new(500.0, 100.0)];
+        let boxes = [
+            Rect::new(Vec2::new(-700.0, -50.0), Vec2::new(-300.0, 50.0)),
+            Rect::new(Vec2::new(400.0, 0.0), Vec2::new(900.0, 150.0)),
+        ];
 
-        let (center, scale) = fit_view(points.into_iter(), window, 0.5..4.0).unwrap();
-        assert_eq!(center, Vec2::new(0.0, 50.0));
-        // 1000 wide plus the margin on both sides, in a 1000px window.
-        assert!((scale - (1000.0 + 2.0 * FIT_MARGIN) / 1000.0).abs() < 1e-3);
+        let (center, scale) = fit_view(boxes.into_iter(), window, 0.5..4.0).unwrap();
+        assert_eq!(center, Vec2::new(100.0, 50.0));
+        // 1600 wide and 200 tall, in a window of 1000 by 500.
+        assert!((scale - 1.6).abs() < 1e-3);
 
         // Never closer or further than the range allows.
-        let (_, scale) = fit_view(points.into_iter(), window, 0.5..1.0).unwrap();
+        let (_, scale) = fit_view(boxes.into_iter(), window, 0.5..1.0).unwrap();
         assert_eq!(scale, 1.0);
         assert_eq!(fit_view(std::iter::empty(), window, 0.5..2.0), None);
+    }
+
+    #[test]
+    fn a_terrain_is_boxed_by_its_rim_and_its_name() {
+        // Wider than it is tall, and off to one side of the origin.
+        let mut radii = [100.0; RIM];
+        radii[0] = 300.0;
+        radii[RIM / 2] = 250.0;
+        let region = TerrainRegion {
+            path: vec!["shop".to_string()],
+            depth: 1,
+            centroid: Vec2::new(1000.0, 500.0),
+            radii,
+        };
+
+        let drawn = terrain_box(&region);
+        let close = |a: Vec2, b: Vec2| a.distance(b) < 1e-2;
+        assert!(close(drawn.min, Vec2::new(750.0, 400.0)), "{drawn:?}");
+        // The name is drawn above the top of the rim.
+        assert!(
+            close(drawn.max, Vec2::new(1300.0, 600.0 + TERRAIN_NAME_ROOM)),
+            "{drawn:?}"
+        );
     }
 
     /// The plugin in a windowless app, drawing `text`.
     mod in_an_app {
         use super::*;
+        use bevy::ecs::system::RunSystemOnce;
         use bevy::input::mouse::MouseScrollUnit;
         use bevy::input::touch::TouchPhase;
         use bevy::time::TimeUpdateStrategy;
@@ -2300,6 +2366,10 @@ mod test_estate {
             let mut app = unstarted(&text);
             app.init_asset::<Mesh>()
                 .init_asset::<ColorMaterial>()
+                // The sprite plugin's doing in the program. Without it a
+                // region has no `Visibility`, `update_terrain_bounds` passes
+                // it over, and it stays the small circle it is spawned as.
+                .register_required_components::<Mesh2d, Visibility>()
                 .add_plugins(crate::terrain::TerrainPlugin);
             if open_all {
                 let graph = app.world().resource::<EstateGraph>().0.clone();
@@ -2369,6 +2439,96 @@ mod test_estate {
                     }
                 }
             }
+        }
+
+        /// The corners of the view the estate is fitted with, in a window the
+        /// size of `render`'s.
+        fn fitted(app: &mut App) -> (Vec2, Vec2) {
+            let window = Vec2::new(1600.0, 1000.0);
+            let (center, scale) = app
+                .world_mut()
+                .run_system_once(move |extent: EstateExtent| extent.fit(window, 0.1..100.0))
+                .unwrap()
+                .expect("there is something on screen");
+            (center - window * scale / 2.0, center + window * scale / 2.0)
+        }
+
+        #[test]
+        fn the_fitted_view_takes_in_every_terrain_and_its_name() {
+            for name in ["homelab", "saas", "gesso"] {
+                for open_all in [false, true] {
+                    let mut app = example(name, open_all);
+                    let (min, max) = fitted(&mut app);
+                    let within = |point: Vec2| point.cmpge(min).all() && point.cmple(max).all();
+                    let world = app.world_mut();
+
+                    // Terrains that have grown around what is inside them, and
+                    // are no longer the small circle each is spawned as.
+                    let mut grown = 0;
+                    for region in world.query::<&TerrainRegion>().iter(world) {
+                        grown += usize::from(region.radii.iter().any(|radius| *radius > 200.0));
+                        for (bucket, radius) in region.radii.iter().enumerate() {
+                            let angle = bucket as f32 / RIM as f32 * std::f32::consts::TAU;
+                            let rim = region.centroid + Vec2::from_angle(angle) * *radius;
+                            assert!(
+                                within(rim),
+                                "{name} open_all={open_all}: {:?} reaches {rim}, out of {min}..{max}",
+                                region.path
+                            );
+                        }
+                    }
+                    assert_eq!(grown > 0, open_all, "{name}");
+
+                    // A name is a line of text around where its label is.
+                    for (label, transform) in world
+                        .query::<(&crate::terrain::TerrainLabel, &Transform)>()
+                        .iter(world)
+                    {
+                        let at = transform.translation.truncate();
+                        assert!(
+                            within(at - 12.0) && within(at + 12.0),
+                            "{name} open_all={open_all}: the name of {:?} is at {at}, out of {min}..{max}",
+                            label.path
+                        );
+                    }
+
+                    for (node, transform) in world.query::<(&EstateNode, &Transform)>().iter(world)
+                    {
+                        let at = transform.translation.truncate();
+                        assert!(
+                            within(at - FIT_MARGIN) && within(at + FIT_MARGIN),
+                            "{name} open_all={open_all}: {} at {at}, out of {min}..{max}",
+                            node.path
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_view_is_not_fitted_to_a_terrain_that_is_not_drawn() {
+            let mut app = app(SHOP);
+            let nodes_only = fitted(&mut app);
+
+            // Far from every node, so the view would have to grow to take it
+            // in.
+            let region = app
+                .world_mut()
+                .spawn((
+                    TerrainRegion {
+                        path: vec!["shop".to_string()],
+                        depth: 1,
+                        centroid: Vec2::new(5000.0, 0.0),
+                        radii: [400.0; RIM],
+                    },
+                    Visibility::Hidden,
+                ))
+                .id();
+            assert_eq!(fitted(&mut app), nodes_only);
+
+            *app.world_mut().get_mut::<Visibility>(region).unwrap() = Visibility::Inherited;
+            let (_, max) = fitted(&mut app);
+            assert!(max.x >= 5400.0, "{max}");
         }
 
         #[test]
