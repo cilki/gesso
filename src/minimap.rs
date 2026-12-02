@@ -17,8 +17,13 @@ use crate::ui::gating::BlocksWorldInput;
 use crate::ui::z;
 use bevy::prelude::*;
 
-/// Half-extent of the fixed world area shown by the minimap, in world units.
+/// Half-extent of the square around the world's origin that the minimap is
+/// scaled to show, in world units. A panel that isn't square shows more than
+/// this along its longer side.
 const FIXED_WORLD: f32 = 2000.0;
+
+/// How thick the panel's border is, in pixels.
+const BORDER: f32 = 1.0;
 
 /// Marker for the minimap panel.
 #[derive(Component)]
@@ -104,7 +109,7 @@ pub fn spawn_minimap(mut commands: Commands, viewport: Res<MinimapViewport>) {
             bottom,
             width,
             height,
-            border: UiRect::all(Val::Px(1.0)),
+            border: UiRect::all(Val::Px(BORDER)),
             overflow: Overflow::clip(),
             ..default()
         },
@@ -151,10 +156,12 @@ pub fn update_minimap(
 
     let world_span = FIXED_WORLD * 2.0;
     let scale = (viewport.width / world_span).min(viewport.height / world_span) * 0.9;
+    // The world's origin goes in the middle of the panel. What is in the
+    // panel is placed from the inside of its border.
+    let center = Vec2::new(viewport.width, viewport.height) / 2.0 - BORDER;
     // World (Y up) to minimap-local pixels (Y down), relative to the panel.
-    let to_local = |wx: f32, wy: f32| -> (f32, f32) {
-        ((wx + FIXED_WORLD) * scale, (FIXED_WORLD - wy) * scale)
-    };
+    let to_local =
+        |wx: f32, wy: f32| -> (f32, f32) { (center.x + wx * scale, center.y - wy * scale) };
 
     let mut dots = dots_query.iter_mut();
     for (transform, visibility) in nodes_query.iter() {
@@ -327,7 +334,10 @@ mod test_minimap {
     fn local(x: f32, y: f32) -> [f32; 2] {
         let viewport = MinimapViewport::default();
         let scale = viewport.width.min(viewport.height) / (FIXED_WORLD * 2.0) * 0.9;
-        [(x + FIXED_WORLD) * scale, (FIXED_WORLD - y) * scale]
+        [
+            viewport.width / 2.0 - BORDER + x * scale,
+            viewport.height / 2.0 - BORDER - y * scale,
+        ]
     }
 
     /// Where the dot for a node at `(x, y)` goes in the default viewport.
@@ -557,6 +567,39 @@ mod test_minimap {
         assert_eq!(panel(&mut app), sized(120.0, 90.0, 6.0));
     }
 
+    #[test]
+    fn the_map_is_drawn_from_the_middle_of_the_panel() {
+        // Whatever size the window makes the panel.
+        for (width, height) in [(1280, 720), (640, 720), (400, 800)] {
+            let (mut app, _) = app_in_window(width, height);
+            spawn_node(&mut app, 1, 0.0, 0.0);
+            spawn_node(&mut app, 2, -FIXED_WORLD, FIXED_WORLD);
+            spawn_node(&mut app, 3, FIXED_WORLD, -FIXED_WORLD);
+            app.update();
+
+            let panel = panel(&mut app);
+            let inside = Vec2::new(panel.width, panel.height) - 2.0 * BORDER;
+            // From left to right: the top left corner of the square the
+            // minimap is scaled to show, the origin, the bottom right corner.
+            let dots: Vec<Vec2> = dots(&mut app)
+                .into_iter()
+                .map(|(_, at)| Vec2::from(at) + 3.0)
+                .collect();
+            assert_eq!(dots[1], inside / 2.0, "in a {width} by {height} window");
+            // The square is inside the panel, with as much to spare on one
+            // side as on the other.
+            let (before, after) = (dots[0], inside - dots[2]);
+            assert!(
+                before.min_element() > 0.0,
+                "{before} in a {width} by {height} window"
+            );
+            assert!(
+                before.distance(after) < 1e-3,
+                "{before} and {after} in a {width} by {height} window"
+            );
+        }
+    }
+
     /// Where the viewport rectangle is after a frame with the camera at
     /// `(x, y)`, looking at an 800 by 600 window at `zoom`: left, top, width
     /// and height.
@@ -617,12 +660,13 @@ mod test_minimap {
 
     #[test]
     fn a_view_off_the_edge_keeps_its_far_corner() {
-        // The view spans -2600..-1000 across and 2400..1200 down, and the
-        // minimap starts at -2000 and 2000: the rectangle starts at the
-        // minimap's corner and still ends where the view does.
+        // The view spans -3300..-1700 across and 2400..1200 down, and the
+        // default panel starts near -2933 and 2193: the rectangle starts at
+        // the panel's corner and still ends where the view does.
+        let [right, bottom] = local(-1700.0, 1200.0);
         assert_eq!(
-            rect_for_camera(-1800.0, 1800.0, 2.0),
-            rect_around(-FIXED_WORLD, FIXED_WORLD, -1000.0, 1200.0)
+            rect_for_camera(-2500.0, 1800.0, 2.0),
+            [0.0, 0.0, right, bottom]
         );
     }
 }
