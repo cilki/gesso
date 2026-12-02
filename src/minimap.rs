@@ -25,6 +25,12 @@ const FIXED_WORLD: f32 = 2000.0;
 /// How thick the panel's border is, in pixels.
 const BORDER: f32 = 1.0;
 
+/// How many dots fit side by side along the panel's shorter side, which makes
+/// a dot 6 pixels across in the default panel. In a smaller panel the nodes
+/// are drawn closer together, and dots that stayed 6 pixels would run into
+/// each other.
+const DOTS_ACROSS: f32 = 25.0;
+
 /// Marker for the minimap panel.
 #[derive(Component)]
 pub struct Minimap;
@@ -163,6 +169,7 @@ pub fn update_minimap(
     let to_local =
         |wx: f32, wy: f32| -> (f32, f32) { (center.x + wx * scale, center.y - wy * scale) };
 
+    let dot = viewport.width.min(viewport.height) / DOTS_ACROSS;
     let mut dots = dots_query.iter_mut();
     for (transform, visibility) in nodes_query.iter() {
         // Hidden nodes get no dot either.
@@ -171,15 +178,20 @@ pub fn update_minimap(
         }
         let pos = transform.translation;
         let (lx, ly) = to_local(pos.x, pos.y);
-        let (left, top) = (Val::Px(lx - 3.0), Val::Px(ly - 3.0));
+        let wanted = [
+            Val::Px(lx - dot / 2.0),
+            Val::Px(ly - dot / 2.0),
+            Val::Px(dot),
+            Val::Px(dot),
+        ];
         match dots.next() {
             Some((_, mut node)) => {
-                if node.left != left || node.top != top {
-                    node.left = left;
-                    node.top = top;
+                if [node.left, node.top, node.width, node.height] != wanted {
+                    [node.left, node.top, node.width, node.height] = wanted;
                 }
             }
             None => {
+                let [left, top, width, height] = wanted;
                 commands.entity(panel).with_children(|parent| {
                     parent.spawn((
                         MinimapDot,
@@ -187,8 +199,8 @@ pub fn update_minimap(
                             position_type: PositionType::Absolute,
                             left,
                             top,
-                            width: Val::Px(6.0),
-                            height: Val::Px(6.0),
+                            width,
+                            height,
                             ..default()
                         },
                         BackgroundColor(Color::srgb_u8(100, 150, 255)),
@@ -567,6 +579,53 @@ mod test_minimap {
         assert_eq!(panel(&mut app), sized(120.0, 90.0, 6.0));
     }
 
+    /// The middle of every dot and how big the dot is, from left to right.
+    fn dot_boxes(app: &mut App) -> Vec<(Vec2, Vec2)> {
+        let world = app.world_mut();
+        let mut boxes: Vec<(Vec2, Vec2)> = world
+            .query_filtered::<&Node, With<MinimapDot>>()
+            .iter(world)
+            .map(|node| {
+                let [left, top, width, height] = [node.left, node.top, node.width, node.height]
+                    .map(|val| match val {
+                        Val::Px(px) => px,
+                        other => panic!("a dot isn't placed in pixels: {other:?}"),
+                    });
+                let size = Vec2::new(width, height);
+                (Vec2::new(left, top) + size / 2.0, size)
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        boxes
+    }
+
+    #[test]
+    fn dots_are_scaled_with_the_panel() {
+        // Two nodes as far apart as two dots are wide in the default panel.
+        let apart = 6.0 / (150.0 / (FIXED_WORLD * 2.0) * 0.9);
+        let (mut app, window) = app_in_window(1280, 720);
+        spawn_node(&mut app, 1, 0.0, 0.0);
+        spawn_node(&mut app, 2, apart, 0.0);
+        app.update();
+        let gap = |app: &mut App, size: f32| {
+            let boxes = dot_boxes(app);
+            assert_eq!([boxes[0].1, boxes[1].1], [Vec2::splat(size); 2]);
+            (boxes[1].0.x - boxes[0].0.x) / size
+        };
+        assert!((gap(&mut app, 6.0) - 1.0).abs() < 1e-3);
+
+        // In the smallest panel the dots are as much smaller as the distance
+        // between them is, so they still only touch. These are the dots that
+        // were there before the window changed, made smaller.
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .resolution
+            .set(400.0, 800.0);
+        app.update();
+        assert!((gap(&mut app, 90.0 / DOTS_ACROSS) - 1.0).abs() < 1e-3);
+    }
+
     #[test]
     fn the_map_is_drawn_from_the_middle_of_the_panel() {
         // Whatever size the window makes the panel.
@@ -581,11 +640,15 @@ mod test_minimap {
             let inside = Vec2::new(panel.width, panel.height) - 2.0 * BORDER;
             // From left to right: the top left corner of the square the
             // minimap is scaled to show, the origin, the bottom right corner.
-            let dots: Vec<Vec2> = dots(&mut app)
+            let dots: Vec<Vec2> = dot_boxes(&mut app)
                 .into_iter()
-                .map(|(_, at)| Vec2::from(at) + 3.0)
+                .map(|(middle, _)| middle)
                 .collect();
-            assert_eq!(dots[1], inside / 2.0, "in a {width} by {height} window");
+            assert!(
+                dots[1].distance(inside / 2.0) < 1e-3,
+                "{} in a {width} by {height} window",
+                dots[1]
+            );
             // The square is inside the panel, with as much to spare on one
             // side as on the other.
             let (before, after) = (dots[0], inside - dots[2]);
