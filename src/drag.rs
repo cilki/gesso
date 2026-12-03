@@ -14,16 +14,15 @@ pub struct SelectionSet {
     pub selected_nodes: Vec<Entity>,
 }
 
-/// Tracks the current drag operation
-#[derive(Resource, Default)]
-pub struct DragState {
-    pub dragging_entity: Option<Entity>,
-    pub drag_offset: Vec2,
+/// On the node being dragged, for as long as the left button is down.
+///
+/// The drag lives on the node rather than in a resource, so a node despawned
+/// mid-drag takes its drag with it.
+#[derive(Component, Default)]
+pub struct Dragging {
+    /// Where the node was grabbed, relative to its centre.
+    pub offset: Vec2,
 }
-
-/// Marker component for nodes that are currently being dragged
-#[derive(Component)]
-pub struct Dragging;
 
 /// The visible node whose hitbox the cursor is inside, nearest one first.
 ///
@@ -205,7 +204,6 @@ pub fn start_node_drag(
     mouse_button: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
-    mut drag_state: ResMut<DragState>,
     mut commands: Commands,
     node_query: Clickable,
 ) {
@@ -226,10 +224,9 @@ pub fn start_node_drag(
     if let Some(entity) = clicked_node(world_position, &node_query)
         && let Ok((_, transform, _, _)) = node_query.get(entity)
     {
-        let node_pos = transform.translation.truncate();
-        drag_state.dragging_entity = Some(entity);
-        drag_state.drag_offset = world_position - node_pos;
-        commands.entity(entity).insert(Dragging);
+        commands.entity(entity).insert(Dragging {
+            offset: world_position - transform.translation.truncate(),
+        });
     }
 }
 
@@ -237,20 +234,14 @@ pub fn start_node_drag(
 pub fn update_node_drag(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
-    drag_state: Res<DragState>,
-    mut nodes: Query<(&mut Transform, &mut Velocity), With<Dragging>>,
+    mut nodes: Query<(&Dragging, &mut Transform, &mut Velocity)>,
 ) {
-    let Some(dragging_entity) = drag_state.dragging_entity else {
-        return;
-    };
-
     let Some(world_position) = cursor_world_position(&windows, &camera_query) else {
         return;
     };
 
-    // Update the dragged node's position
-    if let Ok((mut transform, mut velocity)) = nodes.get_mut(dragging_entity) {
-        let target_position = world_position - drag_state.drag_offset;
+    for (dragging, mut transform, mut velocity) in &mut nodes {
+        let target_position = world_position - dragging.offset;
         transform.translation.x = target_position.x;
         transform.translation.y = target_position.y;
 
@@ -263,17 +254,13 @@ pub fn update_node_drag(
 /// Stop dragging when mouse button is released
 pub fn stop_node_drag(
     mouse_button: Res<ButtonInput<MouseButton>>,
-    mut drag_state: ResMut<DragState>,
     mut commands: Commands,
+    dragged: Query<Entity, With<Dragging>>,
 ) {
     if mouse_button.just_released(MouseButton::Left) {
-        if let Some(entity) = drag_state.dragging_entity {
-            // Remove Dragging marker component
+        for entity in &dragged {
             commands.entity(entity).remove::<Dragging>();
         }
-
-        drag_state.dragging_entity = None;
-        drag_state.drag_offset = Vec2::ZERO;
     }
 }
 
@@ -368,18 +355,18 @@ pub struct SelectionPlugin;
 
 impl Plugin for SelectionPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DragState>()
-            .init_resource::<SelectionSet>()
-            .add_systems(
-                Update,
-                (
-                    handle_node_selection,
-                    start_node_drag,
-                    update_node_drag,
-                    stop_node_drag,
-                    disable_forces_while_dragging,
-                    update_selection_ui,
-                ),
-            );
+        app.init_resource::<SelectionSet>().add_systems(
+            Update,
+            (
+                handle_node_selection,
+                // So the camera sees the drag that a press starts in the same
+                // frame, rather than panning under it.
+                start_node_drag.before(crate::input::handle_camera),
+                update_node_drag,
+                stop_node_drag,
+                disable_forces_while_dragging,
+                update_selection_ui,
+            ),
+        );
     }
 }
