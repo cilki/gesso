@@ -46,6 +46,11 @@ impl Rect {
         Self { min, max }
     }
 
+    /// Whether the two share some of their inside. Touching edges don't.
+    pub fn overlaps(&self, other: &Rect) -> bool {
+        self.min.cmplt(other.max).all() && other.min.cmplt(self.max).all()
+    }
+
     fn grow(self, by: f32) -> Self {
         Self {
             min: self.min - by,

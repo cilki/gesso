@@ -1051,13 +1051,82 @@ fn place_label(start: Vec2, end: Vec2, chars: usize, scale: f32) -> (Vec2, f32) 
     if gap == 0.0 || start.distance(end) >= gap + 2.0 * shown {
         return (middle, gap);
     }
-    // Beside it, on whichever side is up (or to the right, for a link that
-    // runs straight up).
-    let mut beside = along.perp();
-    if beside.y < 0.0 || (beside.y == 0.0 && beside.x < 0.0) {
-        beside = -beside;
+    (beside(start, end, scale)[0], 0.0)
+}
+
+/// The two places beside the middle of the stretch from `start` to `end`
+/// that a label can go: on whichever side is up (or to the right, for a link
+/// that runs straight up), and then on the other.
+fn beside(start: Vec2, end: Vec2, scale: f32) -> [Vec2; 2] {
+    let middle = start.midpoint(end);
+    let mut side = (end - start).normalize_or_zero().perp();
+    if side.y < 0.0 || (side.y == 0.0 && side.x < 0.0) {
+        side = -side;
     }
-    (middle + beside * LINK_LABEL_SIZE * scale, 0.0)
+    let offset = side * LINK_LABEL_SIZE * scale;
+    [middle + offset, middle - offset]
+}
+
+/// Where each link's label goes, given the link's points and how many
+/// characters its label has, in the order the links are given.
+///
+/// A label goes where [`place_label`] puts it on the link's longest stretch,
+/// unless that covers a label placed before it. Then it takes the first
+/// place that doesn't: further along that stretch either way while the
+/// stretch still shows on both sides of it, then beside it, above and then
+/// below, then the same on the next longest stretch, and so on, as long as
+/// it doesn't cover any of `nodes` there either. If there is no such place
+/// it goes where it would have, on top of the other.
+///
+/// A label that doesn't have to move stays put even if it covers a node: on
+/// its link is where the reader looks for it.
+fn place_labels(links: &[(&[Vec2], usize)], nodes: &[Rect], scale: f32) -> Vec<Vec2> {
+    let mut placed: Vec<Rect> = Vec::new();
+    links
+        .iter()
+        .map(|&(points, chars)| {
+            let length = |i: usize| points[i].distance(points[i + 1]);
+            // The longest stretch first, the first of them if there is a tie.
+            let mut runs: Vec<usize> = (0..points.len().saturating_sub(1)).collect();
+            runs.sort_by(|&a, &b| length(b).total_cmp(&length(a)));
+            let mut spots = runs.iter().flat_map(|&i| {
+                let (start, end) = (points[i], points[i + 1]);
+                let (at, gap) = place_label(start, end, chars, scale);
+                let mut spots = vec![at];
+                if gap > 0.0 {
+                    // On the link: further along it either way, a label's
+                    // length at a time, as long as it still fits.
+                    let along = (end - start).normalize_or_zero();
+                    let room =
+                        start.distance(end) / 2.0 - gap / 2.0 - 2.0 * ARROW_LENGTH * scale.max(1.0);
+                    let step = gap + LINK_LABEL_SIZE * scale;
+                    let mut slide = step;
+                    while slide <= room {
+                        spots.extend([at + along * slide, at - along * slide]);
+                        slide += step;
+                    }
+                }
+                spots.extend(beside(start, end, scale).into_iter().filter(|&b| b != at));
+                spots
+            });
+            let Some(first) = spots.next() else {
+                return points.first().copied().unwrap_or_default();
+            };
+            let clear = |at: Vec2, of: &[Rect]| {
+                label_box(at, chars, scale)
+                    .is_none_or(|own| !of.iter().any(|other| other.overlaps(&own)))
+            };
+            let at = if clear(first, &placed) {
+                first
+            } else {
+                spots
+                    .find(|&at| clear(at, &placed) && clear(at, nodes))
+                    .unwrap_or(first)
+            };
+            placed.extend(label_box(at, chars, scale));
+            at
+        })
+        .collect()
 }
 
 /// Whether `path` is somewhere inside the thing at `outer`.
@@ -1145,6 +1214,11 @@ pub fn place_links(
             avoid,
         });
     }
+    let nodes: Vec<Rect> = obstacles
+        .iter()
+        .filter(|(.., terrain)| !terrain)
+        .map(|(rect, ..)| *rect)
+        .collect();
     let obstacles: Vec<Rect> = obstacles.into_iter().map(|(rect, ..)| rect).collect();
     if cache.obstacles != obstacles || cache.requests != requests {
         cache.routes = route_all(&obstacles, &requests);
@@ -1152,8 +1226,7 @@ pub fn place_links(
         cache.requests = requests;
     }
 
-    drawn.0.clear();
-    let mut middles: HashMap<(NodeId, NodeId), Vec2> = HashMap::new();
+    let mut routes = Vec::new();
     for ((link, from, to), routed) in shown.into_iter().zip(&cache.routes) {
         // With no way around, straight across as the crow flies.
         let points = match routed {
@@ -1163,18 +1236,24 @@ pub fn place_links(
                 None => continue,
             },
         };
-        // The longest stretch, the first of them if there is a tie.
-        let label_run = (0..points.len() - 1)
-            .rev()
-            .max_by(|&a, &b| {
-                let length = |i: usize| points[i].distance(points[i + 1]);
-                length(a).total_cmp(&length(b))
-            })
-            .unwrap_or(0);
         let chars = labelled.get(&(link.from, link.to)).copied().unwrap_or(0);
-        // On the link, its box leaves a gap in it; beside it, the box is clear
-        // of it.
-        let (label_at, _) = place_label(points[label_run], points[label_run + 1], chars, scale);
+        routes.push((link, points, chars));
+    }
+    // On the link, its box leaves a gap in it; beside it, the box is clear of
+    // it. Either way it is kept off the nodes and the other labels where
+    // there is room to.
+    let placed = place_labels(
+        &routes
+            .iter()
+            .map(|(_, points, chars)| (points.as_slice(), *chars))
+            .collect::<Vec<_>>(),
+        &nodes,
+        scale,
+    );
+
+    drawn.0.clear();
+    let mut middles: HashMap<(NodeId, NodeId), Vec2> = HashMap::new();
+    for ((link, points, chars), label_at) in routes.into_iter().zip(placed) {
         drawn.0.push(LinkRoute {
             points,
             color: link.color,
@@ -1836,6 +1915,73 @@ mod test_estate {
         assert_eq!(
             place_label(start, Vec2::new(120.0, 0.0), 0, 1.0),
             (Vec2::new(60.0, 0.0), 0.0)
+        );
+    }
+
+    #[test]
+    fn labels_are_not_drawn_over_each_other() {
+        let overlap = |a: Vec2, b: Vec2, chars: usize| {
+            let (a, b) = (
+                label_box(a, chars, 1.0).unwrap(),
+                label_box(b, chars, 1.0).unwrap(),
+            );
+            a.overlaps(&b)
+        };
+
+        // Two short links in neighbouring lanes, as a link between two open
+        // composites and one between things inside them are: the first label
+        // goes above, the second below instead of on top of it.
+        let upper = [Vec2::new(0.0, 4.0), Vec2::new(100.0, 4.0)];
+        let lower = [Vec2::new(0.0, 0.0), Vec2::new(120.0, 0.0)];
+        let at = place_labels(&[(&upper, 11), (&lower, 9)], &[], 1.0);
+        assert_eq!(at[0], place_label(upper[0], upper[1], 11, 1.0).0);
+        assert!(at[1].y < 0.0, "{at:?}");
+        assert!(!overlap(at[0], at[1], 11), "{at:?}");
+
+        // Two long links side by side: the first keeps the middle of its
+        // link, the second slides along its own and stays on it.
+        let one = [Vec2::new(0.0, 4.0), Vec2::new(600.0, 4.0)];
+        let two = [Vec2::new(0.0, 0.0), Vec2::new(600.0, 0.0)];
+        let at = place_labels(&[(&one, 10), (&two, 10)], &[], 1.0);
+        assert_eq!(at[0], Vec2::new(300.0, 4.0));
+        assert_eq!(at[1].y, 0.0);
+        assert!(!overlap(at[0], at[1], 10), "{at:?}");
+
+        // A third label on the same short stretch has nowhere free, and stays
+        // where it would have been rather than going missing. A link whose
+        // longest stretch is taken on both sides has its label on the next.
+        let short = [Vec2::ZERO, Vec2::new(130.0, 0.0)];
+        let bent = [Vec2::ZERO, Vec2::new(130.0, 0.0), Vec2::new(130.0, 120.0)];
+        let at = place_labels(
+            &[(&short, 10), (&short, 10), (&short, 10), (&bent, 10)],
+            &[],
+            1.0,
+        );
+        assert!(at[0].y > 0.0 && at[1].y < 0.0, "{at:?}");
+        assert_eq!(at[2], at[0]);
+        assert_eq!(at[3], Vec2::new(130.0, 60.0));
+
+        // Where no label is in the way, a label is where it always was, even
+        // over a node.
+        let alone = [Vec2::ZERO, Vec2::new(600.0, 0.0), Vec2::new(600.0, 100.0)];
+        let node = Rect::new(Vec2::new(280.0, -30.0), Vec2::new(320.0, 30.0));
+        for nodes in [&[][..], &[node]] {
+            assert_eq!(
+                place_labels(&[(&alone, 10)], nodes, 1.0),
+                [Vec2::new(300.0, 0.0)]
+            );
+        }
+
+        // One that has to move doesn't move onto a node: the second label
+        // of the two side by side slides the other way instead.
+        let ahead = place_labels(&[(&one, 10), (&two, 10)], &[], 1.0)[1];
+        let node = Rect::new(ahead - Vec2::splat(20.0), ahead + Vec2::splat(20.0));
+        let at = place_labels(&[(&one, 10), (&two, 10)], &[node], 1.0);
+        assert_eq!(at[1].y, 0.0);
+        assert!((at[1].x - 300.0) * (ahead.x - 300.0) < 0.0, "{at:?}");
+        assert!(
+            !label_box(at[1], 10, 1.0).unwrap().overlaps(&node),
+            "{at:?}"
         );
     }
 

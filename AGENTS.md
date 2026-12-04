@@ -62,7 +62,8 @@ depth.
 - The plugin draws its own links (`place_links`, `draw_links`) rather than
   leaving them to `link::render_links`, from which they are hidden: as arrows
   from edge to edge, stopping at a terrain's rim, with a gap for the label on
-  the longest stretch. `estate_route` routes them: across and up and down
+  the longest stretch. A label that would cover another moves along its link,
+  beside it, or to another stretch (`place_labels`). `estate_route` routes them: across and up and down
   only, around every node (icon and card) and every terrain that isn't one of
   the ends or around one, into a node's side or top but never from underneath,
   where the card would cover the arrowhead. Links sharing a line get a lane
