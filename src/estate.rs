@@ -935,12 +935,10 @@ pub struct LinkRoute {
     /// there are only two points and the link is drawn straight.
     pub points: Vec<Vec2>,
     pub color: Color,
-    /// The stretch the label is on, from `points[label_run]` to the point
-    /// after it.
-    pub label_run: usize,
-    /// How much of the middle of that stretch is left undrawn, for the label
-    /// to sit in.
-    pub gap: f32,
+    /// The box its label takes up, if it has one. No link is drawn through
+    /// it: not this one, whose label sits in a gap in it, nor one running
+    /// alongside in the next lane or across it.
+    pub label: Option<Rect>,
 }
 
 impl LinkRoute {
@@ -974,11 +972,68 @@ fn label_gap(chars: usize, direction: Vec2, scale: f32) -> f32 {
     if chars == 0 {
         return 0.0;
     }
-    let width = (chars as f32 * LINK_LABEL_ADVANCE + 1.0) * LINK_LABEL_SIZE * scale;
-    let height = 1.6 * LINK_LABEL_SIZE * scale;
+    let size = label_size(chars, scale);
     // A link leaves a box through its sides or through its top and bottom,
     // whichever it reaches first.
-    (width / direction.x.abs().max(1e-3)).min(height / direction.y.abs().max(1e-3))
+    (size.x / direction.x.abs().max(1e-3)).min(size.y / direction.y.abs().max(1e-3))
+}
+
+/// How wide and tall a label of `chars` characters is, with a little room
+/// around it, at this camera scale.
+fn label_size(chars: usize, scale: f32) -> Vec2 {
+    Vec2::new(
+        (chars as f32 * LINK_LABEL_ADVANCE + 1.0) * LINK_LABEL_SIZE,
+        1.6 * LINK_LABEL_SIZE,
+    ) * scale
+}
+
+/// The box a label of `chars` characters centred `at` takes up, or `None`
+/// for a link without one.
+fn label_box(at: Vec2, chars: usize, scale: f32) -> Option<Rect> {
+    let half = label_size(chars, scale) / 2.0;
+    (chars > 0).then(|| Rect::new(at - half, at + half))
+}
+
+/// Where the stretch from `start` to `end` is inside `rect`, as fractions of
+/// the way along it, or `None` if it misses. Running along an edge is
+/// missing it.
+fn crossing(start: Vec2, end: Vec2, rect: Rect) -> Option<(f32, f32)> {
+    let along = end - start;
+    let (mut enter, mut leave) = (0.0f32, 1.0f32);
+    for axis in 0..2 {
+        let (from, step) = (start[axis], along[axis]);
+        let (low, high) = (rect.min[axis], rect.max[axis]);
+        if step.abs() < 1e-6 {
+            if from <= low || from >= high {
+                return None;
+            }
+        } else {
+            let (a, b) = ((low - from) / step, (high - from) / step);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+    }
+    (enter < leave).then_some((enter, leave))
+}
+
+/// The pieces of the stretch from `start` to `end` that are outside every one
+/// of `boxes`, in order.
+fn uncovered(start: Vec2, end: Vec2, boxes: &[Rect]) -> Vec<(Vec2, Vec2)> {
+    let mut pieces = vec![(0.0f32, 1.0f32)];
+    for rect in boxes {
+        let Some((enter, leave)) = crossing(start, end, *rect) else {
+            continue;
+        };
+        pieces = pieces
+            .into_iter()
+            .flat_map(|(from, to)| [(from, to.min(enter)), (from.max(leave), to)])
+            .filter(|(from, to)| to > from)
+            .collect();
+    }
+    pieces
+        .into_iter()
+        .map(|(from, to)| (start.lerp(end, from), start.lerp(end, to)))
+        .collect()
 }
 
 /// Where a link's label goes, and how much of the link's middle is left
@@ -1117,12 +1172,13 @@ pub fn place_links(
             })
             .unwrap_or(0);
         let chars = labelled.get(&(link.from, link.to)).copied().unwrap_or(0);
-        let (label_at, gap) = place_label(points[label_run], points[label_run + 1], chars, scale);
+        // On the link, its box leaves a gap in it; beside it, the box is clear
+        // of it.
+        let (label_at, _) = place_label(points[label_run], points[label_run + 1], chars, scale);
         drawn.0.push(LinkRoute {
             points,
             color: link.color,
-            label_run,
-            gap,
+            label: label_box(label_at, chars, scale),
         });
         middles.insert((link.from, link.to), label_at);
     }
@@ -1158,17 +1214,13 @@ pub fn draw_links(
         Ok(Projection::Orthographic(ortho)) => ortho.scale.max(1.0),
         _ => 1.0,
     };
+    // Every label is left clear, so one sitting in its link's gap isn't
+    // crossed out by a link in the next lane, or by one passing across it.
+    let labels: Vec<Rect> = routes.0.iter().filter_map(|route| route.label).collect();
     for route in &routes.0 {
         let color = route.color;
-        for (run, pair) in route.points.windows(2).enumerate() {
-            let (start, end) = (pair[0], pair[1]);
-            // Leave the middle clear for the label, if it is sitting there.
-            if run == route.label_run && route.gap > 0.0 {
-                let along = (end - start).normalize_or_zero();
-                let middle = start.midpoint(end);
-                gizmos.line_2d(start, middle - along * route.gap / 2.0, color);
-                gizmos.line_2d(middle + along * route.gap / 2.0, end, color);
-            } else {
+        for pair in route.points.windows(2) {
+            for (start, end) in uncovered(pair[0], pair[1], &labels) {
                 gizmos.line_2d(start, end, color);
             }
         }
@@ -1785,6 +1837,58 @@ mod test_estate {
             place_label(start, Vec2::new(120.0, 0.0), 0, 1.0),
             (Vec2::new(60.0, 0.0), 0.0)
         );
+    }
+
+    #[test]
+    fn no_link_is_drawn_through_a_label() {
+        let length = |pieces: &[(Vec2, Vec2)]| -> f32 {
+            pieces.iter().map(|(start, end)| start.distance(*end)).sum()
+        };
+        let (start, end) = (Vec2::ZERO, Vec2::new(600.0, 0.0));
+
+        // A label on its own link leaves the same gap as before.
+        let (at, gap) = place_label(start, end, 10, 1.0);
+        let label = label_box(at, 10, 1.0).unwrap();
+        let pieces = uncovered(start, end, &[label]);
+        assert_eq!(pieces.len(), 2);
+        assert!((600.0 - length(&pieces) - gap).abs() < 1e-3);
+        assert_eq!(pieces[0].0, start);
+        assert_eq!(pieces[1].1, end);
+
+        // A link in the next lane is cut where it passes behind the label,
+        // and so is one crossing it.
+        let lane = uncovered(Vec2::new(0.0, 10.0), Vec2::new(600.0, 10.0), &[label]);
+        assert_eq!(lane.len(), 2);
+        assert!(lane[0].1.x <= label.min.x + 1e-3 && lane[1].0.x >= label.max.x - 1e-3);
+        let across = uncovered(Vec2::new(300.0, -100.0), Vec2::new(300.0, 100.0), &[label]);
+        assert_eq!(across.len(), 2);
+        assert!((200.0 - length(&across) - (label.max.y - label.min.y)).abs() < 1e-3);
+
+        // One that passes it by, or runs along its edge, is drawn whole.
+        let clear = Vec2::new(0.0, label.max.y);
+        assert_eq!(
+            uncovered(clear, clear + Vec2::X * 600.0, &[label]),
+            [(clear, clear + Vec2::X * 600.0)]
+        );
+        assert_eq!(
+            uncovered(Vec2::new(0.0, 50.0), Vec2::new(600.0, 50.0), &[label]).len(),
+            1
+        );
+
+        // Two labels on one stretch cut it in three; one that ends inside a
+        // label stops at its edge.
+        let other = label_box(Vec2::new(100.0, 0.0), 4, 1.0).unwrap();
+        assert_eq!(uncovered(start, end, &[label, other]).len(), 3);
+        let ending = uncovered(start, at, &[label]);
+        assert_eq!(ending.len(), 1);
+        assert!(ending[0].1.distance(Vec2::new(label.min.x, 0.0)) < 1e-3);
+
+        // A label beside its short link leaves the link whole.
+        let (short_end, chars) = (Vec2::new(120.0, 0.0), 10);
+        let (at, _) = place_label(start, short_end, chars, 1.0);
+        let beside = label_box(at, chars, 1.0).unwrap();
+        assert_eq!(uncovered(start, short_end, &[beside]), [(start, short_end)]);
+        assert_eq!(label_box(at, 0, 1.0), None);
     }
 
     #[test]
