@@ -17,6 +17,10 @@
 //! - scrolling out when the view is already as far as zoom goes, or pressing
 //!   Backspace, to close the one opened last.
 //!
+//! An application takes the view to any node, however deep, with [`GoTo`]:
+//! what the node is inside is opened, and the camera flies to it and selects
+//! it. [`Graph::find`] is the other half of a search box.
+//!
 //! A link is drawn whenever both of its ends are on screen, as an arrow from
 //! the edge of one to the edge of the other, routed by
 //! [`crate::estate_route`]: across and up and down, turning at right angles,
@@ -38,7 +42,9 @@ use crate::input::{CAMERA_ZOOM_RANGE, PanningState, ZoomLevel, handle_camera, ha
 use crate::layout::LayoutConfig;
 use crate::link::Link;
 use crate::model::generic::DEFAULT_ICON;
-use crate::node::{NodeHitbox, NodeId, NodeIdentity, WorldView, scale_node_svgs, spawn_node};
+use crate::node::{
+    NodeHitbox, NodeId, NodeIdentity, Selected, WorldView, scale_node_svgs, spawn_node,
+};
 use crate::node_panel::ActiveNodePanel;
 use crate::terrain::{
     RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
@@ -129,14 +135,26 @@ impl Opened {
         if graph.nodes[index].children.is_empty() || self.is_open(path) {
             return false;
         }
+        self.reveal(graph, path);
+        self.0.push(path.to_string());
+        true
+    }
+
+    /// Open everything the node at `path` is inside, so it is on screen, but
+    /// not the node itself. Returns whether anything changed.
+    pub fn reveal(&mut self, graph: &Graph, path: &str) -> bool {
+        let Some(index) = graph.index_of(path) else {
+            return false;
+        };
+        let mut changed = false;
         for ancestor in graph.ancestors(index) {
             let ancestor = &graph.nodes[ancestor].path;
             if !self.is_open(ancestor) {
                 self.0.push(ancestor.clone());
+                changed = true;
             }
         }
-        self.0.push(path.to_string());
-        true
+        changed
     }
 
     /// Open every composite in the graph.
@@ -298,6 +316,29 @@ impl CameraFlight {
     }
 }
 
+/// Where the view is on its way to: the path of a node to show, fly to and
+/// select. Set it with [`GoTo::path`]; [`go_to`] opens whatever the node is
+/// inside, and once the node is on screen flies the camera to it, makes it the
+/// selection and clears this again.
+///
+/// An open composite has no node to select: the camera flies to the middle of
+/// its terrain and the selection is left alone. A path that isn't in the graph,
+/// or no longer is after a reload, is dropped.
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct GoTo(Option<String>);
+
+impl GoTo {
+    /// Go to the node at `path`.
+    pub fn path(&mut self, path: impl Into<String>) {
+        self.0 = Some(path.into());
+    }
+
+    /// The path still being gone to, if any.
+    pub fn pending(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
 /// The view that takes in all of `boxes`: where to center, and the scale that
 /// fits them in a window of `window` logical pixels, held within `scale_range`.
 pub fn fit_view(
@@ -376,6 +417,7 @@ impl Plugin for EstatePlugin {
         app.init_resource::<EstateGraph>()
             .init_resource::<Opened>()
             .init_resource::<CameraFlight>()
+            .init_resource::<GoTo>()
             .init_resource::<LinkRoutes>()
             .init_resource::<Moved>()
             // The estate layout gives every node this plugin spawns its place.
@@ -412,6 +454,7 @@ impl Plugin for EstatePlugin {
                         open_on_double_click,
                         close_on_key,
                         fit_on_key,
+                        go_to,
                     ),
                     fly_camera,
                 )
@@ -1320,6 +1363,56 @@ pub fn fit_on_key(
     }
 }
 
+/// Take the view to where [`GoTo`] is headed.
+///
+/// Opening what the node is inside puts it on screen a frame later, once
+/// [`sync_estate`] has run, so until then this waits.
+#[allow(clippy::too_many_arguments)]
+pub fn go_to(
+    mut commands: Commands,
+    mut going: ResMut<GoTo>,
+    graph: Res<EstateGraph>,
+    mut opened: ResMut<Opened>,
+    mut flight: ResMut<CameraFlight>,
+    mut selection: ResMut<SelectionSet>,
+    nodes: Query<(Entity, &EstateNode, &Slot)>,
+    terrains: Query<(&EstateTerrain, &Transform)>,
+) {
+    let Some(path) = going.0.clone() else {
+        return;
+    };
+    let Some(index) = graph.0.index_of(&path) else {
+        going.0 = None;
+        return;
+    };
+    if opened.bypass_change_detection().reveal(&graph.0, &path) {
+        opened.set_changed();
+        return;
+    }
+
+    if !graph.0.nodes[index].children.is_empty() && opened.is_open(&path) {
+        let Some((_, transform)) = terrains.iter().find(|(terrain, _)| terrain.path == path) else {
+            return;
+        };
+        flight.to(transform.translation.truncate(), 1.0);
+    } else {
+        let Some((entity, _, slot)) = nodes.iter().find(|(_, node, _)| node.path == path) else {
+            return;
+        };
+        // Where it is going rather than where it is: it may be on its way
+        // out of whatever was just opened.
+        flight.to(slot.0, 1.0);
+        for selected in selection.selected_nodes.drain(..) {
+            if let Ok(mut selected) = commands.get_entity(selected) {
+                selected.remove::<Selected>();
+            }
+        }
+        selection.selected_nodes.push(entity);
+        commands.entity(entity).insert(Selected);
+    }
+    going.0 = None;
+}
+
 /// Ease the camera toward where [`CameraFlight`] is headed.
 pub fn fly_camera(
     time: Res<Time>,
@@ -1546,6 +1639,21 @@ mod test_estate {
         assert!(opened.open(&graph, "web"));
         assert!(!opened.open(&graph, "web"));
         assert_eq!(opened.paths(), ["web"]);
+    }
+
+    #[test]
+    fn revealing_opens_what_a_node_is_inside_but_not_the_node() {
+        let graph = graph();
+        let mut opened = Opened::default();
+        assert!(opened.reveal(&graph, "shop/api"));
+        assert_eq!(opened.paths(), ["shop"]);
+        assert!(opened.reveal(&graph, "shop/api/auth"));
+        assert_eq!(opened.paths(), ["shop", "shop/api"]);
+        // On screen already, at the top level, or not there at all.
+        assert!(!opened.reveal(&graph, "shop/worker"));
+        assert!(!opened.reveal(&graph, "web"));
+        assert!(!opened.reveal(&graph, "nowhere"));
+        assert_eq!(opened.paths(), ["shop", "shop/api"]);
     }
 
     #[test]
@@ -2334,6 +2442,99 @@ mod test_estate {
                 .press(KeyCode::Backspace);
             app.update();
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
+        }
+
+        fn go(app: &mut App, path: &str) {
+            app.world_mut().resource_mut::<GoTo>().path(path);
+            // One frame to open the way, one for the node to be put on screen
+            // and one to find it there.
+            for _ in 0..3 {
+                app.update();
+            }
+        }
+
+        fn flying_to(app: &App) -> Option<Vec2> {
+            let flight = app.world().resource::<CameraFlight>();
+            flight.target.map(|(center, _)| center)
+        }
+
+        fn selected(app: &mut App) -> Vec<String> {
+            let world = app.world_mut();
+            let mut paths: Vec<String> = world
+                .query_filtered::<&EstateNode, With<Selected>>()
+                .iter(world)
+                .map(|node| node.path.clone())
+                .collect();
+            paths.sort();
+            let set = &world.resource::<SelectionSet>().selected_nodes;
+            assert_eq!(set.len(), paths.len());
+            paths
+        }
+
+        #[test]
+        fn going_to_something_deep_opens_the_way_and_selects_it() {
+            let mut app = app(SHOP);
+            go(&mut app, "shop/api/auth");
+
+            // What it is inside is open, and it isn't, having nothing to open.
+            assert_eq!(
+                app.world().resource::<Opened>().paths(),
+                ["shop", "shop/api"]
+            );
+            assert_eq!(selected(&mut app), ["shop/api/auth"]);
+            assert_eq!(app.world().resource::<GoTo>().pending(), None);
+
+            // Headed for where it is going, not for where it came out.
+            let auth = node(&mut app, "shop/api/auth");
+            let slot = app.world().get::<Slot>(auth).unwrap().0;
+            assert_eq!(flying_to(&app), Some(slot));
+            assert_ne!(position(&app, auth), slot);
+        }
+
+        #[test]
+        fn going_somewhere_else_moves_the_selection() {
+            let mut app = app(SHOP);
+            go(&mut app, "web");
+            go(&mut app, "shop/worker");
+            assert_eq!(selected(&mut app), ["shop/worker"]);
+            // Nothing was closed on the way.
+            assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
+        }
+
+        #[test]
+        fn going_to_an_open_composite_flies_to_its_terrain() {
+            let mut app = app(SHOP);
+            go(&mut app, "web");
+            open(&mut app, "shop");
+            settle(&mut app);
+            go(&mut app, "shop");
+
+            let middle = where_terrain(&mut app, "shop");
+            assert_eq!(flying_to(&app), Some(middle));
+            // There is no node to select, so what was selected stays.
+            assert_eq!(selected(&mut app), ["web"]);
+            assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
+        }
+
+        #[test]
+        fn going_nowhere_is_dropped() {
+            let mut app = app(SHOP);
+            go(&mut app, "shop/nowhere");
+            assert_eq!(app.world().resource::<GoTo>().pending(), None);
+            assert!(app.world().resource::<Opened>().paths().is_empty());
+            assert_eq!(flying_to(&app), None);
+
+            // Nor is anything gone to that a reload took away on the way.
+            app.world_mut().resource_mut::<GoTo>().path("shop/api/auth");
+            app.update();
+            app.world_mut().insert_resource(EstateGraph::new(graph(
+                r#"Estate([Repository(id: "shop", components: [Component(id: "api")])])"#,
+            )));
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(app.world().resource::<GoTo>().pending(), None);
+            assert_eq!(selected(&mut app), Vec::<String>::new());
         }
 
         #[test]

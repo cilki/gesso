@@ -316,6 +316,49 @@ impl Graph {
         ancestors
     }
 
+    /// The nodes matching `query`, best match first, for finding something by
+    /// name.
+    ///
+    /// Matching ignores case. A node whose name or id starts with the query
+    /// comes first, then one whose name or path contains it, then one whose
+    /// kind does, then one whose description or a detail's value does (not a
+    /// detail's label, which would make "port" find every service). Nodes that
+    /// match equally well keep their order in the graph, so the same query
+    /// always gives the same list. A blank query matches nothing.
+    pub fn find(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let has = |text: &str| text.to_lowercase().contains(&query);
+        let mut found: Vec<(u8, usize)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let id = node.path.rsplit('/').next().unwrap_or(&node.path);
+                let rank = if node.name.to_lowercase().starts_with(&query)
+                    || id.to_lowercase().starts_with(&query)
+                {
+                    0
+                } else if has(&node.name) || has(&node.path) {
+                    1
+                } else if has(&node.kind) {
+                    2
+                } else if has(&node.description) || node.details.iter().any(|(_, value)| has(value))
+                {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, index))
+            })
+            .collect();
+        // Stable, so a tie keeps graph order.
+        found.sort_by_key(|(rank, _)| *rank);
+        found.into_iter().map(|(_, index)| index).collect()
+    }
+
     /// The icons the graph uses, each once.
     pub fn icons(&self) -> Vec<&str> {
         let mut icons: Vec<&str> = self.nodes.iter().map(|node| node.icon.as_str()).collect();
@@ -382,6 +425,46 @@ mod test_graph {
         assert_eq!(graph.node("web/http").unwrap().name, "http");
         assert_eq!(graph.links.len(), 3);
         assert_eq!(graph.links[2].label, "served by");
+    }
+
+    fn found<'a>(graph: &'a Graph, query: &str) -> Vec<&'a str> {
+        graph
+            .find(query)
+            .into_iter()
+            .map(|index| graph.nodes[index].path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn finding_ranks_a_name_or_id_that_starts_with_the_query_first() {
+        let (graph, _) = build(SHOP);
+        // "Web server" by its name, then the two inside it by their paths.
+        assert_eq!(found(&graph, "web"), ["web", "web/http", "web/ssh"]);
+        // An id repeats under different parents: each is found, in graph
+        // order, and case doesn't matter.
+        assert_eq!(found(&graph, "SSH"), ["web/ssh", "db/ssh"]);
+        // A name is found from the middle too, and ahead of a detail: both
+        // hosts are of the class "Server".
+        assert_eq!(found(&graph, "server"), ["web", "db"]);
+        // By what it is, when nothing is called that.
+        assert_eq!(found(&graph, "bucket"), ["assets"]);
+        assert_eq!(found(&graph, "  "), Vec::<&str>::new());
+        assert_eq!(found(&graph, "nothing here"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn finding_reaches_descriptions_last() {
+        let (graph, _) = build(
+            r#"Estate([
+                Host(id: "gateway", description: "Sends traffic to the api"),
+                Repository(id: "shop", components: [Component(id: "api")]),
+                Repository(id: "rapid"),
+            ])"#,
+        );
+        // The id that starts with it, the one that has it inside, and the
+        // description that mentions it, though the description is first in the
+        // file.
+        assert_eq!(found(&graph, "api"), ["shop/api", "rapid", "gateway"]);
     }
 
     #[test]

@@ -50,6 +50,12 @@ depth.
   _closed_; opening it swaps the node for a terrain around its children. What
   is open is the `estate::Opened` resource. (Sandpolis's "layers", a GUI mode
   per subsystem, are a different thing and stay there.)
+- Anything can be reached without knowing where it is. `Graph::find` ranks the
+  nodes matching a query (a name or id starting with it, then containing it,
+  then the kind, then the description and detail values), and
+  `estate::GoTo` opens what a node is inside, flies to it and selects it.
+  `find::FindPlugin` is the box that puts the two together (`/` or Ctrl+F);
+  the `gesso` viewer adds it, `render` doesn't.
 - A link is drawn whenever both ends are on screen. An open composite keeps an
   invisible stand-in (`EstateTerrain`) carrying its `NodeId`, so links to it
   still have an end.

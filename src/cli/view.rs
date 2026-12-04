@@ -13,6 +13,7 @@ use bevy::window::{PresentMode, PrimaryWindow, WindowResolution};
 use gesso::GessoPlugins;
 use gesso::assets::EmbeddedDirReader;
 use gesso::estate::{EstateExtent, EstateGraph, EstateNode, EstatePlugin, Opened};
+use gesso::find::FindPlugin;
 use gesso::graph::Graph;
 use gesso::input::ZoomLevel;
 use gesso::minimap::MinimapPlugin;
@@ -89,6 +90,7 @@ pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
         .insert_resource(Status(loaded.problems))
         .insert_resource(watch(&path)?)
         .insert_resource(Source { path })
+        .add_plugins(FindPlugin)
         .add_systems(Startup, spawn_hint)
         .add_systems(Update, (reload_on_change, show_status));
 
@@ -378,7 +380,7 @@ fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
         children![(
             text(
                 &theme,
-                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view",
+                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view   |   / finds",
                 theme.metrics.font_sm,
                 Role::TextMuted,
             ),
