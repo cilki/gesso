@@ -2,7 +2,7 @@
 //! they move under.
 
 use crate::input::{
-    MousePressed, PanningState, ZoomLevel, handle_camera, handle_zoom, toggle_diagnostics_overlay,
+    PanningState, ZoomLevel, handle_camera, handle_zoom, toggle_diagnostics_overlay,
 };
 use crate::node::WorldView;
 use bevy::dev_tools::diagnostics_overlay::DiagnosticsOverlayPlugin;
@@ -34,7 +34,6 @@ impl Plugin for WorldPlugin {
         }
 
         app.init_resource::<ZoomLevel>()
-            .init_resource::<MousePressed>()
             .init_resource::<PanningState>()
             .add_systems(Startup, setup_world)
             .add_systems(

@@ -30,9 +30,7 @@
 //! layouts in [`crate::layout`] and [`crate::terrain_layout`], which this
 //! plugin switches off.
 
-use crate::drag::{
-    DragState, SelectionSet, cursor_world_position, is_visible, node_at, update_node_drag,
-};
+use crate::drag::{SelectionSet, cursor_world_position, is_visible, node_at, update_node_drag};
 use crate::estate_layout::{Laid, Moved, Slot, arrange, glide_to_slots, terrain_levels};
 use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
@@ -466,7 +464,6 @@ pub fn sync_estate(
     mut opened: ResMut<Opened>,
     mut levels: ResMut<TerrainLevels>,
     mut selection: ResMut<SelectionSet>,
-    mut drag: ResMut<DragState>,
     mut active: ResMut<ActiveNodePanel>,
     mut moved: ResMut<Moved>,
     nodes: Query<(Entity, &EstateNode, &Transform)>,
@@ -598,13 +595,6 @@ pub fn sync_estate(
         selection
             .selected_nodes
             .retain(|entity| !despawned.contains(entity));
-        if drag
-            .dragging_entity
-            .is_some_and(|entity| despawned.contains(&entity))
-        {
-            drag.dragging_entity = None;
-            drag.drag_offset = Vec2::ZERO;
-        }
     }
 
     // Where every node goes, relative to everything else: where the layout
@@ -1791,7 +1781,6 @@ mod test_estate {
                 .init_resource::<PanningState>()
                 .init_resource::<TerrainLevels>()
                 .init_resource::<SelectionSet>()
-                .init_resource::<DragState>()
                 .init_resource::<ActiveNodePanel>()
                 .add_plugins(EstatePlugin)
                 .insert_resource(EstateGraph::new(graph(text)));
@@ -2066,7 +2055,9 @@ mod test_estate {
         fn drag(app: &mut App, path: &str, by: Vec2) {
             let entity = node(app, path);
             let put = position(app, entity) + by;
-            app.world_mut().entity_mut(entity).insert(Dragging);
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(Dragging::default());
             app.world_mut()
                 .get_mut::<Transform>(entity)
                 .unwrap()
@@ -2251,12 +2242,10 @@ mod test_estate {
                 .resource_mut::<SelectionSet>()
                 .selected_nodes
                 .extend([shop, web]);
-            app.world_mut().resource_mut::<DragState>().dragging_entity = Some(shop);
 
             open(&mut app, "shop");
 
             assert_eq!(app.world().resource::<SelectionSet>().selected_nodes, [web]);
-            assert_eq!(app.world().resource::<DragState>().dragging_entity, None);
         }
 
         #[test]

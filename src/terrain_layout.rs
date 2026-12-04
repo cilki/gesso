@@ -408,7 +408,9 @@ mod test {
         spawn_region(&mut app, &["b"], Vec2::new(150.0, 0.0), 100.0);
         let member = spawn_member(&mut app, &["a"], Vec2::ZERO);
         let other = spawn_member(&mut app, &["b"], Vec2::new(150.0, 0.0));
-        app.world_mut().entity_mut(member).insert(Dragging);
+        app.world_mut()
+            .entity_mut(member)
+            .insert(Dragging::default());
 
         for _ in 0..10 {
             app.update();

@@ -1,6 +1,8 @@
 //! Camera input for the world view: panning, zooming, and the diagnostics
 //! overlay toggle.
 
+use crate::drag::Dragging;
+use crate::node::WorldView;
 use crate::ui::gating::UiPointerState;
 #[cfg(target_os = "android")]
 use bevy::input::touch::TouchPhase;
@@ -20,9 +22,6 @@ impl Default for ZoomLevel {
         Self(1.0)
     }
 }
-
-#[derive(Resource, Default)]
-pub struct MousePressed(pub bool);
 
 #[derive(Resource, Default)]
 pub struct PanningState {
@@ -169,75 +168,68 @@ pub fn handle_zoom(
 }
 
 /// Handle camera movement (panning) using the mouse or keyboard.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_camera(
     ui_pointer: Res<UiPointerState>,
     keyboard_input: Res<ButtonInput<KeyCode>>,
     mut mouse_button_events: MessageReader<MouseButtonInput>,
     mut mouse_motion_events: MessageReader<MouseMotion>,
-    mut mouse_pressed: ResMut<MousePressed>,
     mut panning_state: ResMut<PanningState>,
-    mut cameras: Query<&mut Transform, With<Camera2d>>,
-    drag_state: Res<super::drag::DragState>,
+    mut camera: Query<&mut Transform, With<WorldView>>,
+    dragged: Query<(), With<Dragging>>,
+    // Whether the left button went down somewhere other than blocking UI and
+    // hasn't come up yet.
+    mut mouse_pressed: Local<bool>,
 ) {
     // Don't handle camera movement if the UI captured the pointer/keyboard.
-    let ui_wants_keyboard = ui_pointer.wants_keyboard;
     let ui_wants_pointer = ui_pointer.over_ui_blocking;
 
-    // Update transforms.
-    for mut camera_transform in cameras.iter_mut() {
-        // Handle keyboard events only if the UI doesn't want them
-        if !ui_wants_keyboard {
-            if keyboard_input.pressed(KeyCode::ArrowUp) {
-                camera_transform.translation.y -= CAMERA_KEYBOARD_ZOOM_SPEED;
-            }
-            if keyboard_input.pressed(KeyCode::ArrowLeft) {
-                camera_transform.translation.x -= CAMERA_KEYBOARD_ZOOM_SPEED;
-            }
-            if keyboard_input.pressed(KeyCode::ArrowDown) {
-                camera_transform.translation.y += CAMERA_KEYBOARD_ZOOM_SPEED;
-            }
-            if keyboard_input.pressed(KeyCode::ArrowRight) {
-                camera_transform.translation.x += CAMERA_KEYBOARD_ZOOM_SPEED;
-            }
+    for button_event in mouse_button_events.read() {
+        if button_event.button != MouseButton::Left {
+            continue;
         }
-
-        // Process mouse button events
-        for button_event in mouse_button_events.read() {
-            if button_event.button != MouseButton::Left {
-                continue;
+        if button_event.state.is_pressed() {
+            // Only set pressed if the UI doesn't want it initially
+            if !ui_wants_pointer {
+                *mouse_pressed = true;
             }
-
-            if button_event.state.is_pressed() {
-                // Mouse button pressed
-                if !ui_wants_pointer {
-                    // Only set pressed if the UI doesn't want it initially
-                    *mouse_pressed = MousePressed(true);
-                }
-            } else {
-                // Mouse button released - always clear panning state
-                *mouse_pressed = MousePressed(false);
-                panning_state.is_panning = false;
-            }
+        } else {
+            // Mouse button released - always clear panning state
+            *mouse_pressed = false;
+            panning_state.is_panning = false;
         }
+    }
+    let motion_delta = mouse_motion_events
+        .read()
+        .fold(Vec2::ZERO, |acc, mouse_motion| acc + mouse_motion.delta);
 
-        // Handle mouse motion for panning
-        let motion_delta = mouse_motion_events
-            .read()
-            .fold(Vec2::ZERO, |acc, mouse_motion| acc + mouse_motion.delta);
+    let Ok(mut camera_transform) = camera.single_mut() else {
+        return;
+    };
 
-        if motion_delta != Vec2::ZERO {
-            // Check if we should start or continue panning
-            if mouse_pressed.0 && drag_state.dragging_entity.is_none() {
-                if !panning_state.is_panning && !ui_wants_pointer {
-                    // Start panning (mouse is pressed, not over UI initially, and not dragging a node)
-                    panning_state.is_panning = true;
-                }
+    if !ui_pointer.wants_keyboard {
+        if keyboard_input.pressed(KeyCode::ArrowUp) {
+            camera_transform.translation.y -= CAMERA_KEYBOARD_ZOOM_SPEED;
+        }
+        if keyboard_input.pressed(KeyCode::ArrowLeft) {
+            camera_transform.translation.x -= CAMERA_KEYBOARD_ZOOM_SPEED;
+        }
+        if keyboard_input.pressed(KeyCode::ArrowDown) {
+            camera_transform.translation.y += CAMERA_KEYBOARD_ZOOM_SPEED;
+        }
+        if keyboard_input.pressed(KeyCode::ArrowRight) {
+            camera_transform.translation.x += CAMERA_KEYBOARD_ZOOM_SPEED;
+        }
+    }
 
-                // Continue panning once started, even if pointer crosses over UI
-                if panning_state.is_panning {
-                    camera_transform.translation -= Vec3::new(motion_delta.x, -motion_delta.y, 0.0);
-                }
-            }
+    // Pan while the button is down, unless it is dragging a node. A pan starts
+    // only away from UI, but carries on once started even over it.
+    if motion_delta != Vec2::ZERO && *mouse_pressed && dragged.is_empty() {
+        if !panning_state.is_panning && !ui_wants_pointer {
+            panning_state.is_panning = true;
+        }
+        if panning_state.is_panning {
+            camera_transform.translation -= Vec3::new(motion_delta.x, -motion_delta.y, 0.0);
         }
     }
 }
