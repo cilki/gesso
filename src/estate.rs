@@ -109,6 +109,16 @@ const LINK_LABEL_ADVANCE: f32 = 0.62;
 const LINK_COLOR: Color = Color::srgb(0.6, 0.6, 0.6);
 const LINK_LABEL_COLOR: Color = Color::srgb(0.75, 0.75, 0.75);
 
+/// The `+N` on a closed composite's top-right corner, which overlaps the
+/// icon. It sits on a backing the colour of a node's card, so it reads over
+/// a light icon as well as a dark one.
+const BADGE_SIZE: f32 = 18.0;
+/// The width of each character, as a fraction of the size (Fira Mono's).
+const BADGE_ADVANCE: f32 = 0.6;
+const BADGE_PADDING: Vec2 = Vec2::new(5.0, 2.0);
+const BADGE_OFFSET: Vec2 = Vec2::new(44.0, 40.0);
+const BADGE_BACKING: Color = Color::srgb_u8(32, 34, 42);
+
 /// The graph being drawn. Replace it to draw another; nodes that are in both
 /// are kept, and glide to wherever the new arrangement puts them.
 #[derive(Resource, Default, Clone)]
@@ -754,13 +764,23 @@ pub fn sync_estate(
                     .entity(entity)
                     .insert(RigidBody::KinematicPositionBased);
                 if !node.children.is_empty() {
+                    let count = format!("+{}", node.children.len());
+                    let text = Vec2::new(
+                        count.chars().count() as f32 * BADGE_SIZE * BADGE_ADVANCE,
+                        BADGE_SIZE,
+                    );
                     commands.entity(entity).with_children(|parent| {
-                        parent.spawn((
-                            Text2d::new(format!("+{}", node.children.len())),
-                            TextFont::from_font_size(18.0),
-                            TextColor(Color::WHITE),
-                            Transform::from_xyz(44.0, 40.0, 1.0),
-                        ));
+                        parent
+                            .spawn((
+                                Sprite::from_color(BADGE_BACKING, text + 2.0 * BADGE_PADDING),
+                                Transform::from_translation(BADGE_OFFSET.extend(1.0)),
+                            ))
+                            .with_child((
+                                Text2d::new(count),
+                                TextFont::from_font_size(BADGE_SIZE),
+                                TextColor(Color::WHITE),
+                                Transform::from_xyz(0.0, 0.0, 0.1),
+                            ));
                     });
                 }
             }
@@ -2307,6 +2327,48 @@ mod test_estate {
             let stand_in = terrain(&mut app, "shop");
             assert_eq!(app.world().get::<NodeId>(stand_in), Some(&node_id("shop")));
             assert!(app.world().get::<NodeHitbox>(stand_in).is_none());
+        }
+
+        /// The badges of a node's children: the text, and the size and depth
+        /// of what it is drawn on.
+        fn badges(app: &mut App, path: &str) -> Vec<(String, Vec2, f32)> {
+            let parent = node(app, path);
+            let world = app.world_mut();
+            world
+                .query::<(&Sprite, &Transform, &Children, &ChildOf)>()
+                .iter(world)
+                .filter(|(.., child_of)| child_of.parent() == parent)
+                .flat_map(|(sprite, backing, children, _)| {
+                    children.iter().filter_map(|text| {
+                        let label = world.get::<Text2d>(text)?;
+                        let depth = world.get::<Transform>(text)?.translation.z;
+                        Some((
+                            label.0.clone(),
+                            sprite.custom_size.unwrap(),
+                            backing.translation.z + depth,
+                        ))
+                    })
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_closed_composite_counts_its_children_on_a_backing() {
+            let mut app = app(SHOP);
+
+            // On the icon's corner, a bare count disappears into a light
+            // icon, so it is drawn over a backing at least as wide as it.
+            let shop = badges(&mut app, "shop");
+            let [(count, backing, depth)] = &shop[..] else {
+                panic!("shop has one badge, not {shop:?}");
+            };
+            assert_eq!(count, "+2");
+            assert!(backing.x > 2.0 * BADGE_SIZE * BADGE_ADVANCE);
+            assert!(backing.y > BADGE_SIZE);
+            assert!(*depth > 1.0);
+
+            // A leaf counts nothing.
+            assert!(badges(&mut app, "assets").is_empty());
         }
 
         #[test]
