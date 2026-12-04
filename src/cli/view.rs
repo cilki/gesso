@@ -13,6 +13,7 @@ use bevy::window::{PresentMode, PrimaryWindow, WindowResolution};
 use gesso::GessoPlugins;
 use gesso::assets::EmbeddedDirReader;
 use gesso::estate::{EstateExtent, EstateGraph, EstateNode, EstatePlugin, Opened};
+use gesso::estate_layout::Slot;
 use gesso::find::FindPlugin;
 use gesso::graph::Graph;
 use gesso::input::ZoomLevel;
@@ -22,7 +23,6 @@ use gesso::ui::theme::{Role, Theme};
 use gesso::ui::widgets::text;
 use gesso::ui::z;
 use notify::Watcher;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, channel};
@@ -39,13 +39,11 @@ const RENDER_SIZE: (u32, u32) = (1600, 1000);
 /// `render` waits at least this long before judging whether the layout has
 /// settled, so icons have loaded.
 const SETTLE_MIN_SECS: f32 = 1.0;
-/// The layout counts as settled once nothing has moved faster than
-/// [`STILL_SPEED`] for this long.
+/// The layout counts as settled once every node has been on its slot for this
+/// long.
 const SETTLE_STILL_SECS: f32 = 0.5;
 /// A layout that never settles is drawn anyway after this long.
 const SETTLE_MAX_SECS: f32 = 20.0;
-/// World units per second below which a node counts as still.
-const STILL_SPEED: f32 = 4.0;
 /// How long the fitted view is left alone before the picture, so node panels
 /// have caught up with it.
 const FRAMED_SECS: f32 = 0.5;
@@ -431,31 +429,19 @@ fn capture(
     mut exit: MessageWriter<AppExit>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<WorldView>>,
-    nodes: Query<(Entity, &Transform), (With<EstateNode>, Without<WorldView>)>,
+    nodes: Query<(&Transform, &Slot), (With<EstateNode>, Without<WorldView>)>,
     extent: EstateExtent,
     unscaled: Query<(), With<NeedsScaling>>,
-    mut last_positions: Local<HashMap<Entity, Vec2>>,
 ) {
     let now = time.elapsed_secs();
 
     match capture.stage {
         Stage::Settling { still_since } => {
-            // How fast the fastest node is moving.
-            let delta = time.delta_secs().max(1e-4);
-            let mut fastest: f32 = 0.0;
-            let mut positions = HashMap::new();
-            for (entity, transform) in &nodes {
-                let position = transform.translation.truncate();
-                match last_positions.get(&entity) {
-                    Some(last) => fastest = fastest.max(last.distance(position) / delta),
-                    // New this frame, so it certainly isn't settled.
-                    None => fastest = f32::INFINITY,
-                }
-                positions.insert(entity, position);
-            }
-            *last_positions = positions;
-
-            let ready = !nodes.is_empty() && unscaled.is_empty() && fastest < STILL_SPEED;
+            // A node that has glided to its slot lands on it exactly.
+            let arrived = nodes
+                .iter()
+                .all(|(transform, slot)| transform.translation.truncate() == slot.0);
+            let ready = !nodes.is_empty() && unscaled.is_empty() && arrived;
             let still_since = match (ready, still_since) {
                 (false, _) => None,
                 (true, None) => Some(now),
