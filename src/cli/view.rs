@@ -100,6 +100,7 @@ pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
 /// A file with anything wrong with it is not drawn: the picture would be of
 /// something other than what the file says.
 pub fn render(path: PathBuf, screenshot: PathBuf, open: OpenArgs) -> Result<ExitCode> {
+    check_screenshot(&screenshot)?;
     let Loaded { graph, problems } = load(&path);
     for problem in &problems {
         eprintln!("{problem}");
@@ -135,6 +136,35 @@ pub fn render(path: PathBuf, screenshot: PathBuf, open: OpenArgs) -> Result<Exit
         Some(Err(error)) => bail!("couldn't write {}: {error}", screenshot.display()),
         None => bail!("the window closed before the picture was taken"),
     }
+}
+
+/// Fail now on a picture that couldn't be written, rather than after opening
+/// a window and waiting for the layout to settle.
+fn check_screenshot(screenshot: &Path) -> Result<()> {
+    let named = screenshot.display();
+    // Some formats are known but can't hold the RGB picture `render` takes
+    // (EXR and HDR want floats), so try one.
+    let writable = image::ImageFormat::from_path(screenshot).is_ok_and(|format| {
+        image::RgbImage::new(1, 1)
+            .write_to(&mut std::io::Cursor::new(Vec::new()), format)
+            .is_ok()
+    });
+    if !writable {
+        bail!(
+            "--screenshot {named}: the extension picks the kind of picture, and gesso can't \
+             write one from that name; end it in .png"
+        );
+    }
+    if let Some(directory) = screenshot.parent()
+        && !directory.as_os_str().is_empty()
+        && !directory.is_dir()
+    {
+        bail!(
+            "--screenshot {named}: there is no directory {}",
+            directory.display()
+        );
+    }
+    Ok(())
 }
 
 /// The app both commands run: the world view, drawing an estate, served
@@ -224,8 +254,10 @@ fn require_display() -> Result<()> {
         unix,
         not(target_os = "macos"),
         not(target_os = "android")
-    )) && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        && std::env::var_os("DISPLAY").is_none()
+    )) && ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        // winit counts a variable set to nothing as not set.
+        .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
     {
         bail!(
             "there is no display to open a window on (neither WAYLAND_DISPLAY nor DISPLAY is set)"
@@ -515,5 +547,42 @@ mod test_view {
     fn only_the_viewer_gets_a_minimap() {
         assert!(world_view(false).enabled::<MinimapPlugin>());
         assert!(!world_view(true).enabled::<MinimapPlugin>());
+    }
+
+    #[test]
+    fn a_picture_that_could_be_written_is_let_through() {
+        let directory = std::env::temp_dir();
+        for name in ["estate.png", "estate.PNG", "estate.jpg", "estate.webp"] {
+            check_screenshot(&directory.join(name)).unwrap();
+        }
+        // In the directory gesso runs in.
+        check_screenshot(Path::new("estate.png")).unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_couldnt_be_written_is_refused_before_drawing() {
+        let directory = std::env::temp_dir();
+        for name in [
+            "estate",
+            "estate.txt",
+            "estate.ron",
+            "estate.exr",
+            "estate.hdr",
+        ] {
+            let error = check_screenshot(&directory.join(name)).unwrap_err();
+            assert!(
+                error.to_string().contains("end it in .png"),
+                "{name}: {error}"
+            );
+        }
+
+        let nowhere = directory.join(format!("gesso-nowhere-{}", std::process::id()));
+        let error = check_screenshot(&nowhere.join("estate.png")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("there is no directory {}", nowhere.display())),
+            "{error}"
+        );
     }
 }
