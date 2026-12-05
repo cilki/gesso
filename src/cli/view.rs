@@ -23,6 +23,7 @@ use gesso::ui::theme::{Role, Theme};
 use gesso::ui::widgets::text;
 use gesso::ui::z;
 use notify::Watcher;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, channel};
@@ -277,8 +278,29 @@ fn exit_code(exit: AppExit) -> ExitCode {
 #[derive(Resource)]
 struct FileWatch {
     events: Mutex<Receiver<notify::Result<notify::Event>>>,
+    /// The names a change to the file arrives under: the file's own, and the
+    /// name of the file it is a link to.
+    names: Vec<OsString>,
     /// Kept only so the watch lasts as long as the app.
     _watcher: notify::RecommendedWatcher,
+}
+
+impl FileWatch {
+    /// Whether the file has changed since this was last asked.
+    fn touched(&self) -> bool {
+        self.events
+            .lock()
+            .unwrap()
+            .try_iter()
+            .filter_map(|event| event.ok())
+            .filter(|event| !event.kind.is_access())
+            .any(|event| {
+                event.paths.iter().any(|path| {
+                    path.file_name()
+                        .is_some_and(|name| self.names.iter().any(|watched| watched == name))
+                })
+            })
+    }
 }
 
 /// Watch the file at `path` for changes.
@@ -290,18 +312,43 @@ fn watch(path: &Path) -> Result<FileWatch> {
     })
     .map_err(|error| anyhow!("couldn't start watching for changes: {error}"))?;
 
-    // The directory rather than the file: an editor that saves by writing a
-    // new file over the old one would leave a watch on the old one behind.
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    watcher
-        .watch(directory, notify::RecursiveMode::NonRecursive)
-        .map_err(|error| anyhow!("couldn't watch {}: {error}", directory.display()))?;
+    // A link is watched where it is, so pointing it somewhere else is seen,
+    // and where it leads, which is where an editor writes a change to it.
+    let mut files = vec![path.to_path_buf()];
+    if path.is_symlink()
+        && let Ok(target) = path.canonicalize()
+    {
+        files.push(target);
+    }
+
+    let mut names = Vec::new();
+    let mut directories = Vec::new();
+    for file in &files {
+        // The directory rather than the file: an editor that saves by writing
+        // a new file over the old one would leave a watch on the old one
+        // behind.
+        let directory = match file.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        // A link beside what it leads to needs only the one watch.
+        let resolved = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_path_buf());
+        if !directories.contains(&resolved) {
+            watcher
+                .watch(directory, notify::RecursiveMode::NonRecursive)
+                .map_err(|error| anyhow!("couldn't watch {}: {error}", directory.display()))?;
+            directories.push(resolved);
+        }
+        if let Some(name) = file.file_name() {
+            names.push(name.to_os_string());
+        }
+    }
 
     Ok(FileWatch {
         events: Mutex::new(events),
+        names,
         _watcher: watcher,
     })
 }
@@ -315,16 +362,7 @@ fn reload_on_change(
     mut status: ResMut<Status>,
     mut changed_at: Local<Option<f32>>,
 ) {
-    let name = source.path.file_name();
-    let touched = watch
-        .events
-        .lock()
-        .unwrap()
-        .try_iter()
-        .filter_map(|event| event.ok())
-        .filter(|event| !event.kind.is_access())
-        .any(|event| event.paths.iter().any(|path| path.file_name() == name));
-    if touched {
+    if watch.touched() {
         *changed_at = Some(time.elapsed_secs());
     }
 
@@ -584,5 +622,45 @@ mod test_view {
                 .ends_with(&format!("there is no directory {}", nowhere.display())),
             "{error}"
         );
+    }
+
+    /// Whether `watch` reports a change within `secs`.
+    fn touched_within(watch: &FileWatch, secs: u64) -> bool {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if watch.touched() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_opened_through_a_link_is_read_again_when_what_it_leads_to_changes() {
+        let root = std::env::temp_dir().join(format!("gesso-test-{}-link", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (real, links) = (root.join("real"), root.join("links"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        let target = real.join("homelab.ron");
+        let link = links.join("estate.ron");
+        std::fs::write(&target, "Estate([])").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let watch = watch(&link).unwrap();
+        // Something else beside the file it leads to is no change to it.
+        std::fs::write(real.join("other.ron"), "Estate([])").unwrap();
+        assert!(!touched_within(&watch, 1));
+        // Editors write to where a link leads.
+        std::fs::write(&target, r#"Estate([Host(id: "web")])"#).unwrap();
+        assert!(touched_within(&watch, 5));
+        // And pointing the link elsewhere is a change too.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(real.join("other.ron"), &link).unwrap();
+        assert!(touched_within(&watch, 5));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
