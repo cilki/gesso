@@ -576,20 +576,22 @@ pub fn arrange(graph: &Graph, presence: &[Presence]) -> Vec<Option<Vec2>> {
 /// is there.
 ///
 /// A node being dragged takes its slot with it instead, and how far it has
-/// been moved is kept in [`Moved`].
+/// been moved is kept in [`Moved`]. A node that is only pressed, which may yet
+/// be a click, carries on to its slot: clicking one that is still on its way
+/// there would otherwise leave it wherever it had got to, for good.
 pub fn glide_to_slots(
     time: Res<Time>,
     mut moved: ResMut<Moved>,
-    mut nodes: Query<(&EstateNode, &Laid, &mut Slot, &mut Transform, Has<Dragging>)>,
+    mut nodes: Query<(&EstateNode, &Laid, &mut Slot, &mut Transform, Option<&Dragging>)>,
 ) {
     // A long frame (a stall, a breakpoint) is treated as a normal one, so
     // nothing takes a leap.
     let dt = time.delta_secs().min(1.0 / 30.0);
     let closing = 1.0 - (-GLIDE_RATE * dt).exp();
 
-    for (node, laid, mut slot, mut transform, held) in &mut nodes {
+    for (node, laid, mut slot, mut transform, dragging) in &mut nodes {
         let position = transform.translation.truncate();
-        if held {
+        if dragging.is_some_and(|dragging| dragging.moved) {
             if slot.0 != position {
                 slot.0 = position;
                 moved.0.insert(node.path.clone(), position - laid.0);

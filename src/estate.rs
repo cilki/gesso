@@ -2475,9 +2475,10 @@ mod test_estate {
         fn drag(app: &mut App, path: &str, by: Vec2) {
             let entity = node(app, path);
             let put = position(app, entity) + by;
-            app.world_mut()
-                .entity_mut(entity)
-                .insert(Dragging::default());
+            app.world_mut().entity_mut(entity).insert(Dragging {
+                moved: true,
+                ..default()
+            });
             app.world_mut()
                 .get_mut::<Transform>(entity)
                 .unwrap()
@@ -2485,6 +2486,30 @@ mod test_estate {
             app.update();
             app.world_mut().entity_mut(entity).remove::<Dragging>();
             settle(app);
+        }
+
+        #[test]
+        fn clicking_a_node_on_its_way_to_its_slot_leaves_it_to_get_there() {
+            let mut app = app(SHOP);
+            open(&mut app, "shop");
+            // The children have only just set off from where "shop" was.
+            app.update();
+            let entity = node(&mut app, "shop/worker");
+            let slot = app.world().get::<Slot>(entity).unwrap().0;
+            assert_ne!(position(&app, entity), slot);
+
+            // Pressed and held, as a click is before it comes up.
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(Dragging::default());
+            for _ in 0..10 {
+                app.update();
+            }
+            app.world_mut().entity_mut(entity).remove::<Dragging>();
+            settle(&mut app);
+
+            assert_eq!(position(&app, entity), slot);
+            assert!(app.world().resource::<Moved>().0.is_empty());
         }
 
         const MOVE: Vec2 = Vec2::new(333.0, -77.0);
