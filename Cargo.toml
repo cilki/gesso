@@ -30,6 +30,11 @@ bevy = { version = "0.20.1", features = [
   "default_font",
   # `DiagnosticsOverlay` (the F3 overlay) moved behind this in 0.20
   "render_dev_tools",
+  # Text bevy draws (cards, terrain names, link labels, the find box) is set in
+  # the embedded Fira Mono subset, which covers ASCII and little else. This lets
+  # parley fall back to the installed fonts for everything else (ü, é, —, CJK).
+  # On Linux it links libfontconfig.
+  "system_font_discovery",
 ] }
 bevy_rapier2d = "0.37.0"
 bevy_svg = { version = "0.20.0", features = ["2d"] }

@@ -19,9 +19,24 @@ mkShell rec {
     libxcursor
     libxi
     libxrandr
+    # `system_font_discovery`: fontique finds the installed fonts through it
+    fontconfig
   ];
 
   LD_LIBRARY_PATH = lib.makeLibraryPath buildInputs;
+
+  # Fonts for `system_font_discovery` to fall back on for every character the
+  # embedded Fira Mono subset lacks: the host's own, and DejaVu (Latin, Greek,
+  # Cyrillic), so text outside ASCII draws even where none are installed.
+  FONTCONFIG_FILE = writeText "gesso-fonts.conf" ''
+    <?xml version="1.0"?>
+    <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+    <fontconfig>
+      <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+      <dir>${dejavu_fonts}/share/fonts</dir>
+      <cachedir prefix="xdg">fontconfig</cachedir>
+    </fontconfig>
+  '';
 
   # The nixpkgs vulkan loader finds its ICD manifests under /run/opengl-driver,
   # which only a NixOS host populates. Elsewhere wgpu panics with "Unable to
