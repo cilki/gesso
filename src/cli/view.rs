@@ -143,7 +143,7 @@ pub fn render(path: PathBuf, screenshot: PathBuf, open: OpenArgs) -> Result<Exit
 fn check_screenshot(screenshot: &Path) -> Result<()> {
     let named = screenshot.display();
     // Some formats are known but can't hold the RGB picture `render` takes
-    // (EXR and HDR want floats, farbfeld 16 bits), so try one.
+    // (EXR and HDR want floats), so try one.
     let writable = image::ImageFormat::from_path(screenshot).is_ok_and(|format| {
         image::RgbImage::new(1, 1)
             .write_to(&mut std::io::Cursor::new(Vec::new()), format)
