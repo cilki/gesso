@@ -65,6 +65,11 @@ struct Source {
 #[derive(Resource, Default)]
 struct Status(Vec<String>);
 
+/// What `--open` and `--open-all` asked for, while the file hasn't parsed yet
+/// and there is nothing to open them in.
+#[derive(Resource, Default)]
+struct PendingOpen(Option<OpenArgs>);
+
 /// Marks the status banner.
 #[derive(Component)]
 struct StatusBanner;
@@ -78,13 +83,20 @@ pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
         eprintln!("{problem}");
     }
     // A file that doesn't parse still opens the window: the banner says why,
-    // and fixing the file draws it.
-    let graph = loaded.graph.unwrap_or_default();
-    let opened = opened(&graph, &open)?;
+    // and fixing the file draws it. What `--open` names can't be looked for
+    // until then, so it waits for the first graph there is.
+    let (graph, opened, pending) = match loaded.graph {
+        Some(graph) => {
+            let opened = opened(&graph, &open)?;
+            (graph, opened, PendingOpen(None))
+        }
+        None => (Graph::default(), Opened::default(), PendingOpen(Some(open))),
+    };
 
     let mut app = app(&path, None);
     app.insert_resource(EstateGraph::new(graph))
         .insert_resource(opened)
+        .insert_resource(pending)
         .insert_resource(Status(loaded.problems))
         .insert_resource(watch(&path)?)
         .insert_resource(Source { path })
@@ -230,22 +242,32 @@ fn world_view(picture: bool) -> PluginGroupBuilder {
 
 /// What starts out open.
 fn opened(graph: &Graph, open: &OpenArgs) -> Result<Opened> {
+    let (opened, problems) = try_open(graph, open);
+    match problems.into_iter().next() {
+        Some(problem) => bail!(problem),
+        None => Ok(opened),
+    }
+}
+
+/// Open what `open` asks for in `graph`, and say what of it couldn't be.
+fn try_open(graph: &Graph, open: &OpenArgs) -> (Opened, Vec<String>) {
     let mut opened = Opened::default();
+    let mut problems = Vec::new();
     if open.open_all {
         opened.open_all(graph);
     }
     for path in &open.open {
         match graph.node(path) {
-            None => bail!("--open {path}: there is nothing at that path"),
+            None => problems.push(format!("--open {path}: there is nothing at that path")),
             Some(node) if node.children.is_empty() => {
-                bail!("--open {path}: there is nothing inside it to show")
+                problems.push(format!("--open {path}: there is nothing inside it to show"))
             }
             Some(_) => {
                 opened.open(graph, path);
             }
         }
     }
-    Ok(opened)
+    (opened, problems)
 }
 
 /// Fail with something readable where opening a window would panic.
@@ -312,6 +334,8 @@ fn reload_on_change(
     source: Res<Source>,
     watch: Res<FileWatch>,
     mut graph: ResMut<EstateGraph>,
+    mut opened: ResMut<Opened>,
+    mut pending: ResMut<PendingOpen>,
     mut status: ResMut<Status>,
     mut changed_at: Local<Option<f32>>,
 ) {
@@ -336,15 +360,35 @@ fn reload_on_change(
     }
     *changed_at = None;
 
-    let loaded = load(&source.path);
-    for problem in &loaded.problems {
-        eprintln!("{problem}");
-    }
+    let Loaded {
+        graph: loaded_graph,
+        mut problems,
+    } = load(&source.path);
     // A file that no longer parses leaves the last good graph on screen.
-    if let Some(loaded_graph) = loaded.graph {
+    if let Some(loaded_graph) = loaded_graph {
+        if let Some(open) = take_pending(&mut pending, &loaded_graph, &mut problems) {
+            *opened = open;
+        }
         *graph = EstateGraph::new(loaded_graph);
     }
-    status.0 = loaded.problems;
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    status.0 = problems;
+}
+
+/// Open what `--open` asked for in the first graph the file gives, if it was
+/// waiting for one. A path that isn't there is one more problem with the file
+/// rather than a reason to close the window.
+fn take_pending(
+    pending: &mut PendingOpen,
+    graph: &Graph,
+    problems: &mut Vec<String>,
+) -> Option<Opened> {
+    let open = pending.0.take()?;
+    let (opened, mut refused) = try_open(graph, &open);
+    problems.append(&mut refused);
+    Some(opened)
 }
 
 /// Show what is wrong with the file in the top-left corner, or nothing.
@@ -542,6 +586,82 @@ fn capture(
 #[cfg(test)]
 mod test_view {
     use super::*;
+
+    fn shop() -> Graph {
+        let loaded = super::super::check(
+            "shop.ron",
+            r#"Estate([Repository(id: "shop", components: [Component(id: "api")]), Generic(id: "db")])"#,
+        );
+        assert_eq!(loaded.problems, Vec::<String>::new());
+        loaded.graph.unwrap()
+    }
+
+    fn pending(open: &[&str], open_all: bool) -> PendingOpen {
+        PendingOpen(Some(OpenArgs {
+            open: open.iter().map(|path| path.to_string()).collect(),
+            open_all,
+        }))
+    }
+
+    #[test]
+    fn what_open_names_is_opened_once_the_file_first_parses() {
+        let graph = shop();
+        let mut pending = pending(&["shop"], false);
+        let mut problems = Vec::new();
+
+        let opened = take_pending(&mut pending, &graph, &mut problems).unwrap();
+        assert_eq!(opened.paths(), ["shop"]);
+        assert_eq!(problems, Vec::<String>::new());
+
+        // Only the first graph: after that what is open is the user's.
+        assert!(pending.0.is_none());
+        assert!(take_pending(&mut pending, &graph, &mut problems).is_none());
+    }
+
+    #[test]
+    fn open_all_waits_for_the_file_too() {
+        let graph = shop();
+        let opened = take_pending(&mut pending(&[], true), &graph, &mut Vec::new()).unwrap();
+        assert_eq!(opened.paths(), ["shop"]);
+    }
+
+    #[test]
+    fn a_path_that_isnt_there_is_a_problem_not_an_exit() {
+        let graph = shop();
+        let mut problems = vec!["shop.ron: something else".to_string()];
+
+        let opened = take_pending(
+            &mut pending(&["nope", "db", "shop"], false),
+            &graph,
+            &mut problems,
+        )
+        .unwrap();
+        assert_eq!(opened.paths(), ["shop"]);
+        assert_eq!(
+            problems,
+            [
+                "shop.ron: something else",
+                "--open nope: there is nothing at that path",
+                "--open db: there is nothing inside it to show",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_good_file_still_refuses_a_bad_open_up_front() {
+        let error = opened(
+            &shop(),
+            &OpenArgs {
+                open: vec!["nope".to_string()],
+                open_all: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--open nope: there is nothing at that path"
+        );
+    }
 
     #[test]
     fn only_the_viewer_gets_a_minimap() {
