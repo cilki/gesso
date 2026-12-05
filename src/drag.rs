@@ -22,6 +22,12 @@ pub struct SelectionSet {
 pub struct Dragging {
     /// Where the node was grabbed, relative to its centre.
     pub offset: Vec2,
+    /// Where the press was on screen, to tell a drag from a click by.
+    pub origin: Vec2,
+    /// Whether the pointer has gone further than [`CLICK_SLOP`] from
+    /// `origin`. Until it has, the press may still be a click, and the node
+    /// is left where it is: clicking a node to select it doesn't move it.
+    pub moved: bool,
 }
 
 /// The visible node whose hitbox the cursor is inside, nearest one first.
@@ -217,6 +223,13 @@ pub fn start_node_drag(
         return;
     };
 
+    let Some(origin) = windows
+        .single()
+        .ok()
+        .and_then(|window| window.cursor_position())
+    else {
+        return;
+    };
     let Some(world_position) = cursor_world_position(&windows, &camera_query) else {
         return;
     };
@@ -226,28 +239,48 @@ pub fn start_node_drag(
     {
         commands.entity(entity).insert(Dragging {
             offset: world_position - transform.translation.truncate(),
+            origin,
+            moved: false,
         });
     }
 }
 
-/// Update the position of the dragged node to follow the mouse
+/// Whether a press that went down at `origin` has become a drag, now that the
+/// pointer is at `cursor`. Once it has, it stays one.
+fn drag_started(dragging: &mut Dragging, cursor: Vec2) -> bool {
+    dragging.moved |= is_drag(dragging.origin, cursor);
+    dragging.moved
+}
+
+/// Update the position of the dragged node to follow the mouse, once the
+/// press has gone far enough to be a drag rather than a click.
 pub fn update_node_drag(
     windows: Query<&Window, With<PrimaryWindow>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
-    mut nodes: Query<(&Dragging, &mut Transform, &mut Velocity)>,
+    mut nodes: Query<(&mut Dragging, &mut Transform, &mut Velocity)>,
 ) {
+    let Some(cursor) = windows
+        .single()
+        .ok()
+        .and_then(|window| window.cursor_position())
+    else {
+        return;
+    };
     let Some(world_position) = cursor_world_position(&windows, &camera_query) else {
         return;
     };
 
-    for (dragging, mut transform, mut velocity) in &mut nodes {
-        let target_position = world_position - dragging.offset;
-        transform.translation.x = target_position.x;
-        transform.translation.y = target_position.y;
-
+    for (mut dragging, mut transform, mut velocity) in &mut nodes {
         // Zero out velocity while dragging to prevent physics interference
         velocity.linear = Vec2::ZERO;
         velocity.angular = 0.0;
+
+        if !drag_started(&mut dragging, cursor) {
+            continue;
+        }
+        let target_position = world_position - dragging.offset;
+        transform.translation.x = target_position.x;
+        transform.translation.y = target_position.y;
     }
 }
 
@@ -292,6 +325,20 @@ mod test_drag {
     fn moving_the_node_is_a_drag() {
         assert!(is_drag(Vec2::new(100.0, 100.0), Vec2::new(140.0, 100.0)));
         assert!(is_drag(Vec2::new(100.0, 100.0), Vec2::new(100.0, 60.0)));
+    }
+
+    #[test]
+    fn a_press_moves_its_node_only_once_it_is_a_drag() {
+        let mut dragging = Dragging {
+            origin: Vec2::new(100.0, 100.0),
+            ..default()
+        };
+        // A click, shaky or not, leaves the node alone.
+        assert!(!drag_started(&mut dragging, Vec2::new(100.0, 100.0)));
+        assert!(!drag_started(&mut dragging, Vec2::new(102.0, 102.0)));
+        assert!(drag_started(&mut dragging, Vec2::new(110.0, 100.0)));
+        // Coming back near where it started is still dragging.
+        assert!(drag_started(&mut dragging, Vec2::new(100.0, 100.0)));
     }
 }
 
