@@ -156,17 +156,24 @@ fn steer_find(
     mut focus: ResMut<InputFocus>,
     mut going: ResMut<GoTo>,
     mut finding: ResMut<Finding>,
-    hovered: Query<(&ResultRow, &Hovered), Changed<Hovered>>,
+    mut moved: MessageReader<CursorMoved>,
+    rows: Query<(&ResultRow, &Hovered)>,
 ) {
     let Some(parts) = finding.open else {
         return;
     };
     let count = finding.results.len();
 
-    for (row, hovered) in &hovered {
-        if hovered.get() && finding.chosen != row.0 {
-            finding.chosen = row.0;
-            finding.stale = true;
+    // The pointer chooses only when it moves. The list is rebuilt whenever
+    // the choice or the results change, and a row spawned under a resting
+    // pointer becomes hovered a frame later, which would otherwise take the
+    // choice back from Up, Down and the best match of a new query.
+    if moved.read().count() > 0 {
+        for (row, hovered) in &rows {
+            if hovered.get() && finding.chosen != row.0 {
+                finding.chosen = row.0;
+                finding.stale = true;
+            }
         }
     }
     if count > 0 {
@@ -309,4 +316,109 @@ fn show_results(
         })
         .collect();
     commands.entity(parts.list).add_children(&rows);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+    use crate::model::Estate;
+
+    /// `steer_find` alone, with the box open on three results, the second row
+    /// under a pointer that has stopped moving.
+    fn app() -> App {
+        let (graph, problems) = Graph::build(
+            &Estate::from_ron(r#"Estate([Bucket(id: "a"), Bucket(id: "ab"), Bucket(id: "abc")])"#)
+                .unwrap(),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let results = graph.find("a");
+        assert_eq!(results.len(), 3);
+
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<UiPointerState>()
+            .init_resource::<InputFocus>()
+            .init_resource::<GoTo>()
+            .insert_resource(EstateGraph::new(graph))
+            .add_message::<CursorMoved>()
+            .add_systems(Update, steer_find);
+        let world = app.world_mut();
+        let [root, field, list] = [(); 3].map(|_| world.spawn_empty().id());
+        world.insert_resource(InputFocus::from_entity(field));
+        world.insert_resource(Finding {
+            open: Some(FindBox { root, field, list }),
+            query: "a".into(),
+            results,
+            ..default()
+        });
+        world.spawn((ResultRow(0), Hovered(false)));
+        world.spawn((ResultRow(1), Hovered(true)));
+        world.spawn((ResultRow(2), Hovered(false)));
+        app
+    }
+
+    fn chosen(app: &App) -> usize {
+        app.world().resource::<Finding>().chosen
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(key);
+    }
+
+    #[test]
+    fn a_resting_pointer_leaves_the_choice_to_the_keys() {
+        let mut app = app();
+        app.update();
+        assert_eq!(
+            chosen(&app),
+            0,
+            "the best match is chosen until something moves"
+        );
+
+        press(&mut app, KeyCode::ArrowDown);
+        app.update();
+        press(&mut app, KeyCode::ArrowDown);
+        app.update();
+        assert_eq!(chosen(&app), 2);
+
+        // The list is rebuilt after every move of the choice, and the row
+        // spawned under the pointer says it is hovered again.
+        let world = app.world_mut();
+        let rows: Vec<Entity> = world
+            .query_filtered::<Entity, With<ResultRow>>()
+            .iter(world)
+            .collect();
+        for row in rows {
+            let place = world.get::<ResultRow>(row).unwrap().0;
+            world.entity_mut(row).insert(Hovered(place == 1));
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.update();
+        assert_eq!(chosen(&app), 2);
+    }
+
+    #[test]
+    fn a_moving_pointer_chooses_the_row_under_it() {
+        let mut app = app();
+        app.update();
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut().write_message(CursorMoved {
+            window,
+            position: Vec2::new(10.0, 40.0),
+            delta: Some(Vec2::Y),
+        });
+        app.update();
+        assert_eq!(chosen(&app), 1);
+
+        press(&mut app, KeyCode::Enter);
+        app.update();
+        assert_eq!(app.world().resource::<GoTo>().pending(), Some("ab"));
+        assert!(app.world().resource::<Finding>().open.is_none());
+    }
 }
