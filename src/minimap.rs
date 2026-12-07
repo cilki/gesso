@@ -19,7 +19,8 @@ use bevy::prelude::*;
 
 /// Half-extent of the square around the world's origin that the minimap is
 /// scaled to show, in world units. A panel that isn't square shows more than
-/// this along its longer side.
+/// this along its longer side, and a node further out than this widens it to
+/// take that node in.
 const FIXED_WORLD: f32 = 2000.0;
 
 /// How thick the panel's border is, in pixels.
@@ -160,8 +161,17 @@ pub fn update_minimap(
         return;
     };
 
-    let world_span = FIXED_WORLD * 2.0;
-    let scale = (viewport.width / world_span).min(viewport.height / world_span) * 0.9;
+    // How far from the origin the map reaches each way: the fixed square, or
+    // further where a node is. The panel clips anything past its edge, so a
+    // dot left there would be lost, and an estate bigger than the square would
+    // fill the panel with no edge to show where it ends.
+    let reach = nodes_query
+        .iter()
+        .filter(|(_, visibility)| *visibility != Some(&Visibility::Hidden))
+        .fold(Vec2::splat(FIXED_WORLD), |reach, (transform, _)| {
+            reach.max(transform.translation.truncate().abs())
+        });
+    let scale = (viewport.width / (reach.x * 2.0)).min(viewport.height / (reach.y * 2.0)) * 0.9;
     // The world's origin goes in the middle of the panel. What is in the
     // panel is placed from the inside of its border.
     let center = Vec2::new(viewport.width, viewport.height) / 2.0 - BORDER;
@@ -659,6 +669,53 @@ mod test_minimap {
             assert!(
                 before.distance(after) < 1e-3,
                 "{before} and {after} in a {width} by {height} window"
+            );
+        }
+    }
+
+    #[test]
+    fn the_map_widens_to_take_in_a_node_beyond_it() {
+        for (width, height) in [(1280, 720), (400, 800)] {
+            let (mut app, _) = app_in_window(width, height);
+            spawn_node(&mut app, 1, 0.0, 0.0);
+            // Further out across than the fixed square, and further down, by
+            // more than the panel being wider than it is tall makes up for.
+            spawn_node(&mut app, 2, -3.0 * FIXED_WORLD, 0.0);
+            spawn_node(&mut app, 3, 0.0, -2.0 * FIXED_WORLD);
+            // Hidden, and so not drawn: the map doesn't widen for it.
+            let hidden = spawn_node(&mut app, 4, 100.0 * FIXED_WORLD, 0.0);
+            app.world_mut()
+                .entity_mut(hidden)
+                .insert(Visibility::Hidden);
+            app.update();
+
+            let panel = panel(&mut app);
+            let inside = Vec2::new(panel.width, panel.height) - 2.0 * BORDER;
+            let boxes = dot_boxes(&mut app);
+            assert_eq!(boxes.len(), 3);
+            // Every dot is whole inside the panel, and the origin is still in
+            // its middle.
+            for (middle, size) in &boxes {
+                let (from, to) = (*middle - *size / 2.0, *middle + *size / 2.0);
+                assert!(
+                    from.min_element() >= 0.0 && to.x <= inside.x && to.y <= inside.y,
+                    "a dot from {from} to {to} runs out of {inside} in a {width} by {height} window"
+                );
+            }
+            assert!(
+                boxes
+                    .iter()
+                    .any(|(middle, _)| middle.distance(inside / 2.0) < 1e-3),
+                "no dot in the middle of {inside}: {boxes:?}"
+            );
+            // Scaled so that what it reaches fills nine tenths of the panel
+            // along whichever side it is tighter on.
+            let reach = Vec2::new(3.0, 2.0) * FIXED_WORLD;
+            let scale = (panel.width / (reach.x * 2.0)).min(panel.height / (reach.y * 2.0)) * 0.9;
+            let left = boxes[0].0.x;
+            assert!(
+                (left - (inside.x / 2.0 - reach.x * scale)).abs() < 1e-3,
+                "{left} in a {width} by {height} window"
             );
         }
     }
