@@ -8,8 +8,9 @@ use crate::ui::gating::UiPointerState;
 use bevy::input::touch::TouchPhase;
 use bevy::{
     dev_tools::diagnostics_overlay::DiagnosticsOverlay,
-    input::mouse::{MouseButtonInput, MouseMotion, MouseWheel},
+    input::mouse::{MouseButtonInput, MouseWheel},
     prelude::*,
+    window::PrimaryWindow,
 };
 use std::ops::Range;
 
@@ -125,7 +126,9 @@ pub fn handle_touch_zoom(
     }
 }
 
-const CAMERA_KEYBOARD_ZOOM_SPEED: f32 = 1.0;
+/// How fast the arrow keys move the view, in screen pixels a second whatever
+/// the zoom.
+const CAMERA_KEYBOARD_PAN_SPEED: f32 = 600.0;
 const CAMERA_MOUSE_WHEEL_ZOOM_SPEED: f32 = 0.25;
 /// The orthographic scales zooming stays within: the closest view first, then
 /// the furthest.
@@ -168,18 +171,25 @@ pub fn handle_zoom(
 }
 
 /// Handle camera movement (panning) using the mouse or keyboard.
+///
+/// A pan with the mouse keeps whatever was under the pointer under it, at any
+/// zoom. An arrow key moves the view that way across the screen at the same
+/// speed at any zoom and frame rate.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_camera(
     ui_pointer: Res<UiPointerState>,
     keyboard_input: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
     mut mouse_button_events: MessageReader<MouseButtonInput>,
-    mut mouse_motion_events: MessageReader<MouseMotion>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut panning_state: ResMut<PanningState>,
-    mut camera: Query<&mut Transform, With<WorldView>>,
+    mut camera: Query<(&mut Transform, &Projection), With<WorldView>>,
     dragged: Query<(), With<Dragging>>,
     // Whether the left button went down somewhere other than blocking UI and
     // hasn't come up yet.
     mut mouse_pressed: Local<bool>,
+    // Where the pointer was in the window last frame.
+    mut last_cursor: Local<Option<Vec2>>,
 ) {
     // Don't handle camera movement if the UI captured the pointer/keyboard.
     let ui_wants_pointer = ui_pointer.over_ui_blocking;
@@ -199,27 +209,36 @@ pub fn handle_camera(
             panning_state.is_panning = false;
         }
     }
-    let motion_delta = mouse_motion_events
-        .read()
-        .fold(Vec2::ZERO, |acc, mouse_motion| acc + mouse_motion.delta);
+    // How far the pointer moved across the window, in pixels, down positive.
+    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    let motion_delta = match (cursor, std::mem::replace(&mut *last_cursor, cursor)) {
+        (Some(now), Some(before)) => now - before,
+        _ => Vec2::ZERO,
+    };
 
-    let Ok(mut camera_transform) = camera.single_mut() else {
+    let Ok((mut camera_transform, projection)) = camera.single_mut() else {
         return;
+    };
+    // World units to a screen pixel.
+    let scale = match projection {
+        Projection::Orthographic(ortho) => ortho.scale,
+        _ => 1.0,
     };
 
     if !ui_pointer.wants_keyboard {
-        if keyboard_input.pressed(KeyCode::ArrowUp) {
-            camera_transform.translation.y -= CAMERA_KEYBOARD_ZOOM_SPEED;
+        let mut direction = Vec2::ZERO;
+        for (key, toward) in [
+            (KeyCode::ArrowUp, Vec2::Y),
+            (KeyCode::ArrowDown, Vec2::NEG_Y),
+            (KeyCode::ArrowLeft, Vec2::NEG_X),
+            (KeyCode::ArrowRight, Vec2::X),
+        ] {
+            if keyboard_input.pressed(key) {
+                direction += toward;
+            }
         }
-        if keyboard_input.pressed(KeyCode::ArrowLeft) {
-            camera_transform.translation.x -= CAMERA_KEYBOARD_ZOOM_SPEED;
-        }
-        if keyboard_input.pressed(KeyCode::ArrowDown) {
-            camera_transform.translation.y += CAMERA_KEYBOARD_ZOOM_SPEED;
-        }
-        if keyboard_input.pressed(KeyCode::ArrowRight) {
-            camera_transform.translation.x += CAMERA_KEYBOARD_ZOOM_SPEED;
-        }
+        camera_transform.translation +=
+            (direction * CAMERA_KEYBOARD_PAN_SPEED * scale * time.delta_secs()).extend(0.0);
     }
 
     // Pan while the button is down, unless it is dragging a node. A pan starts
@@ -229,7 +248,7 @@ pub fn handle_camera(
             panning_state.is_panning = true;
         }
         if panning_state.is_panning {
-            camera_transform.translation -= Vec3::new(motion_delta.x, -motion_delta.y, 0.0);
+            camera_transform.translation -= Vec3::new(motion_delta.x, -motion_delta.y, 0.0) * scale;
         }
     }
 }
@@ -251,5 +270,134 @@ pub fn toggle_diagnostics_overlay(
         commands.entity(entity).despawn();
     } else {
         commands.spawn(DiagnosticsOverlay::fps());
+    }
+}
+
+#[cfg(test)]
+mod test_handle_camera {
+    use super::*;
+    use bevy::input::ButtonState;
+    use bevy::window::WindowResolution;
+    use std::time::Duration;
+
+    /// The camera input alone, a window, and a camera at orthographic `scale`.
+    fn app(scale: f32) -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<UiPointerState>()
+            .init_resource::<PanningState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Time>()
+            .add_message::<MouseButtonInput>()
+            .add_systems(Update, handle_camera);
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    resolution: WindowResolution::new(800, 600),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        app.world_mut().spawn((
+            WorldView,
+            Transform::default(),
+            Projection::Orthographic(OrthographicProjection {
+                scale,
+                ..OrthographicProjection::default_2d()
+            }),
+        ));
+        app.update();
+        (app, window)
+    }
+
+    fn camera(app: &mut App) -> Vec2 {
+        let world = app.world_mut();
+        world
+            .query_filtered::<&Transform, With<WorldView>>()
+            .single(world)
+            .unwrap()
+            .translation
+            .truncate()
+    }
+
+    fn point(app: &mut App, window: Entity, at: Vec2) {
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .set_cursor_position(Some(at));
+        app.update();
+    }
+
+    fn left_button(app: &mut App, window: Entity, state: ButtonState) {
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state,
+            window,
+        });
+        app.update();
+    }
+
+    #[test]
+    fn a_pan_keeps_what_was_under_the_pointer_under_it_at_any_zoom() {
+        for scale in [0.5, 1.0, 2.0] {
+            let (mut app, window) = app(scale);
+            point(&mut app, window, Vec2::new(400.0, 300.0));
+            left_button(&mut app, window, ButtonState::Pressed);
+            // Right and up across the screen.
+            point(&mut app, window, Vec2::new(500.0, 250.0));
+            // The world goes with the pointer, so the camera goes the other
+            // way, by as much world as that many pixels show.
+            assert_eq!(
+                camera(&mut app),
+                Vec2::new(-100.0, -50.0) * scale,
+                "{scale}"
+            );
+
+            // Moving the pointer once the button is up leaves the view be.
+            left_button(&mut app, window, ButtonState::Released);
+            point(&mut app, window, Vec2::new(100.0, 100.0));
+            assert_eq!(
+                camera(&mut app),
+                Vec2::new(-100.0, -50.0) * scale,
+                "{scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arrow_key_moves_the_view_that_way() {
+        for scale in [0.5, 2.0] {
+            let (mut app, _) = app(scale);
+            let hold = |app: &mut App, key: KeyCode| {
+                let before = camera(app);
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(key);
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(Duration::from_millis(100));
+                app.update();
+                app.world_mut()
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .release(key);
+                // A tenth of a second's worth of screen, in world units.
+                (camera(app) - before) / (CAMERA_KEYBOARD_PAN_SPEED * 0.1 * scale)
+            };
+            let close = |moved: Vec2, toward: Vec2| (moved - toward).length() < 1e-4;
+            assert!(close(hold(&mut app, KeyCode::ArrowUp), Vec2::Y), "{scale}");
+            assert!(
+                close(hold(&mut app, KeyCode::ArrowDown), Vec2::NEG_Y),
+                "{scale}"
+            );
+            assert!(
+                close(hold(&mut app, KeyCode::ArrowLeft), Vec2::NEG_X),
+                "{scale}"
+            );
+            assert!(
+                close(hold(&mut app, KeyCode::ArrowRight), Vec2::X),
+                "{scale}"
+            );
+        }
     }
 }
