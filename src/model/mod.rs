@@ -229,7 +229,12 @@ impl Estate {
     /// RON's `unwrap_variant_newtypes` extension is always on, which is what
     /// lets an element be written `Host(id: "web")` rather than
     /// `Host(Host(id: "web"))`. A file doesn't have to enable it.
+    ///
+    /// A leading byte order mark is skipped: some Windows tools (Notepad
+    /// before Windows 10 1903, Windows PowerShell's `-Encoding utf8`) start a
+    /// UTF-8 file with one, and RON would otherwise refuse the file at 1:1.
     pub fn from_ron(text: &str) -> Result<Self, ParseError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         ron_options()
             .from_str::<Estate>(text)
             .map_err(|error| ParseError {
@@ -392,6 +397,17 @@ mod test_model {
             Estate::from_ron("Estate([\n    Host(id: \"web\", os: Plan9),\n])").unwrap_err();
         assert_eq!(error.line, 2);
         assert!(error.message.contains("Plan9"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let text = "\u{feff}Estate([\n    Host(id: \"web\"),\n])";
+        assert_eq!(Estate::from_ron(text).unwrap().0.len(), 1);
+        assert_eq!(element_lines(text), [2]);
+
+        // Errors are still placed as the editor shows them.
+        let error = Estate::from_ron("\u{feff}Estate([\n    Host(id: 7),\n])").unwrap_err();
+        assert_eq!(error.line, 2);
     }
 
     #[test]
