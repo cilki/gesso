@@ -20,7 +20,7 @@ use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use include_dir::Dir;
-use resvg::{tiny_skia, usvg};
+use resvg::tiny_skia;
 use std::collections::HashMap;
 use std::io::Cursor;
 
@@ -92,10 +92,10 @@ fn rasterize_svg(bytes: Option<&[u8]>, path: &str, size: u32) -> Option<Image> {
 
 /// Rasterize SVG source into a square RGBA [`Image`], preserving aspect ratio.
 ///
-/// Text is set in the same font a node's icon gets ([`assets::SVG_OPTIONS`]),
+/// Text is set in the same font a node's icon gets ([`assets::parse_svg`]),
 /// so an icon is lettered alike on a node and on its panel.
 fn rasterize_svg_bytes(bytes: &[u8], size: u32) -> Option<Image> {
-    let tree = usvg::Tree::from_data(bytes, &assets::SVG_OPTIONS)
+    let tree = assets::parse_svg(bytes)
         .map_err(|e| warn!("svg icon parse failed: {e}"))
         .ok()?;
 

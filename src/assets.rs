@@ -14,7 +14,7 @@
 //! the icons generic enough to ship with this crate.
 //!
 //! The font an icon's `<text>` is drawn in is embedded too: see
-//! [`SVG_OPTIONS`].
+//! [`SVG_PARSER`].
 
 use bevy::asset::io::{AssetReader, AssetReaderError, PathStream, Reader, VecReader};
 use include_dir::{Dir, File, include_dir};
@@ -62,20 +62,54 @@ macro_rules! embedded_assets {
 /// The fonts installed on the machine are loaded behind it, for a family
 /// asked for by name and for the glyphs the embedded font lacks: a scraped
 /// favicon may be nothing but an emoji in a `<text>`. They are scanned once,
-/// the first time an SVG is parsed with these options.
-pub(crate) static SVG_OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
-    let mut options = usvg::Options::default();
-    // Before the embedded font: where fontconfig is set up, this points the
-    // generic families at installed fonts.
-    options.fontdb_mut().load_system_fonts();
-    use_embedded_font(&mut options);
-    options
-});
+/// the first time an SVG is parsed.
+static SVG_PARSER: LazyLock<SvgParser> = LazyLock::new(|| SvgParser::new(true));
 
-/// Add bevy's default font to `options` and make it what every generic family
-/// means, and what is used when no family is named or the one named is absent.
-fn use_embedded_font(options: &mut usvg::Options) {
-    let fonts = options.fontdb_mut();
+/// The options and fonts an SVG is parsed with. usvg takes them apart: the
+/// fonts are a resolver handed to each parse alongside the options.
+struct SvgParser {
+    options: usvg::Options,
+    fonts: usvg::FontdbResolver,
+}
+
+impl SvgParser {
+    /// A parser whose fonts are bevy's default font, with the machine's
+    /// installed fonts behind it if `system_fonts`.
+    fn new(system_fonts: bool) -> Self {
+        let mut fonts = usvg::fontdb::Database::new();
+        if system_fonts {
+            // Before the embedded font: where fontconfig is set up, this
+            // points the generic families at installed fonts.
+            fonts.load_system_fonts();
+        }
+        let family = use_embedded_font(&mut fonts);
+        Self {
+            options: usvg::Options {
+                font_family: family,
+                ..usvg::Options::default()
+            },
+            fonts: usvg::FontdbResolver::new(move || fonts),
+        }
+    }
+
+    fn parse(&self, svg: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+        let resolvers = usvg::Resolvers {
+            font: &self.fonts,
+            ..usvg::Resolvers::default()
+        };
+        usvg::Tree::from_data(svg, &self.options, &resolvers)
+    }
+}
+
+/// Parse `svg` the way gesso does ([`SVG_PARSER`]).
+pub(crate) fn parse_svg(svg: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+    SVG_PARSER.parse(svg)
+}
+
+/// Add bevy's default font to `fonts` and make it what every generic family
+/// means. Returns its family name, which is what is used when no family is
+/// named or the one named is absent.
+fn use_embedded_font(fonts: &mut usvg::fontdb::Database) -> String {
     let embedded = fonts.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
         bevy::text::DEFAULT_FONT_DATA,
     )));
@@ -90,11 +124,11 @@ fn use_embedded_font(options: &mut usvg::Options) {
     fonts.set_monospace_family(&family);
     fonts.set_cursive_family(&family);
     fonts.set_fantasy_family(&family);
-    options.font_family = family;
+    family
 }
 
 /// `svg` with every `<text>` replaced by the outlines of its letters, set in
-/// the font of [`SVG_OPTIONS`]. An SVG without text is returned as it is.
+/// the font of [`SVG_PARSER`]. An SVG without text is returned as it is.
 ///
 /// This is how a lettered icon reaches `bevy_svg`, which draws a node. Its
 /// loader looks for fonts on the machine and can't be handed one, so on a
@@ -103,7 +137,7 @@ pub(crate) fn text_as_paths(svg: &[u8]) -> Vec<u8> {
     if !svg.windows(5).any(|window| window == b"<text") {
         return svg.to_vec();
     }
-    match usvg::Tree::from_data(svg, &SVG_OPTIONS) {
+    match parse_svg(svg) {
         Ok(tree) => tree.to_string(&usvg::WriteOptions::default()).into_bytes(),
         // Whoever loads it reports what is wrong with it.
         Err(_) => svg.to_vec(),
@@ -212,9 +246,9 @@ mod test_assets {
             }
         }
 
-        let mut options = usvg::Options::default();
-        use_embedded_font(&mut options);
-        let tree = usvg::Tree::from_data(svg.as_bytes(), &options).expect("usvg reads it");
+        let tree = SvgParser::new(false)
+            .parse(svg.as_bytes())
+            .expect("usvg reads it");
         let mut found = Vec::new();
         collect(tree.root(), &mut found);
         found
