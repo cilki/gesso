@@ -42,7 +42,7 @@ bevy_ui_widgets = { version = "0.20.1" }
 image = "0.25.10"
 include_dir = { version = "0.7" }
 rand = "0.10.4"
-resvg = { version = "0.50.0" }
+resvg = { version = "0.51.0" }
 ron = "0.12.3"
 serde = { version = "1", features = ["derive"] }
 
