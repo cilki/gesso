@@ -21,7 +21,11 @@ pub struct WorldView;
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u64);
 
-/// Marker component for selected nodes.
+/// Marker component for selected nodes: the selection is whatever carries it.
+///
+/// On the entity rather than in a list, so a node despawned while selected
+/// leaves the selection with it. Use [`crate::drag::select_only`] to replace
+/// the selection.
 #[derive(Component)]
 pub struct Selected;
 

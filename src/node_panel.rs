@@ -12,7 +12,7 @@
 //! keyed on [`NodeHitbox`], the same component selection and dragging key on,
 //! so every kind of node is covered by one host.
 
-use crate::drag::{SelectionSet, is_visible};
+use crate::drag::is_visible;
 use crate::input::ZoomLevel;
 use crate::node::{NodeHitbox, NodeId, NodeIdentity, PanelIcon, PanelPinned, Selected, SubNode};
 use crate::ui::Activate;
@@ -238,17 +238,14 @@ pub fn manage_node_panels(
     active: Res<ActiveNodePanel>,
     panels_visible: Res<PanelsVisible>,
     verbosity: Res<PanelVerbosity>,
-    selection: Res<SelectionSet>,
+    selected: Query<Entity, With<Selected>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut images: ResMut<Assets<Image>>,
     mut icon_cache: ResMut<IconCache>,
     nodes: PanelNodes,
     panels: Query<(Entity, &NodePanelUi)>,
 ) {
-    let solo_selected = match selection.selected_nodes.as_slice() {
-        [entity] => Some(*entity),
-        _ => None,
-    };
+    let solo_selected = selected.single().ok();
 
     // A panel tracks its node's projected screen position without ever
     // consulting the node's visibility, so a hidden node has to be told apart
@@ -489,17 +486,11 @@ fn spawn_expanded(
         .id();
     let close = commands
         .spawn(header_button(theme, "x"))
-        .observe(
-            move |_: On<Activate>, mut commands: Commands, mut selection: ResMut<SelectionSet>| {
-                if let Ok(mut entity) = commands.get_entity(node) {
-                    entity.remove::<PanelPinned>();
-                    entity.remove::<Selected>();
-                }
-                selection
-                    .selected_nodes
-                    .retain(|&selected| selected != node);
-            },
-        )
+        .observe(move |_: On<Activate>, mut commands: Commands| {
+            if let Ok(mut entity) = commands.get_entity(node) {
+                entity.remove::<(PanelPinned, Selected)>();
+            }
+        })
         .id();
 
     let gap = theme.metrics.space_sm;
@@ -758,7 +749,6 @@ mod test_node_panel {
         app.init_resource::<Theme>()
             .init_resource::<PanelsVisible>()
             .init_resource::<PanelVerbosity>()
-            .init_resource::<SelectionSet>()
             .init_resource::<Assets<Image>>()
             .init_resource::<IconCache>()
             .insert_resource(ActiveNodePanel {
@@ -834,10 +824,7 @@ mod test_node_panel {
 
         // One frame takes the card away and puts the detail in its place: the
         // node is never without a panel, and never has two.
-        app.world_mut()
-            .resource_mut::<SelectionSet>()
-            .selected_nodes
-            .push(node);
+        app.world_mut().entity_mut(node).insert(Selected);
         app.update();
         let expanded = panels(&mut app);
         assert_eq!(expanded.len(), 1, "{expanded:?}");
@@ -854,10 +841,7 @@ mod test_node_panel {
 
         // Deselected, the detail is torn down and the card comes back at the
         // band the camera is in now.
-        app.world_mut()
-            .resource_mut::<SelectionSet>()
-            .selected_nodes
-            .clear();
+        app.world_mut().entity_mut(node).remove::<Selected>();
         app.update();
         let collapsed = panels(&mut app);
         assert_eq!(collapsed.len(), 1, "{collapsed:?}");

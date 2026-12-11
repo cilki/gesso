@@ -194,8 +194,7 @@ pub fn update_selection_visuals(
     )>,
 ) {
     // A batch of nodes reads better shaded than ringed, so the style depends on
-    // how many are selected. Counted from the markers themselves rather than from
-    // `SelectionSet`, so the visual can't disagree with what's drawn.
+    // how many are selected.
     let style = if selected.iter().count() > 1 {
         SelectionStyle::Shade
     } else {

@@ -4,14 +4,20 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_rapier2d::prelude::*;
 
-/// Resource tracking all currently selected nodes.
-///
-/// Entity-keyed rather than [`NodeId`](crate::node::NodeId)-keyed, because not
-/// every selectable node has an id of its own. Look the id up on an entity when
-/// it is what you need.
-#[derive(Resource, Default)]
-pub struct SelectionSet {
-    pub selected_nodes: Vec<Entity>,
+/// Make `entity` the whole selection, or clear the selection with `None`.
+pub fn select_only(
+    commands: &mut Commands,
+    selected: &Query<Entity, With<Selected>>,
+    entity: Option<Entity>,
+) {
+    for other in selected {
+        if Some(other) != entity {
+            commands.entity(other).try_remove::<Selected>();
+        }
+    }
+    if let Some(entity) = entity {
+        commands.entity(entity).try_insert(Selected);
+    }
 }
 
 /// On the node being dragged, for as long as the left button is down.
@@ -125,7 +131,7 @@ pub fn handle_node_selection(
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     mut commands: Commands,
     node_query: Clickable,
-    mut selection_set: ResMut<SelectionSet>,
+    selected: Query<Entity, With<Selected>>,
     mut pending: Local<Option<PendingPress>>,
 ) {
     let cursor = windows
@@ -170,37 +176,19 @@ pub fn handle_node_selection(
         || keyboard.pressed(KeyCode::SuperLeft)  // Command on Mac
         || keyboard.pressed(KeyCode::SuperRight);
 
-    let clear_all = |commands: &mut Commands, selection_set: &mut SelectionSet| {
-        for entity in selection_set.selected_nodes.drain(..) {
-            if let Ok(mut entity) = commands.get_entity(entity) {
-                entity.remove::<Selected>();
-            }
-        }
-    };
-
-    if let Some(entity) = clicked_node {
-        if ctrl_pressed {
-            // Multi-select mode: toggle selection
-            if let Some(index) = selection_set
-                .selected_nodes
-                .iter()
-                .position(|&selected| selected == entity)
-            {
-                selection_set.selected_nodes.remove(index);
+    match clicked_node {
+        // Multi-select mode: toggle selection
+        Some(entity) if ctrl_pressed => {
+            if selected.contains(entity) {
                 commands.entity(entity).remove::<Selected>();
             } else {
-                selection_set.selected_nodes.push(entity);
                 commands.entity(entity).insert(Selected);
             }
-        } else {
-            // Single-select mode: replace the selection with the clicked node.
-            clear_all(&mut commands, &mut selection_set);
-            selection_set.selected_nodes.push(entity);
-            commands.entity(entity).insert(Selected);
         }
-    } else if !ctrl_pressed {
-        // Clicked empty space without Ctrl: clear all selections
-        clear_all(&mut commands, &mut selection_set);
+        // Ctrl-click on empty space leaves the selection alone.
+        None if ctrl_pressed => {}
+        // Replace the selection with the clicked node, or clear it.
+        _ => select_only(&mut commands, &selected, clicked_node),
     }
 }
 
@@ -351,13 +339,13 @@ pub struct SelectionBadge;
 pub fn update_selection_ui(
     mut commands: Commands,
     theme: Res<crate::ui::theme::Theme>,
-    selection_set: Res<SelectionSet>,
+    selected: Query<(), With<Selected>>,
     badge: Query<Entity, With<SelectionBadge>>,
     mut labels: Query<&mut Text, With<SelectionBadge>>,
 ) {
     use crate::ui::theme::{Role, ThemedBg, ThemedBorder};
 
-    let count = selection_set.selected_nodes.len();
+    let count = selected.iter().count();
     if count <= 1 {
         for entity in &badge {
             commands.entity(entity).despawn();
@@ -402,7 +390,7 @@ pub struct SelectionPlugin;
 
 impl Plugin for SelectionPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SelectionSet>().add_systems(
+        app.add_systems(
             Update,
             (
                 handle_node_selection,

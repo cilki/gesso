@@ -34,7 +34,7 @@
 //! layouts in [`crate::layout`] and [`crate::terrain_layout`], which this
 //! plugin switches off.
 
-use crate::drag::{SelectionSet, cursor_world_position, is_visible, node_at, update_node_drag};
+use crate::drag::{cursor_world_position, is_visible, node_at, select_only, update_node_drag};
 use crate::estate_layout::{Laid, Moved, Slot, arrange, glide_to_slots, terrain_levels};
 use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
@@ -516,7 +516,6 @@ pub fn sync_estate(
     graph: Res<EstateGraph>,
     mut opened: ResMut<Opened>,
     mut levels: ResMut<TerrainLevels>,
-    mut selection: ResMut<SelectionSet>,
     mut active: ResMut<ActiveNodePanel>,
     mut moved: ResMut<Moved>,
     nodes: Query<(Entity, &EstateNode, &Transform)>,
@@ -607,7 +606,6 @@ pub fn sync_estate(
     let mut was_terrain: HashMap<&str, Vec2> = HashMap::new();
     let mut kept_nodes: HashMap<&str, Entity> = HashMap::new();
     let mut kept_terrains: HashSet<&str> = HashSet::new();
-    let mut despawned: HashSet<Entity> = HashSet::new();
 
     for (entity, node, transform) in &nodes {
         was_node.insert(node.path.as_str(), transform.translation.truncate());
@@ -629,7 +627,6 @@ pub fn sync_estate(
             }
         } else {
             commands.entity(entity).despawn();
-            despawned.insert(entity);
         }
     }
     for (entity, terrain, transform) in &terrains {
@@ -642,12 +639,6 @@ pub fn sync_estate(
         } else {
             commands.entity(entity).despawn();
         }
-    }
-
-    if !despawned.is_empty() {
-        selection
-            .selected_nodes
-            .retain(|entity| !despawned.contains(entity));
     }
 
     // Where every node goes, relative to everything else: where the layout
@@ -1525,7 +1516,7 @@ pub fn go_to(
     graph: Res<EstateGraph>,
     mut opened: ResMut<Opened>,
     mut flight: ResMut<CameraFlight>,
-    mut selection: ResMut<SelectionSet>,
+    selected: Query<Entity, With<Selected>>,
     nodes: Query<(Entity, &EstateNode, &Slot)>,
     terrains: Query<(&EstateTerrain, &Transform)>,
 ) {
@@ -1553,13 +1544,7 @@ pub fn go_to(
         // Where it is going rather than where it is: it may be on its way
         // out of whatever was just opened.
         flight.to(slot.0, 1.0);
-        for selected in selection.selected_nodes.drain(..) {
-            if let Ok(mut selected) = commands.get_entity(selected) {
-                selected.remove::<Selected>();
-            }
-        }
-        selection.selected_nodes.push(entity);
-        commands.entity(entity).insert(Selected);
+        select_only(&mut commands, &selected, Some(entity));
     }
     going.0 = None;
 }
@@ -2158,7 +2143,6 @@ mod test_estate {
                 .init_resource::<ZoomLevel>()
                 .init_resource::<PanningState>()
                 .init_resource::<TerrainLevels>()
-                .init_resource::<SelectionSet>()
                 .init_resource::<ActiveNodePanel>()
                 .add_plugins(EstatePlugin)
                 .insert_resource(EstateGraph::new(graph(text)));
@@ -2683,14 +2667,17 @@ mod test_estate {
             let mut app = app(SHOP);
             let shop = node(&mut app, "shop");
             let web = node(&mut app, "web");
-            app.world_mut()
-                .resource_mut::<SelectionSet>()
-                .selected_nodes
-                .extend([shop, web]);
+            app.world_mut().entity_mut(shop).insert(Selected);
+            app.world_mut().entity_mut(web).insert(Selected);
 
             open(&mut app, "shop");
 
-            assert_eq!(app.world().resource::<SelectionSet>().selected_nodes, [web]);
+            let world = app.world_mut();
+            let selected: Vec<Entity> = world
+                .query_filtered::<Entity, With<Selected>>()
+                .iter(world)
+                .collect();
+            assert_eq!(selected, [web]);
         }
 
         #[test]
@@ -2803,8 +2790,6 @@ mod test_estate {
                 .map(|node| node.path.clone())
                 .collect();
             paths.sort();
-            let set = &world.resource::<SelectionSet>().selected_nodes;
-            assert_eq!(set.len(), paths.len());
             paths
         }
 
