@@ -84,7 +84,8 @@ impl TableRow {
 /// What a table is showing: column headers plus rows.
 #[derive(Clone, PartialEq, Default)]
 pub struct TableData {
-    /// Header labels; empty means a headerless table.
+    /// Header labels; empty means a headerless table. A header narrower than
+    /// the widest row is padded with blank headers.
     pub columns: Vec<String>,
     pub rows: Vec<TableRow>,
     /// Muted line shown instead of the grid while `rows` is empty.
@@ -245,8 +246,14 @@ pub fn drive_bind_table(
                     )],
                 ));
             } else {
-                for label in &data.columns {
-                    grid.spawn(header_cell(&theme, label));
+                // The grid places cells in order, so a header narrower than
+                // the widest row is padded out to the full width: one cell
+                // short and every body cell lands a column to the left.
+                if !data.columns.is_empty() {
+                    for index in 0..columns {
+                        let label = data.columns.get(index).map_or("", String::as_str);
+                        grid.spawn(header_cell(&theme, label));
+                    }
                 }
                 for row in &data.rows {
                     for index in 0..columns {
@@ -298,5 +305,75 @@ pub struct TablePlugin;
 impl Plugin for TablePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, drive_bind_table);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemePlugin;
+
+    /// The text of each cell in the grid, in the order the grid places them,
+    /// and whether it was drawn as a header.
+    fn cells(app: &mut App) -> Vec<(String, bool)> {
+        let world = app.world_mut();
+        let grid = world
+            .query_filtered::<&Children, With<TableGrid>>()
+            .single(world)
+            .unwrap()
+            .to_vec();
+        grid.into_iter()
+            .map(|cell| {
+                let header = world.get::<ThemedBorder>(cell).is_some();
+                let label = world.get::<Children>(cell).unwrap()[0];
+                (world.get::<Text>(label).unwrap().0.clone(), header)
+            })
+            .collect()
+    }
+
+    fn app_showing(data: TableData) -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, ThemePlugin, TablePlugin));
+        let theme = Theme::default();
+        app.world_mut()
+            .spawn((table(&theme, None), bind_table(move || data.clone())));
+        app.update();
+        app.update();
+        app
+    }
+
+    /// A row wider than the header widens the grid, and the header row has to
+    /// be widened with it: the grid fills cell by cell, so a header one cell
+    /// short pulls every body cell after it one column to the left.
+    #[test]
+    fn a_header_narrower_than_a_row_still_fills_its_row() {
+        let mut data = TableData::new(["Unit", "State"]);
+        data.push_row(TableRow::new(["sshd", "active", "restart"]));
+        data.push_row(TableRow::new(["nginx", "failed"]));
+        let mut app = app_showing(data);
+
+        let cells = cells(&mut app);
+        let header: Vec<_> = cells[..3].iter().map(|(_, header)| *header).collect();
+        assert_eq!(header, [true, true, true]);
+        let body: Vec<_> = cells[3..]
+            .iter()
+            .map(|(text, header)| {
+                assert!(!header, "{text:?} is drawn as a header");
+                text.as_str()
+            })
+            .collect();
+        assert_eq!(body, ["sshd", "active", "restart", "nginx", "failed", ""]);
+    }
+
+    #[test]
+    fn a_headerless_table_has_no_header_row() {
+        let mut app = app_showing(TableData::key_value([(
+            "Kernel".to_string(),
+            "6.12".to_string(),
+        )]));
+        assert_eq!(
+            cells(&mut app),
+            [("Kernel".to_string(), false), ("6.12".to_string(), false)]
+        );
     }
 }
