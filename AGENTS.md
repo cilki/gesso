@@ -60,7 +60,8 @@ depth.
   invisible stand-in (`EstateTerrain`) carrying its `NodeId`, so links to it
   still have an end.
 - The plugin draws its own links (`place_links`, `draw_links`) rather than
-  leaving them to `link::render_links`, from which they are hidden: as arrows
+  spawning `link::Link`s for `link::render_links`. An `EstateLink` is one
+  entity, which is also the link's label. Links are drawn as arrows
   from edge to edge, stopping at a terrain's rim, with a gap for the label on
   the longest stretch. A label that would cover another moves along its link,
   beside it, or to another stretch (`place_labels`). `estate_route` routes them: across and up and down
