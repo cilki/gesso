@@ -35,7 +35,7 @@
 //! plugin switches off.
 
 use crate::drag::{cursor_world_position, is_visible, node_at, select_only, update_node_drag};
-use crate::estate_layout::{Laid, Moved, Slot, arrange, glide_to_slots, terrain_levels};
+use crate::estate_layout::{Moved, Slot, arrange, glide_to_slots, terrain_levels};
 use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
@@ -624,35 +624,27 @@ pub fn sync_estate(
         }
     }
 
-    // Where every node goes, relative to everything else: where the layout
-    // puts it, moved by as much as the user moved everything it is inside
-    // (`laid`), and then by as much as they moved the node itself. An open
-    // composite is in the middle of the nodes inside it, which is where its
-    // stand-in will be kept.
-    let arranged = arrange(graph, &presence);
-    let laid: Vec<Option<Vec2>> = arranged
-        .iter()
-        .enumerate()
-        .map(|(index, at)| at.map(|at| at + moved.around(graph, index)))
-        .collect();
+    // Where everything on screen goes, relative to everything else. A node
+    // goes where the layout puts it, moved by as much as the user moved it
+    // and everything it is inside. An open composite, which the layout has
+    // no place for, is in the middle of the nodes inside it, which is where
+    // its stand-in will be kept.
+    let mut places = arrange(graph, &presence);
     let mut inside: Vec<(Vec2, usize)> = vec![(Vec2::ZERO, 0); graph.nodes.len()];
-    for (index, position) in laid.iter().enumerate() {
-        if let Some(position) = position {
-            let position = *position + moved.own(graph, index);
+    for (index, place) in places.iter_mut().enumerate() {
+        if let Some(place) = place {
+            *place += moved.offset(graph, index);
             for ancestor in graph.ancestors(index) {
-                inside[ancestor].0 += position;
+                inside[ancestor].0 += *place;
                 inside[ancestor].1 += 1;
             }
         }
     }
-    let arranged_at = |index: usize| match presence[index] {
-        Presence::Hidden => None,
-        Presence::Node => laid[index].map(|at| at + moved.own(graph, index)),
-        Presence::Terrain => {
-            let (sum, count) = inside[index];
-            (count > 0).then(|| sum / count as f32)
+    for (place, (sum, count)) in places.iter_mut().zip(inside) {
+        if count > 0 {
+            *place = Some(sum / count as f32);
         }
-    };
+    }
 
     // The arrangement says nothing about where in the world it is, so it is
     // put where it disturbs the least. What was just opened or closed is what
@@ -662,7 +654,7 @@ pub fn sync_estate(
     let mut turned = (Vec2::ZERO, 0);
     let mut stayed = (Vec2::ZERO, 0);
     for (index, node) in graph.nodes.iter().enumerate() {
-        let Some(to) = arranged_at(index) else {
+        let Some(to) = places[index] else {
             continue;
         };
         let (as_node, as_terrain) = (
@@ -685,7 +677,7 @@ pub fn sync_estate(
     };
 
     for (index, node) in graph.nodes.iter().enumerate() {
-        let Some(place) = arranged_at(index) else {
+        let Some(place) = places[index] else {
             continue;
         };
         let place = Slot(origin + place);
@@ -694,9 +686,8 @@ pub fn sync_estate(
         match presence[index] {
             Presence::Hidden => {}
             Presence::Node => {
-                let laid = Laid(laid[index].map_or(place.0, |at| origin + at));
                 if let Some(&entity) = kept_nodes.get(path) {
-                    commands.entity(entity).insert((laid, place));
+                    commands.entity(entity).insert(place);
                     continue;
                 }
                 // It comes into view where it was, if it was there in some
@@ -726,7 +717,6 @@ pub fn sync_estate(
                         },
                         NodeIdentity(node.name.clone()),
                         terrain_member(graph, index),
-                        laid,
                         place,
                     ),
                 );
@@ -2536,6 +2526,11 @@ mod test_estate {
             drag(&mut app, "web", MOVE);
             assert_eq!(where_node(&mut app, "web"), put);
             assert_eq!(app.world().resource::<Moved>().0["web"], MOVE);
+
+            // Picked up again, it has been moved by both.
+            drag(&mut app, "web", MOVE);
+            assert_eq!(where_node(&mut app, "web"), put + MOVE);
+            assert_eq!(app.world().resource::<Moved>().0["web"], 2.0 * MOVE);
         }
 
         #[test]

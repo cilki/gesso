@@ -81,12 +81,6 @@ const GLIDE_MIN_SPEED: f32 = 120.0;
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct Slot(pub Vec2);
 
-/// Where the layout put a node before the user's own move of it: its [`Slot`]
-/// less its entry in [`Moved`]. What the user moves it by is measured from
-/// here.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
-pub struct Laid(pub Vec2);
-
 /// How far the user has moved each node from where the layout put it, by
 /// path. A move is relative to the node's place in the layout, which is
 /// itself moved by whatever the node is inside, so what was moved inside a
@@ -99,21 +93,15 @@ pub struct Laid(pub Vec2);
 pub struct Moved(pub HashMap<String, Vec2>);
 
 impl Moved {
-    /// How far the user moved the node at `index` itself.
-    pub fn own(&self, graph: &Graph, index: usize) -> Vec2 {
-        self.0
-            .get(&graph.nodes[index].path)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// How far the user moved everything the node at `index` is inside, which
-    /// takes the node along.
-    pub fn around(&self, graph: &Graph, index: usize) -> Vec2 {
+    /// How far the node at `index` is from where the layout puts it: as far
+    /// as the user moved everything it is inside, which takes the node along,
+    /// and then the node itself.
+    pub fn offset(&self, graph: &Graph, index: usize) -> Vec2 {
         graph
             .ancestors(index)
             .into_iter()
-            .map(|ancestor| self.own(graph, ancestor))
+            .chain([index])
+            .filter_map(|node| self.0.get(&graph.nodes[node].path))
             .sum()
     }
 
@@ -575,26 +563,27 @@ pub fn arrange(graph: &Graph, presence: &[Presence]) -> Vec<Option<Vec2>> {
 /// Take every estate node a step toward its [`Slot`], and no further once it
 /// is there.
 ///
-/// A node being dragged takes its slot with it instead, and how far it has
-/// been moved is kept in [`Moved`]. A node that is only pressed, which may yet
-/// be a click, carries on to its slot: clicking one that is still on its way
-/// there would otherwise leave it wherever it had got to, for good.
+/// A node being dragged takes its slot with it instead, and its entry in
+/// [`Moved`] grows by as far as the slot went. A node that is only pressed,
+/// which may yet be a click, carries on to its slot: clicking one that is
+/// still on its way there would otherwise leave it wherever it had got to,
+/// for good.
 pub fn glide_to_slots(
     time: Res<Time>,
     mut moved: ResMut<Moved>,
-    mut nodes: Query<(&EstateNode, &Laid, &mut Slot, &mut Transform, Option<&Dragging>)>,
+    mut nodes: Query<(&EstateNode, &mut Slot, &mut Transform, Option<&Dragging>)>,
 ) {
     // A long frame (a stall, a breakpoint) is treated as a normal one, so
     // nothing takes a leap.
     let dt = time.delta_secs().min(1.0 / 30.0);
     let closing = 1.0 - (-GLIDE_RATE * dt).exp();
 
-    for (node, laid, mut slot, mut transform, dragging) in &mut nodes {
+    for (node, mut slot, mut transform, dragging) in &mut nodes {
         let position = transform.translation.truncate();
         if dragging.is_some_and(|dragging| dragging.moved) {
             if slot.0 != position {
+                *moved.0.entry(node.path.clone()).or_default() += position - slot.0;
                 slot.0 = position;
-                moved.0.insert(node.path.clone(), position - laid.0);
             }
             continue;
         }
