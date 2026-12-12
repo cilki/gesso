@@ -38,7 +38,7 @@ use crate::drag::{cursor_world_position, is_visible, node_at, select_only, updat
 use crate::estate_layout::{Laid, Moved, Slot, arrange, glide_to_slots, terrain_levels};
 use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
-use crate::input::{CAMERA_ZOOM_RANGE, PanningState, ZoomLevel, handle_camera, handle_zoom};
+use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
 use crate::layout::LayoutConfig;
 use crate::link::Link;
 use crate::model::generic::DEFAULT_ICON;
@@ -1164,10 +1164,7 @@ pub fn place_links(
     regions: Query<&TerrainRegion>,
     view: Query<&Projection, With<WorldView>>,
 ) {
-    let scale = match view.single() {
-        Ok(Projection::Orthographic(ortho)) => ortho.scale,
-        _ => 1.0,
-    };
+    let scale = view_scale(&view);
 
     // Everything on screen, as an end and as something to go around.
     let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
@@ -1300,10 +1297,7 @@ pub fn draw_links(
     routes: Res<LinkRoutes>,
     view: Query<&Projection, With<WorldView>>,
 ) {
-    let scale = match view.single() {
-        Ok(Projection::Orthographic(ortho)) => ortho.scale.max(1.0),
-        _ => 1.0,
-    };
+    let scale = view_scale(&view).max(1.0);
     // Every label is left clear, so one sitting in its link's gap isn't
     // crossed out by a link in the next lane, or by one passing across it.
     let labels: Vec<Rect> = routes.0.iter().filter_map(|route| route.label).collect();
@@ -1365,19 +1359,20 @@ pub fn open_on_scroll(
     ui_pointer: Res<UiPointerState>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
-    zoom: Res<ZoomLevel>,
     graph: Res<EstateGraph>,
     mut opened: ResMut<Opened>,
     mut flight: ResMut<CameraFlight>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     view: Query<&Transform, With<WorldView>>,
+    zoom: Query<&Projection, With<WorldView>>,
     nodes: Composites,
     terrains: Query<(&EstateTerrain, &Transform)>,
     mut zoom_before: Local<Option<f32>>,
 ) {
     let scrolled: f32 = wheel.read().map(|event| event.y).sum();
-    let before = zoom_before.replace(zoom.0).unwrap_or(zoom.0);
+    let zoom = view_scale(&zoom);
+    let before = zoom_before.replace(zoom).unwrap_or(zoom);
 
     if scrolled == 0.0
         || ui_pointer.over_ui_blocking
@@ -1554,7 +1549,6 @@ pub fn fly_camera(
     time: Res<Time>,
     panning: Res<PanningState>,
     mut flight: ResMut<CameraFlight>,
-    mut zoom: ResMut<ZoomLevel>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<WorldView>>,
 ) {
     let Some((target_center, target_scale)) = flight.target else {
@@ -1582,10 +1576,9 @@ pub fn fly_camera(
     let center = start_center.lerp(target_center, eased);
     transform.translation.x = center.x;
     transform.translation.y = center.y;
-    // Scrolling during the flight is overridden rather than fought: the zoom
-    // level is rewritten along with the projection every frame.
+    // Scrolling during the flight is overridden rather than fought: the
+    // projection's scale is rewritten every frame.
     ortho.scale = start_scale + (target_scale - start_scale) * eased;
-    zoom.0 = ortho.scale;
 
     if progress >= 1.0 {
         flight.target = None;
@@ -2140,7 +2133,6 @@ mod test_estate {
                 .init_resource::<UiPointerState>()
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<ZoomLevel>()
                 .init_resource::<PanningState>()
                 .init_resource::<TerrainLevels>()
                 .init_resource::<ActiveNodePanel>()
@@ -2229,6 +2221,26 @@ mod test_estate {
             let graph = app.world().resource::<EstateGraph>().0.clone();
             assert!(app.world_mut().resource_mut::<Opened>().open(&graph, path));
             app.update();
+        }
+
+        /// Give the app the world view's camera, over `at` and zoomed to
+        /// `scale`, and the wheel that zooms it.
+        fn view(app: &mut App, at: Vec2, scale: f32) {
+            app.add_systems(Update, handle_zoom);
+            app.world_mut().spawn((
+                WorldView,
+                Transform::from_translation(at.extend(0.0)),
+                Projection::Orthographic(OrthographicProjection {
+                    scale,
+                    ..OrthographicProjection::default_2d()
+                }),
+            ));
+        }
+
+        fn zoom(app: &mut App) -> f32 {
+            app.world_mut()
+                .run_system_once(|view: Query<&Projection, With<WorldView>>| view_scale(&view))
+                .unwrap()
         }
 
         fn scroll(app: &mut App, y: f32) {
@@ -2729,16 +2741,15 @@ mod test_estate {
         fn scrolling_past_the_closest_zoom_opens_what_is_in_view() {
             let mut app = app(SHOP);
             let shop_at = where_node(&mut app, "shop");
-            app.world_mut()
-                .spawn((WorldView, Transform::from_translation(shop_at.extend(0.0))));
+            view(&mut app, shop_at, 0.75);
 
-            // Not yet as close as zoom goes: scrolling in is only zooming.
+            // Not yet as close as zoom goes: scrolling in is only zooming,
+            // even when that takes the zoom to its limit.
             scroll(&mut app, 1.0);
+            assert_eq!(zoom(&mut app), CAMERA_ZOOM_RANGE.start);
             assert!(app.world().resource::<Opened>().paths().is_empty());
 
-            // The zoom reaches its limit, and the next scroll pushes past it.
-            app.world_mut().resource_mut::<ZoomLevel>().0 = CAMERA_ZOOM_RANGE.start;
-            app.update();
+            // The next scroll pushes past it.
             scroll(&mut app, 1.0);
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
             assert!(app.world().resource::<CameraFlight>().is_active());
@@ -2750,8 +2761,11 @@ mod test_estate {
             open(&mut app, "web");
             open(&mut app, "shop");
 
-            app.world_mut().resource_mut::<ZoomLevel>().0 = CAMERA_ZOOM_RANGE.end;
-            app.update();
+            view(&mut app, Vec2::ZERO, 1.75);
+            scroll(&mut app, -1.0);
+            assert_eq!(zoom(&mut app), CAMERA_ZOOM_RANGE.end);
+            assert_eq!(app.world().resource::<Opened>().paths(), ["web", "shop"]);
+
             scroll(&mut app, -1.0);
             assert_eq!(app.world().resource::<Opened>().paths(), ["web"]);
         }

@@ -13,8 +13,10 @@
 //! so every kind of node is covered by one host.
 
 use crate::drag::is_visible;
-use crate::input::ZoomLevel;
-use crate::node::{NodeHitbox, NodeId, NodeIdentity, PanelIcon, PanelPinned, Selected, SubNode};
+use crate::input::view_scale;
+use crate::node::{
+    NodeHitbox, NodeId, NodeIdentity, PanelIcon, PanelPinned, Selected, SubNode, WorldView,
+};
 use crate::ui::Activate;
 use crate::ui::anchored::{ClearsTarget, WorldAnchored, anchored_card, card_icon};
 use crate::ui::gating::{BlocksWorldInput, ModalRoot, UiPointerState};
@@ -80,8 +82,8 @@ impl Default for PanelsVisible {
 }
 
 /// The verbosity every collapsed panel is currently built at, derived from
-/// [`ZoomLevel`]. Held as a resource so panels rebuild once per band change
-/// rather than once per frame of a scroll.
+/// the world view's zoom. Held as a resource so panels rebuild once per band
+/// change rather than once per frame of a scroll.
 #[derive(Resource, Default)]
 pub struct PanelVerbosity(pub Verbosity);
 
@@ -169,8 +171,11 @@ pub fn toggle_panels(
 }
 
 /// Track the camera's zoom band.
-pub fn update_panel_verbosity(zoom: Res<ZoomLevel>, mut verbosity: ResMut<PanelVerbosity>) {
-    let want = verbosity_for_zoom(zoom.0);
+pub fn update_panel_verbosity(
+    view: Query<&Projection, With<WorldView>>,
+    mut verbosity: ResMut<PanelVerbosity>,
+) {
+    let want = verbosity_for_zoom(view_scale(&view));
     if verbosity.0 != want {
         verbosity.0 = want;
     }

@@ -16,7 +16,6 @@ use gesso::estate::{EstateExtent, EstateGraph, EstateNode, EstatePlugin, Opened}
 use gesso::estate_layout::Slot;
 use gesso::find::FindPlugin;
 use gesso::graph::Graph;
-use gesso::input::ZoomLevel;
 use gesso::minimap::MinimapPlugin;
 use gesso::node::{NeedsScaling, WorldView};
 use gesso::ui::theme::{Role, Theme};
@@ -457,7 +456,6 @@ fn capture(
     mut commands: Commands,
     time: Res<Time<Real>>,
     mut capture: ResMut<Capture>,
-    mut zoom: ResMut<ZoomLevel>,
     mut exit: MessageWriter<AppExit>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<WorldView>>,
@@ -500,7 +498,6 @@ fn capture(
                 if let Projection::Orthographic(ortho) = projection.as_mut() {
                     ortho.scale = scale;
                 }
-                zoom.0 = scale;
             }
             capture.stage = Stage::Framed { at: now };
         }

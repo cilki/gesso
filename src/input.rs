@@ -14,13 +14,13 @@ use bevy::{
 };
 use std::ops::Range;
 
-/// Current zoom level for the camera.
-#[derive(Resource, Deref, DerefMut)]
-pub struct ZoomLevel(pub f32);
-
-impl Default for ZoomLevel {
-    fn default() -> Self {
-        Self(1.0)
+/// How far the world view is zoomed: the scale of its camera's orthographic
+/// projection, which is how many world units a screen pixel shows. It grows as
+/// the camera pulls out, and is 1 while there is no camera to ask.
+pub fn view_scale(view: &Query<&Projection, With<WorldView>>) -> f32 {
+    match view.single() {
+        Ok(Projection::Orthographic(ortho)) => ortho.scale,
+        _ => 1.0,
     }
 }
 
@@ -71,8 +71,7 @@ pub fn handle_touch_camera(
 pub fn handle_touch_zoom(
     ui_pointer: Res<UiPointerState>,
     mut touches: MessageReader<TouchInput>,
-    mut zoom_level: ResMut<ZoomLevel>,
-    mut camera_query: Query<&mut Projection, With<Camera2d>>,
+    mut camera_query: Query<&mut Projection, With<WorldView>>,
     mut touch_positions: Local<std::collections::HashMap<u64, Vec2>>,
     mut last_distance: Local<Option<f32>>,
 ) {
@@ -104,20 +103,13 @@ pub fn handle_touch_zoom(
         let positions: Vec<Vec2> = touch_positions.values().copied().collect();
         let current_distance = positions[0].distance(positions[1]);
 
-        if let Some(prev_distance) = *last_distance {
-            // Calculate zoom factor based on distance change
-            let distance_ratio = current_distance / prev_distance;
-            let zoom_factor = 1.0 / distance_ratio;
-            let new_zoom =
-                (zoom_level.0 * zoom_factor).clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
-
-            if let Ok(mut projection) = camera_query.single_mut() {
-                if let Projection::Orthographic(ortho) = projection.as_mut() {
-                    ortho.scale = new_zoom;
-                }
-            }
-
-            **zoom_level = new_zoom;
+        if let Some(prev_distance) = *last_distance
+            && let Ok(mut projection) = camera_query.single_mut()
+            && let Projection::Orthographic(ortho) = projection.as_mut()
+        {
+            // Fingers moving apart close in on the view by as much.
+            ortho.scale = (ortho.scale * prev_distance / current_distance)
+                .clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
         }
 
         *last_distance = Some(current_distance);
@@ -139,8 +131,7 @@ pub const CAMERA_ZOOM_RANGE: Range<f32> = 0.5..2.0;
 pub fn handle_zoom(
     ui_pointer: Res<UiPointerState>,
     mut mouse_wheel_input: MessageReader<MouseWheel>,
-    mut zoom_level: ResMut<ZoomLevel>,
-    mut camera_query: Query<(&mut Projection, &Transform), With<Camera2d>>,
+    mut camera_query: Query<&mut Projection, With<WorldView>>,
 ) {
     // Native UI captured the pointer (e.g. hovering the minimap or a panel) —
     // don't zoom. Previews use `Pickable::IGNORE`, so zooming over them is allowed.
@@ -154,19 +145,13 @@ pub fn handle_zoom(
         zoom_delta -= mouse_wheel_event.y * CAMERA_MOUSE_WHEEL_ZOOM_SPEED;
     }
 
-    if zoom_delta != 0.0 {
-        let new_zoom =
-            (zoom_level.0 + zoom_delta).clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
-
-        // Update camera's orthographic projection scale
-        // Since we're not adjusting camera position, this naturally zooms toward the center
-        if let Ok((mut projection, _transform)) = camera_query.single_mut()
-            && let Projection::Orthographic(ortho) = projection.as_mut()
-        {
-            ortho.scale = new_zoom;
-        }
-
-        **zoom_level = new_zoom;
+    // The camera stays where it is, so this zooms toward the center.
+    if zoom_delta != 0.0
+        && let Ok(mut projection) = camera_query.single_mut()
+        && let Projection::Orthographic(ortho) = projection.as_mut()
+    {
+        ortho.scale =
+            (ortho.scale + zoom_delta).clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
     }
 }
 
