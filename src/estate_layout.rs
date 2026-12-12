@@ -39,6 +39,7 @@ use crate::drag::Dragging;
 use crate::estate::{EstateNode, Presence};
 use crate::graph::Graph;
 use crate::terrain::{BASE_PADDING, LEVEL_PADDING, RIM, enclosing_rim};
+use bevy::math::FloatOrd;
 use bevy::platform::collections::HashMap as FastMap;
 use bevy::prelude::*;
 use std::collections::HashMap;
@@ -191,11 +192,6 @@ impl Lattice {
     }
 }
 
-/// How good a place for a rectangle is, the lower the better: what its links
-/// cost there, how big the whole becomes, how far up and to the left it grows
-/// it, and then the row and the column.
-type Rank = (i32, f32, i32, i32, i32);
-
 /// Put rectangles of `sizes` (in lattice steps) on the lattice without
 /// overlapping, keeping the ones `links` join close together. Returns the top
 /// left corner of each.
@@ -272,44 +268,24 @@ pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, 
         }
         let (left, top, right, bottom) = lattice.extent();
 
-        let mut best: Option<(Rank, Span)> = None;
-        for y in (top - h)..=bottom {
-            for x in (left - w)..=right {
-                let span = Span { x, y, w, h };
-                if !lattice.free(unit, &span) {
-                    continue;
-                }
-                let width = (right.max(x + w) - left.min(x)) as f32;
-                let height = (bottom.max(y + h) - top.min(y)) as f32;
-                let key = (
-                    cost(&lattice, unit, &span, None),
-                    width.max(height * ASPECT),
-                    (left - x).max(0) + (top - y).max(0),
-                    y,
-                    x,
-                );
-                let better = best.as_ref().is_none_or(|(best, _)| {
-                    key.0
-                        .cmp(&best.0)
-                        .then(key.1.total_cmp(&best.1))
-                        .then((key.2, key.3, key.4).cmp(&(best.2, best.3, best.4)))
-                        .is_lt()
-                });
-                if better {
-                    best = Some((key, span));
-                }
-            }
-        }
-        // Beyond the far corner of everything there is always room.
-        let span = best.map_or(
-            Span {
-                x: right,
-                y: top,
-                w,
-                h,
-            },
-            |(_, span)| span,
-        );
+        // The best of the free places, the lower the better: what its links
+        // cost there, how big the whole becomes, how far up and to the left
+        // it grows it, and then the row and the column.
+        let span = ((top - h)..=bottom)
+            .flat_map(|y| ((left - w)..=right).map(move |x| Span { x, y, w, h }))
+            .filter(|span| lattice.free(unit, span))
+            .min_by_key(|span| {
+                let width = (right.max(span.x + w) - left.min(span.x)) as f32;
+                let height = (bottom.max(span.y + h) - top.min(span.y)) as f32;
+                (
+                    cost(&lattice, unit, span, None),
+                    FloatOrd(width.max(height * ASPECT)),
+                    (left - span.x).max(0) + (top - span.y).max(0),
+                    span.y,
+                    span.x,
+                )
+            })
+            .expect("beyond the far corner of everything there is always room");
         lattice.put(unit, span);
     }
 
@@ -521,20 +497,11 @@ impl Arranging<'_> {
 pub fn arrange(graph: &Graph, presence: &[Presence]) -> Vec<Option<Vec2>> {
     let mut links: HashMap<Option<usize>, Vec<(usize, usize)>> = HashMap::new();
     for link in &graph.links {
-        // Up from both ends until they are inside the same thing. Links join
-        // nodes of one depth, so both get there together.
-        let (mut from, mut to) = (link.from, link.to);
-        let siblings = loop {
-            let (above_from, above_to) = (graph.nodes[from].parent, graph.nodes[to].parent);
-            if above_from == above_to {
-                break from != to;
-            }
-            match (above_from, above_to) {
-                (Some(above_from), Some(above_to)) => (from, to) = (above_from, above_to),
-                _ => break false,
-            }
-        };
-        if siblings {
+        // Down toward both ends from the outermost thing each is inside, to
+        // the first two that differ: those are inside the same thing.
+        let down = |end: usize| graph.ancestors(end).into_iter().chain([end]);
+        let siblings = down(link.from).zip(down(link.to)).find(|(a, b)| a != b);
+        if let Some((from, to)) = siblings {
             links
                 .entry(graph.nodes[from].parent)
                 .or_default()

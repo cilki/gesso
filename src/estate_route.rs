@@ -17,8 +17,9 @@
 //! Routes that come out on the same line are then moved apart, a lane each
 //! ([`LANE`]), so that two links never hide each other.
 
+use bevy::math::FloatOrd;
 use bevy::prelude::*;
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 /// How far from an obstacle the grid lines run, on each side.
@@ -131,28 +132,6 @@ fn reverse(heading: Heading) -> Heading {
     heading ^ 1
 }
 
-/// A cost on the heap, cheapest first, ties broken by state so the search
-/// always goes the same way.
-#[derive(PartialEq)]
-struct Visit(f32, usize);
-
-impl Eq for Visit {}
-
-impl Ord for Visit {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .0
-            .total_cmp(&self.0)
-            .then_with(|| other.1.cmp(&self.1))
-    }
-}
-
-impl PartialOrd for Visit {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Sorted, with values closer than a hundredth of a unit taken as one.
 fn lines(mut values: Vec<f32>) -> Vec<f32> {
     values.sort_by(f32::total_cmp);
@@ -242,6 +221,8 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     let mut cost = vec![f32::INFINITY; nx * ny * 4];
     let mut came_from = vec![usize::MAX; nx * ny * 4];
     let mut closed = vec![false; nx * ny * 4];
+    // Costs, cheapest first, ties broken by state so the search always goes
+    // the same way.
     let mut heap = BinaryHeap::new();
     // A route starts at a port, heading out of its side, and nothing comes
     // before it.
@@ -256,7 +237,7 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
         .collect();
     for &start in &starts {
         cost[start] = 0.0;
-        heap.push(Visit(0.0, start));
+        heap.push(Reverse((FloatOrd(0.0), start)));
     }
     // And arrives straight into the side it ends on.
     let arrivals: Vec<usize> = request
@@ -281,7 +262,7 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     };
 
     let mut arrived = None;
-    while let Some(Visit(_, current)) = heap.pop() {
+    while let Some(Reverse((_, current))) = heap.pop() {
         let so_far = cost[current];
         if closed[current] {
             continue;
@@ -312,7 +293,7 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
             if total < cost[next] {
                 cost[next] = total;
                 came_from[next] = current;
-                heap.push(Visit(total + ahead(b), next));
+                heap.push(Reverse((FloatOrd(total + ahead(b)), next)));
             }
         }
     }
@@ -415,11 +396,7 @@ fn spread(routes: &mut [Option<Vec<Vec2>>]) {
             });
         }
     }
-    runs.sort_by(|a, b| {
-        (a.across, a.at, a.lo, a.route)
-            .partial_cmp(&(b.across, b.at, b.lo, b.route))
-            .unwrap_or(Ordering::Equal)
-    });
+    runs.sort_by_key(|run| (run.across, FloatOrd(run.at), FloatOrd(run.lo), run.route));
 
     let mut shifts = Vec::new();
     let mut first = 0;
