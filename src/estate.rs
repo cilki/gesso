@@ -40,7 +40,6 @@ use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
 use crate::layout::LayoutConfig;
-use crate::link::Link;
 use crate::model::generic::DEFAULT_ICON;
 use crate::node::{
     NodeHitbox, NodeId, NodeIdentity, Selected, WorldView, scale_node_svgs, spawn_node,
@@ -290,17 +289,16 @@ pub struct EstateTerrain {
     pub path: String,
 }
 
-/// Marks a link drawn from the graph.
+/// A link drawn from the graph. The entity is the link's label, a [`Text2d`]
+/// that [`place_links`] puts along the link; the line itself is drawn from
+/// [`LinkRoutes`].
 #[derive(Component)]
-pub struct EstateLink;
-
-/// The label along a link.
-#[derive(Component)]
-pub struct EstateLinkLabel {
-    from: NodeId,
-    to: NodeId,
+pub struct EstateLink {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub color: Color,
     /// How many characters the label is, which is how much of the link it
-    /// covers.
+    /// covers: none for a link without one.
     chars: usize,
 }
 
@@ -520,7 +518,7 @@ pub fn sync_estate(
     mut moved: ResMut<Moved>,
     nodes: Query<(Entity, &EstateNode, &Transform)>,
     terrains: Query<(Entity, &EstateTerrain, &Transform)>,
-    links: Query<Entity, Or<(With<EstateLink>, With<EstateLinkLabel>)>>,
+    links: Query<Entity, With<EstateLink>>,
     mut pending: Local<Option<bool>>,
     mut generation: Local<u64>,
 ) {
@@ -566,35 +564,20 @@ pub fn sync_estate(
             commands.entity(entity).despawn();
         }
         for link in &graph.links {
-            let (from, to) = (
-                node_id(&graph.nodes[link.from].path),
-                node_id(&graph.nodes[link.to].path),
-            );
             commands.spawn((
-                EstateLink,
-                Link {
-                    from,
-                    to,
+                EstateLink {
+                    from: node_id(&graph.nodes[link.from].path),
+                    to: node_id(&graph.nodes[link.to].path),
                     color: LINK_COLOR,
+                    chars: link.label.chars().count(),
                 },
-                // Kept from the stock link renderer, which draws center to
-                // center; `draw_links` draws these.
+                Text2d::new(link.label.clone()),
+                TextFont::from_font_size(LINK_LABEL_SIZE),
+                TextColor(LINK_LABEL_COLOR),
+                Transform::from_xyz(0.0, 0.0, -0.5),
+                // Until `place_links` finds both of its ends on screen.
                 Visibility::Hidden,
             ));
-            if !link.label.is_empty() {
-                commands.spawn((
-                    EstateLinkLabel {
-                        from,
-                        to,
-                        chars: link.label.chars().count(),
-                    },
-                    Text2d::new(link.label.clone()),
-                    TextFont::from_font_size(LINK_LABEL_SIZE),
-                    TextColor(LINK_LABEL_COLOR),
-                    Transform::from_xyz(0.0, 0.0, -0.5),
-                    Visibility::Hidden,
-                ));
-            }
         }
     }
 
@@ -1154,9 +1137,8 @@ fn is_inside(path: &str, outer: &str) -> bool {
 pub fn place_links(
     mut drawn: ResMut<LinkRoutes>,
     mut cache: Local<RouteCache>,
-    links: Query<&Link, With<EstateLink>>,
-    mut labels: Query<
-        (&EstateLinkLabel, &mut Transform, &mut Visibility),
+    mut links: Query<
+        (Entity, &EstateLink, &mut Transform, &mut Visibility),
         (Without<EstateNode>, Without<EstateTerrain>),
     >,
     nodes: Query<(&NodeId, &EstateNode, &Transform, &NodeHitbox)>,
@@ -1190,14 +1172,9 @@ pub fn place_links(
         obstacles.push((end.routed(false).bounds, *id, terrain.path.as_str(), true));
     }
 
-    let labelled: HashMap<(NodeId, NodeId), usize> = labels
-        .iter()
-        .map(|(label, _, _)| ((label.from, label.to), label.chars))
-        .collect();
-
     let mut shown = Vec::new();
     let mut requests = Vec::new();
-    for link in &links {
+    for (entity, link, ..) in &links {
         let (Some(&(from, from_path)), Some(&(to, to_path))) =
             (ends.get(&link.from), ends.get(&link.to))
         else {
@@ -1215,7 +1192,7 @@ pub fn place_links(
             })
             .map(|(index, _)| index)
             .collect();
-        shown.push((link, from, to));
+        shown.push((entity, link, from, to));
         requests.push(Request {
             from: from.routed(true),
             to: to.routed(false),
@@ -1235,7 +1212,7 @@ pub fn place_links(
     }
 
     let mut routes = Vec::new();
-    for ((link, from, to), routed) in shown.into_iter().zip(&cache.routes) {
+    for ((entity, link, from, to), routed) in shown.into_iter().zip(&cache.routes) {
         // With no way around, straight across as the crow flies.
         let points = match routed {
             Some(points) => points.clone(),
@@ -1244,8 +1221,7 @@ pub fn place_links(
                 None => continue,
             },
         };
-        let chars = labelled.get(&(link.from, link.to)).copied().unwrap_or(0);
-        routes.push((link, points, chars));
+        routes.push((entity, link, points));
     }
     // On the link, its box leaves a gap in it; beside it, the box is clear of
     // it. Either way it is kept off the nodes and the other labels where
@@ -1253,25 +1229,25 @@ pub fn place_links(
     let placed = place_labels(
         &routes
             .iter()
-            .map(|(_, points, chars)| (points.as_slice(), *chars))
+            .map(|(_, link, points)| (points.as_slice(), link.chars))
             .collect::<Vec<_>>(),
         &nodes,
         scale,
     );
 
     drawn.0.clear();
-    let mut middles: HashMap<(NodeId, NodeId), Vec2> = HashMap::new();
-    for ((link, points, chars), label_at) in routes.into_iter().zip(placed) {
+    let mut middles: HashMap<Entity, Vec2> = HashMap::new();
+    for ((entity, link, points), label_at) in routes.into_iter().zip(placed) {
         drawn.0.push(LinkRoute {
             points,
             color: link.color,
-            label: label_box(label_at, chars, scale),
+            label: label_box(label_at, link.chars, scale),
         });
-        middles.insert((link.from, link.to), label_at);
+        middles.insert(entity, label_at);
     }
 
-    for (label, mut transform, mut visibility) in &mut labels {
-        let wanted = match middles.get(&(label.from, label.to)) {
+    for (entity, _, mut transform, mut visibility) in &mut links {
+        let wanted = match middles.get(&entity) {
             Some(middle) => {
                 transform.translation.x = middle.x;
                 transform.translation.y = middle.y;
@@ -2280,7 +2256,6 @@ mod test_estate {
 
             // Every link is there from the start, whether or not its ends are.
             assert_eq!(world.query::<&EstateLink>().iter(world).count(), 3);
-            assert_eq!(world.query::<&EstateLinkLabel>().iter(world).count(), 2);
             assert!(
                 world
                     .resource::<ActiveNodePanel>()
@@ -2397,6 +2372,50 @@ mod test_estate {
                 }),
                 "{ends:?} around {web}"
             );
+        }
+
+        #[test]
+        fn two_links_between_the_same_pair_each_have_their_label() {
+            let mut app = app(r#"Estate([
+                Host(id: "web"),
+                Bucket(id: "assets"),
+                Link(from: "web", to: "assets", label: "reads"),
+                Link(from: "web", to: "assets", label: "writes to"),
+            ])"#);
+            app.update();
+
+            let boxes: Vec<Rect> = app
+                .world()
+                .resource::<LinkRoutes>()
+                .0
+                .iter()
+                .filter_map(|route| route.label)
+                .collect();
+            assert_eq!(boxes.len(), 2);
+            assert!(!boxes[0].overlaps(&boxes[1]), "{boxes:?}");
+
+            // Each label is shown in the middle of a box of its own size,
+            // not both in the one box.
+            let world = app.world_mut();
+            for label in ["reads", "writes to"] {
+                let (at, visibility) = world
+                    .query::<(&Text2d, &Transform, &Visibility)>()
+                    .iter(world)
+                    .find(|(text, ..)| text.0 == label)
+                    .map(|(_, transform, visibility)| {
+                        (transform.translation.truncate(), *visibility)
+                    })
+                    .unwrap();
+                assert_eq!(visibility, Visibility::Inherited, "{label}");
+                let size = label_size(label.chars().count(), 1.0);
+                assert!(
+                    boxes.iter().any(|rect| {
+                        rect.min.midpoint(rect.max).distance(at) < 1e-3
+                            && (rect.max - rect.min).distance(size) < 1e-3
+                    }),
+                    "{label} at {at} is in none of {boxes:?}"
+                );
+            }
         }
 
         #[test]
