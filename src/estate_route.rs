@@ -35,43 +35,6 @@ pub const BEND: f32 = 60.0;
 /// How far apart links sharing a line are drawn.
 pub const LANE: f32 = 10.0;
 
-/// An axis-aligned box.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rect {
-    pub min: Vec2,
-    pub max: Vec2,
-}
-
-impl Rect {
-    pub fn new(min: Vec2, max: Vec2) -> Self {
-        Self { min, max }
-    }
-
-    /// Whether the two share some of their inside. Touching edges don't.
-    pub fn overlaps(&self, other: &Rect) -> bool {
-        self.min.cmplt(other.max).all() && other.min.cmplt(self.max).all()
-    }
-
-    fn grow(self, by: f32) -> Self {
-        Self {
-            min: self.min - by,
-            max: self.max + by,
-        }
-    }
-
-    /// Whether the axis-aligned stretch from `a` to `b` passes through the
-    /// inside.
-    #[cfg(test)]
-    fn cuts(&self, a: Vec2, b: Vec2) -> bool {
-        let (lo, hi) = (a.min(b), a.max(b));
-        if lo.y == hi.y {
-            lo.y > self.min.y && lo.y < self.max.y && lo.x < self.max.x && hi.x > self.min.x
-        } else {
-            lo.x > self.min.x && lo.x < self.max.x && lo.y < self.max.y && hi.y > self.min.y
-        }
-    }
-}
-
 /// A side of an end, which a route leaves or arrives by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -152,7 +115,7 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     let mut blocks: Vec<Rect> = request
         .avoid
         .iter()
-        .map(|&index| obstacles[index].grow(CLEARANCE))
+        .map(|&index| obstacles[index].inflate(CLEARANCE))
         .collect();
     // Its own ends it may come right up to, but not cross.
     blocks.push(request.from.bounds);
@@ -460,8 +423,7 @@ mod test_estate_route {
 
     /// A node-sized end at `center`, with a port on every side.
     fn node(center: Vec2) -> End {
-        let half = Vec2::splat(50.0);
-        let bounds = Rect::new(center - half, center + half);
+        let bounds = Rect::from_center_half_size(center, Vec2::splat(50.0));
         let ports = [
             (Side::Left, Vec2::new(-58.0, 0.0)),
             (Side::Right, Vec2::new(58.0, 0.0)),
@@ -475,6 +437,12 @@ mod test_estate_route {
         })
         .collect();
         End { bounds, ports }
+    }
+
+    /// Whether the stretch from `a` to `b`, which runs across or up and down,
+    /// passes through the inside of `rect`.
+    fn cuts(rect: Rect, a: Vec2, b: Vec2) -> bool {
+        a.min(b).cmplt(rect.max).all() && a.max(b).cmpgt(rect.min).all()
     }
 
     fn straight(points: &[Vec2]) -> bool {
@@ -498,7 +466,7 @@ mod test_estate_route {
 
     #[test]
     fn a_route_goes_around_what_is_in_its_way() {
-        let wall = Rect::new(Vec2::new(100.0, -200.0), Vec2::new(200.0, 200.0));
+        let wall = Rect::from_corners(Vec2::new(100.0, -200.0), Vec2::new(200.0, 200.0));
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(300.0, 0.0)),
@@ -506,9 +474,9 @@ mod test_estate_route {
         };
         let points = route(&[wall], &request).unwrap();
         assert!(straight(&points), "{points:?}");
-        let grown = wall.grow(CLEARANCE);
+        let grown = wall.inflate(CLEARANCE);
         for pair in points.windows(2) {
-            assert!(!grown.cuts(pair[0], pair[1]), "{points:?}");
+            assert!(!cuts(grown, pair[0], pair[1]), "{points:?}");
         }
         // Over the top of it, into one end's top and out of the other's.
         assert_eq!(points.len(), 4, "{points:?}");
@@ -555,14 +523,14 @@ mod test_estate_route {
 
     #[test]
     fn there_is_no_route_out_of_a_box_that_is_shut() {
-        let around = Rect::new(Vec2::splat(-300.0), Vec2::splat(300.0));
-        let inside = Rect::new(Vec2::splat(-250.0), Vec2::splat(250.0));
+        let around = Rect::from_corners(Vec2::splat(-300.0), Vec2::splat(300.0));
+        let inside = Rect::from_corners(Vec2::splat(-250.0), Vec2::splat(250.0));
         // A wall all the way round, as four obstacles.
         let walls = [
-            Rect::new(around.min, Vec2::new(around.max.x, inside.min.y)),
-            Rect::new(Vec2::new(around.min.x, inside.max.y), around.max),
-            Rect::new(around.min, Vec2::new(inside.min.x, around.max.y)),
-            Rect::new(Vec2::new(inside.max.x, around.min.y), around.max),
+            Rect::from_corners(around.min, Vec2::new(around.max.x, inside.min.y)),
+            Rect::from_corners(Vec2::new(around.min.x, inside.max.y), around.max),
+            Rect::from_corners(around.min, Vec2::new(inside.min.x, around.max.y)),
+            Rect::from_corners(Vec2::new(inside.max.x, around.min.y), around.max),
         ];
         let request = Request {
             from: node(Vec2::ZERO),
@@ -590,8 +558,8 @@ mod test_estate_route {
     #[test]
     fn the_same_picture_gets_the_same_routes() {
         let obstacles = [
-            Rect::new(Vec2::new(100.0, -80.0), Vec2::new(200.0, 80.0)),
-            Rect::new(Vec2::new(250.0, 150.0), Vec2::new(350.0, 250.0)),
+            Rect::from_corners(Vec2::new(100.0, -80.0), Vec2::new(200.0, 80.0)),
+            Rect::from_corners(Vec2::new(250.0, 150.0), Vec2::new(350.0, 250.0)),
         ];
         let requests = [
             Request {

@@ -38,7 +38,7 @@
 use crate::drag::Dragging;
 use crate::estate::{EstateNode, Presence};
 use crate::graph::Graph;
-use crate::terrain::{BASE_PADDING, LEVEL_PADDING, RIM, enclosing_rim};
+use crate::terrain::{BASE_PADDING, LEVEL_PADDING, enclosing_rim, rim_bounds};
 use bevy::math::FloatOrd;
 use bevy::platform::collections::HashMap as FastMap;
 use bevy::prelude::*;
@@ -59,8 +59,8 @@ const STEP: f32 = CELL / CELL_STEPS as f32;
 /// The room left clear around a terrain, on each side.
 const TERRAIN_MARGIN: f32 = 20.0;
 
-/// The room left above a terrain for its name.
-const TERRAIN_LABEL_ROOM: f32 = 36.0;
+/// The room left above a terrain for its name, which links are kept out of.
+pub const TERRAIN_NAME_ROOM: f32 = 36.0;
 
 /// How much wider than tall a group of siblings is allowed to grow, which is
 /// roughly the shape of the window it is seen through.
@@ -479,13 +479,10 @@ impl Arranging<'_> {
             BASE_PADDING + self.levels.saturating_sub(node.depth + 1) as f32 * LEVEL_PADDING;
         let points: Vec<Vec2> = block.nodes.iter().map(|(_, position)| *position).collect();
         let (centroid, radii) = enclosing_rim(&points, padding);
-        for (bucket, radius) in radii.iter().enumerate() {
-            let angle = bucket as f32 / RIM as f32 * std::f32::consts::TAU;
-            let rim = centroid + Vec2::from_angle(angle) * *radius;
-            block.min = block.min.min(rim);
-            block.max = block.max.max(rim);
-        }
-        block.max.y += TERRAIN_LABEL_ROOM;
+        let rim = rim_bounds(centroid, &radii);
+        block.min = block.min.min(rim.min);
+        block.max = block.max.max(rim.max);
+        block.max.y += TERRAIN_NAME_ROOM;
         block.room = block.max - block.min + Vec2::splat(2.0 * TERRAIN_MARGIN);
         block
     }
@@ -772,13 +769,8 @@ mod test_estate_layout {
                 let padding =
                     BASE_PADDING + levels.saturating_sub(node.depth + 1) as f32 * LEVEL_PADDING;
                 let (centroid, radii) = enclosing_rim(&members, padding);
-                let (mut min, mut max) = (Vec2::MAX, Vec2::MIN);
-                for (bucket, radius) in radii.iter().enumerate() {
-                    let angle = bucket as f32 / RIM as f32 * std::f32::consts::TAU;
-                    let rim = centroid + Vec2::from_angle(angle) * *radius;
-                    (min, max) = (min.min(rim), max.max(rim));
-                }
-                terrains.push((index, min, max));
+                let rim = rim_bounds(centroid, &radii);
+                terrains.push((index, rim.min, rim.max));
             }
             assert!(!terrains.is_empty(), "{name} has nothing to open");
 

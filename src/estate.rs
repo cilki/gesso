@@ -35,8 +35,10 @@
 //! plugin switches off.
 
 use crate::drag::{cursor_world_position, is_visible, node_at, select_only, update_node_drag};
-use crate::estate_layout::{Moved, Slot, arrange, glide_to_slots, terrain_levels};
-use crate::estate_route::{End, Port, Rect, Request, Side, route_all};
+use crate::estate_layout::{
+    Moved, Slot, TERRAIN_NAME_ROOM, arrange, glide_to_slots, terrain_levels,
+};
+use crate::estate_route::{End, Port, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
 use crate::layout::LayoutConfig;
@@ -46,8 +48,8 @@ use crate::node::{
 };
 use crate::node_panel::ActiveNodePanel;
 use crate::terrain::{
-    RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
-    update_terrain_bounds,
+    TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
+    rim_bounds, update_terrain_bounds,
 };
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
 use crate::ui::gating::UiPointerState;
@@ -91,9 +93,6 @@ const LINK_NODE_GAP: f32 = 8.0;
 /// The card is sized in screen pixels, so this is about how far it reaches at
 /// the usual zoom.
 const CARD_ROOM: f32 = 40.0;
-
-/// The room above a terrain where its name is, which links are kept out of.
-const TERRAIN_NAME_ROOM: f32 = 36.0;
 
 /// How long the two strokes of a link's arrowhead are, and how far each is
 /// turned from the link, in radians.
@@ -354,27 +353,19 @@ pub fn fit_view(
     window: Vec2,
     scale_range: std::ops::Range<f32>,
 ) -> Option<(Vec2, f32)> {
-    let bounds =
-        boxes.reduce(|all, next| Rect::new(all.min.min(next.min), all.max.max(next.max)))?;
-    let size = bounds.max - bounds.min;
+    let bounds = boxes.reduce(|all, next| all.union(next))?;
+    let size = bounds.size();
     let scale = (size.x / window.x.max(1.0)).max(size.y / window.y.max(1.0));
     Some((
-        bounds.min.midpoint(bounds.max),
+        bounds.center(),
         scale.clamp(scale_range.start, scale_range.end),
     ))
 }
 
 /// The box around a terrain as it is drawn: its rim, and its name above it.
 fn terrain_box(region: &TerrainRegion) -> Rect {
-    let middle = region.centroid;
-    let (mut min, mut max) = (middle, middle);
-    for (i, &radius) in region.radii.iter().enumerate() {
-        let angle = i as f32 / RIM as f32 * std::f32::consts::TAU;
-        let rim = middle + Vec2::from_angle(angle) * radius;
-        min = min.min(rim);
-        max = max.max(rim);
-    }
-    Rect::new(min, max + Vec2::Y * TERRAIN_NAME_ROOM)
+    let rim = rim_bounds(region.centroid, &region.radii);
+    Rect::from_corners(rim.min, rim.max + Vec2::Y * TERRAIN_NAME_ROOM)
 }
 
 /// What the estate has on screen, for the view to be fitted to.
@@ -394,21 +385,14 @@ impl EstateExtent<'_, '_> {
     /// is nothing on screen.
     pub fn fit(&self, window: Vec2, scale_range: std::ops::Range<f32>) -> Option<(Vec2, f32)> {
         let nodes = self.nodes.iter().map(|transform| {
-            let at = transform.translation.truncate();
-            Rect::new(at - FIT_MARGIN, at + FIT_MARGIN)
+            Rect::from_center_half_size(transform.translation.truncate(), Vec2::splat(FIT_MARGIN))
         });
         let terrains = self
             .regions
             .iter()
             // A terrain with nothing on screen inside it isn't drawn.
             .filter(|(_, visibility)| **visibility != Visibility::Hidden)
-            .map(|(region, _)| {
-                let drawn = terrain_box(region);
-                Rect::new(
-                    drawn.min - FIT_TERRAIN_MARGIN,
-                    drawn.max + FIT_TERRAIN_MARGIN,
-                )
-            });
+            .map(|(region, _)| terrain_box(region).inflate(FIT_TERRAIN_MARGIN));
         fit_view(nodes.chain(terrains), window, scale_range)
     }
 }
@@ -852,7 +836,7 @@ impl LinkEnd<'_> {
             LinkEnd::Node { center, radius } => {
                 // `radius` already has the gap in it.
                 let icon = radius - LINK_NODE_GAP;
-                let bounds = Rect::new(
+                let bounds = Rect::from_corners(
                     center - Vec2::new(icon, icon + CARD_ROOM),
                     center + Vec2::splat(icon),
                 );
@@ -894,7 +878,7 @@ impl LinkEnd<'_> {
                 }
             }
             LinkEnd::Terrain { center, .. } => End {
-                bounds: Rect::new(center, center),
+                bounds: Rect::from_corners(center, center),
                 ports: [
                     (Side::Left, -Vec2::X),
                     (Side::Right, Vec2::X),
@@ -975,7 +959,7 @@ fn label_size(chars: usize, scale: f32) -> Vec2 {
 /// for a link without one.
 fn label_box(at: Vec2, chars: usize, scale: f32) -> Option<Rect> {
     let half = label_size(chars, scale) / 2.0;
-    (chars > 0).then(|| Rect::new(at - half, at + half))
+    (chars > 0).then(|| Rect::from_corners(at - half, at + half))
 }
 
 /// Where the stretch from `start` to `end` is inside `rect`, as fractions of
@@ -1098,7 +1082,7 @@ fn place_labels(links: &[(&[Vec2], usize)], nodes: &[Rect], scale: f32) -> Vec<V
             };
             let clear = |at: Vec2, of: &[Rect]| {
                 label_box(at, chars, scale)
-                    .is_none_or(|own| !of.iter().any(|other| other.overlaps(&own)))
+                    .is_none_or(|own| of.iter().all(|other| own.intersect(*other).is_empty()))
             };
             let at = if clear(first, &placed) {
                 first
@@ -1652,6 +1636,7 @@ mod test_estate {
     use super::*;
     use crate::drag::Dragging;
     use crate::model::Estate;
+    use crate::terrain::RIM;
 
     fn graph() -> Graph {
         let estate = Estate::from_ron(
@@ -1813,7 +1798,7 @@ mod test_estate {
             path: vec!["shop".to_string()],
             depth: 1,
             centroid: Vec2::new(1000.0, 0.0),
-            radii: [400.0; crate::terrain::RIM],
+            radii: [400.0; RIM],
         };
         let from = LinkEnd::Node {
             center: Vec2::ZERO,
@@ -1889,7 +1874,7 @@ mod test_estate {
                 label_box(a, chars, 1.0).unwrap(),
                 label_box(b, chars, 1.0).unwrap(),
             );
-            a.overlaps(&b)
+            !a.intersect(b).is_empty()
         };
 
         // Two short links in neighbouring lanes, as a link between two open
@@ -1928,7 +1913,7 @@ mod test_estate {
         // Where no label is in the way, a label is where it always was, even
         // over a node.
         let alone = [Vec2::ZERO, Vec2::new(600.0, 0.0), Vec2::new(600.0, 100.0)];
-        let node = Rect::new(Vec2::new(280.0, -30.0), Vec2::new(320.0, 30.0));
+        let node = Rect::from_corners(Vec2::new(280.0, -30.0), Vec2::new(320.0, 30.0));
         for nodes in [&[][..], &[node]] {
             assert_eq!(
                 place_labels(&[(&alone, 10)], nodes, 1.0),
@@ -1939,12 +1924,15 @@ mod test_estate {
         // One that has to move doesn't move onto a node: the second label
         // of the two side by side slides the other way instead.
         let ahead = place_labels(&[(&one, 10), (&two, 10)], &[], 1.0)[1];
-        let node = Rect::new(ahead - Vec2::splat(20.0), ahead + Vec2::splat(20.0));
+        let node = Rect::from_center_half_size(ahead, Vec2::splat(20.0));
         let at = place_labels(&[(&one, 10), (&two, 10)], &[node], 1.0);
         assert_eq!(at[1].y, 0.0);
         assert!((at[1].x - 300.0) * (ahead.x - 300.0) < 0.0, "{at:?}");
         assert!(
-            !label_box(at[1], 10, 1.0).unwrap().overlaps(&node),
+            label_box(at[1], 10, 1.0)
+                .unwrap()
+                .intersect(node)
+                .is_empty(),
             "{at:?}"
         );
     }
@@ -2012,8 +2000,8 @@ mod test_estate {
     fn the_view_fits_what_it_is_given() {
         let window = Vec2::new(1000.0, 500.0);
         let boxes = [
-            Rect::new(Vec2::new(-700.0, -50.0), Vec2::new(-300.0, 50.0)),
-            Rect::new(Vec2::new(400.0, 0.0), Vec2::new(900.0, 150.0)),
+            Rect::new(-700.0, -50.0, -300.0, 50.0),
+            Rect::new(400.0, 0.0, 900.0, 150.0),
         ];
 
         let (center, scale) = fit_view(boxes.into_iter(), window, 0.5..4.0).unwrap();
@@ -2382,7 +2370,7 @@ mod test_estate {
                 .filter_map(|route| route.label)
                 .collect();
             assert_eq!(boxes.len(), 2);
-            assert!(!boxes[0].overlaps(&boxes[1]), "{boxes:?}");
+            assert!(boxes[0].intersect(boxes[1]).is_empty(), "{boxes:?}");
 
             // Each label is shown in the middle of a box of its own size,
             // not both in the one box.

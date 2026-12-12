@@ -378,6 +378,16 @@ pub fn enclosing_rim(members: &[Vec2], padding: f32) -> (Vec2, [f32; RIM]) {
     (centroid, smoothed)
 }
 
+/// The box around a rim: as far as it reaches from `centroid` each way.
+pub fn rim_bounds(centroid: Vec2, radii: &[f32; RIM]) -> Rect {
+    let mut bounds = Rect::from_corners(centroid, centroid);
+    for (i, radius) in radii.iter().enumerate() {
+        let angle = i as f32 / RIM as f32 * std::f32::consts::TAU;
+        bounds = bounds.union_point(centroid + Vec2::from_angle(angle) * *radius);
+    }
+    bounds
+}
+
 /// Recompute each terrain's enclosing target from its descendant node positions,
 /// lerp the smoothed bounds toward it, rewrite the blob mesh, and reposition the
 /// label. This is what keeps every node inside its terrain and makes the bounds
