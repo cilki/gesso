@@ -41,10 +41,6 @@ pub struct FloatingPanel;
 #[derive(Component)]
 struct PanelTitlebar(Entity);
 
-/// Records a panel's top-left at drag start so dragging is relative.
-#[derive(Component, Default)]
-struct PanelDragOrigin(Vec2);
-
 /// Marks a panel's body node; controller content is spawned as its children.
 #[derive(Component)]
 pub struct PanelBody;
@@ -76,7 +72,6 @@ pub fn spawn_floating_panel(
     let root = commands
         .spawn((
             FloatingPanel,
-            PanelDragOrigin::default(),
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(pos.x),
@@ -115,7 +110,6 @@ pub fn spawn_floating_panel(
             BackgroundColor(theme.color(Role::Surface)),
             ThemedBg(Role::Surface),
         ))
-        .observe(on_titlebar_drag_start)
         .observe(on_titlebar_drag)
         .id();
 
@@ -154,33 +148,70 @@ pub fn spawn_floating_panel(
     FloatingPanelEntities { root, body }
 }
 
-/// Record the panel's current top-left when a titlebar drag begins.
-fn on_titlebar_drag_start(
-    drag: On<PointerDragStart>,
-    titlebars: Query<&PanelTitlebar>,
-    mut panels: Query<(&Node, &mut PanelDragOrigin), With<FloatingPanel>>,
-) {
-    let Ok(titlebar) = titlebars.get(drag.entity) else {
-        return;
-    };
-    if let Ok((node, mut origin)) = panels.get_mut(titlebar.0) {
-        let x = if let Val::Px(v) = node.left { v } else { 0.0 };
-        let y = if let Val::Px(v) = node.top { v } else { 0.0 };
-        origin.0 = Vec2::new(x, y);
-    }
-}
-
-/// Move the panel as the titlebar is dragged.
+/// Move the panel as far as the pointer has moved since the last drag event.
 fn on_titlebar_drag(
     drag: On<PointerDrag>,
     titlebars: Query<&PanelTitlebar>,
-    mut panels: Query<(&mut Node, &PanelDragOrigin), With<FloatingPanel>>,
+    mut panels: Query<&mut Node, With<FloatingPanel>>,
 ) {
     let Ok(titlebar) = titlebars.get(drag.entity) else {
         return;
     };
-    if let Ok((mut node, origin)) = panels.get_mut(titlebar.0) {
-        node.left = Val::Px(origin.0.x + drag.distance.x);
-        node.top = Val::Px(origin.0.y + drag.distance.y);
+    if let Ok(mut node) = panels.get_mut(titlebar.0)
+        && let (Val::Px(left), Val::Px(top)) = (node.left, node.top)
+    {
+        node.left = Val::Px(left + drag.delta.x);
+        node.top = Val::Px(top + drag.delta.y);
+    }
+}
+
+#[cfg(test)]
+mod test_panel {
+    use super::*;
+    use bevy::camera::NormalizedRenderTarget;
+    use bevy::picking::pointer::{Location, PointerId};
+
+    #[test]
+    fn a_panel_goes_where_its_titlebar_is_dragged() {
+        let mut app = App::new();
+        let theme = Theme::default();
+        let panel = spawn_floating_panel(
+            &mut app.world_mut().commands(),
+            &theme,
+            "Services",
+            Vec2::new(700.0, 100.0),
+            Vec2::new(300.0, 200.0),
+        );
+        app.world_mut().flush();
+        let world = app.world_mut();
+        let titlebar = world
+            .query_filtered::<Entity, With<PanelTitlebar>>()
+            .single(world)
+            .unwrap();
+
+        // Two moves of one drag, each reported with how far the pointer has
+        // come since the one before.
+        for (distance, delta) in [
+            (Vec2::new(40.0, 38.0), Vec2::new(40.0, 38.0)),
+            (Vec2::new(100.0, 58.0), Vec2::new(60.0, 20.0)),
+        ] {
+            let nowhere = Location {
+                target: NormalizedRenderTarget::None {
+                    width: 0,
+                    height: 0,
+                },
+                position: Vec2::ZERO,
+            };
+            app.world_mut().trigger(PointerDrag {
+                entity: titlebar,
+                pointer: Pointer::new(PointerId::Mouse, nowhere),
+                button: PointerButton::Primary,
+                distance,
+                delta,
+            });
+        }
+
+        let node = app.world().get::<Node>(panel.root).unwrap();
+        assert_eq!((node.left, node.top), (Val::Px(800.0), Val::Px(158.0)));
     }
 }
