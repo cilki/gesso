@@ -45,16 +45,18 @@ pub fn check(file: &str, text: &str) -> Loaded {
         }
     };
 
-    // Where each element is, to say where a problem with one is. Only if the
-    // text agrees with the parser about how many there are.
-    let lines = Some(element_lines(text)).filter(|lines| lines.len() == estate.0.len());
+    // Where each element is, to say where a problem with one is.
+    let lines = element_lines(text);
 
     let (graph, problems) = Graph::build(&estate);
     let mut problems: Vec<String> = problems
         .into_iter()
-        .map(|problem| match (problem.element, &lines) {
-            (Some(element), Some(lines)) => format!("{file}:{}: {problem}", lines[element]),
-            _ => format!("{file}: {problem}"),
+        .map(|problem| {
+            let line = problem.element.and_then(|element| lines.get(element));
+            match line {
+                Some(line) => format!("{file}:{line}: {problem}"),
+                None => format!("{file}: {problem}"),
+            }
         })
         .collect();
 

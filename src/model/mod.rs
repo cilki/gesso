@@ -24,6 +24,7 @@
 //! These types are also what `gesso lsp` completes and validates against, so
 //! the doc comments on them are what a user reads when hovering in an editor.
 
+use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -256,86 +257,28 @@ impl Estate {
 /// The line each element of an estate starts on, in the order they are
 /// written, counting from 1.
 ///
-/// The parser doesn't keep positions, so this reads them off the text: an
-/// element starts wherever something follows the `[` of the root list or a `,`
-/// directly inside it. It is for pointing at an element that parsed but has
-/// something else wrong with it, so compare how many it finds with how many
-/// elements the estate has before trusting it.
+/// It is for pointing at an element that parsed but has something else wrong
+/// with it. The parser doesn't keep positions, so the text is parsed again
+/// with each element kept as it is written, and the lines are counted up to
+/// where it starts. Text that isn't an estate has no elements.
 pub fn element_lines(text: &str) -> Vec<usize> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut lines = Vec::new();
-    let mut line = 1;
-    // The brackets the scan is inside of, outermost first. Elements are
-    // directly inside a `[` that is directly inside a `(`.
-    let mut open: Vec<char> = Vec::new();
-    let mut expecting = false;
+    #[derive(Deserialize)]
+    #[serde(rename = "Estate")]
+    struct Written<'a>(#[serde(borrow)] Vec<&'a RawValue>);
 
-    let mut at = 0;
-    while at < chars.len() {
-        let c = chars[at];
-        let next = chars.get(at + 1).copied();
-        at += 1;
-        match c {
-            '\n' => line += 1,
-            c if c.is_whitespace() => {}
-            '/' if next == Some('/') => {
-                while at < chars.len() && chars[at] != '\n' {
-                    at += 1;
-                }
-            }
-            '/' if next == Some('*') => {
-                // Block comments nest.
-                at += 1;
-                let mut depth = 1;
-                while at < chars.len() && depth > 0 {
-                    match (chars[at], chars.get(at + 1)) {
-                        ('*', Some('/')) => {
-                            depth -= 1;
-                            at += 1;
-                        }
-                        ('/', Some('*')) => {
-                            depth += 1;
-                            at += 1;
-                        }
-                        ('\n', _) => line += 1,
-                        _ => {}
-                    }
-                    at += 1;
-                }
-            }
-            '"' => {
-                while at < chars.len() && chars[at] != '"' {
-                    match chars[at] {
-                        '\\' => at += 1,
-                        '\n' => line += 1,
-                        _ => {}
-                    }
-                    at += 1;
-                }
-                at += 1;
-            }
-            _ => {
-                if expecting && open == ['(', '['] && c != ']' && c != ',' {
-                    lines.push(line);
-                    expecting = false;
-                }
-                match c {
-                    '(' | '[' | '{' => {
-                        open.push(c);
-                        if open == ['(', '['] {
-                            expecting = true;
-                        }
-                    }
-                    ')' | ']' | '}' => {
-                        open.pop();
-                    }
-                    ',' if open == ['(', '['] => expecting = true,
-                    _ => {}
-                }
-            }
-        }
-    }
-    lines
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Ok(Written(elements)) = ron_options().from_str(text) else {
+        return Vec::new();
+    };
+    elements
+        .into_iter()
+        .map(|element| {
+            // Trimmed of the space and comments around it, it is still a
+            // slice of `text`, so where it starts is how far in it is.
+            let start = element.trim().get_ron().as_ptr() as usize - text.as_ptr() as usize;
+            1 + text[..start].matches('\n').count()
+        })
+        .collect()
 }
 
 fn ron_options() -> ron::Options {
@@ -428,6 +371,17 @@ Estate([
 "#;
         assert_eq!(element_lines(text), [4, 10, 10, 12]);
         assert_eq!(Estate::from_ron(text).unwrap().0.len(), 4);
+
+        // A string is read as RON reads it, a raw one with a quote in it too.
+        let text = "Estate([\n    Host(id: \"a\", description: r#\"the 27\" one\"#),\n    Host(id: \"b\"),\n])";
+        assert_eq!(element_lines(text), [2, 3]);
+        assert_eq!(Estate::from_ron(text).unwrap().0.len(), 2);
+
+        // Whatever parses as an estate has a line for each of its elements.
+        assert_eq!(
+            element_lines(EVERY_KIND).len(),
+            Estate::from_ron(EVERY_KIND).unwrap().0.len()
+        );
     }
 
     #[test]
@@ -435,6 +389,11 @@ Estate([
         assert_eq!(element_lines("Estate([])"), Vec::<usize>::new());
         assert_eq!(element_lines("Estate([\n])"), Vec::<usize>::new());
         assert_eq!(element_lines(""), Vec::<usize>::new());
+        // Nor does text that isn't one.
+        assert_eq!(
+            element_lines("Estate([\n    Host(id: \"web\",\n])"),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]
