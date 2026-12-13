@@ -128,7 +128,7 @@ pub fn relax_terrain_overlap(
     config: Res<TerrainLayoutConfig>,
     regions: Query<(&TerrainRegion, &Visibility)>,
     dragged: Query<&TerrainMember, With<Dragging>>,
-    mut members: Query<(Entity, &TerrainMember, &mut Transform), Without<Dragging>>,
+    mut members: Query<(&TerrainMember, &mut Transform), Without<Dragging>>,
 ) {
     if !config.separation {
         return;
@@ -149,23 +149,6 @@ pub fn relax_terrain_overlap(
     // tiebreak and the accumulation order reproducible frame to frame.
     visible.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
-    // Bucket members per region once, so the pair loop below is O(regions²)
-    // rather than O(regions² * members).
-    let snapshot: Vec<(Entity, Vec<String>)> = members
-        .iter()
-        .map(|(entity, member, _)| (entity, member.keys()))
-        .collect();
-    let membership: Vec<Vec<Entity>> = visible
-        .iter()
-        .map(|region| {
-            snapshot
-                .iter()
-                .filter(|(_, keys)| region.contains_path(keys))
-                .map(|(entity, _)| *entity)
-                .collect()
-        })
-        .collect();
-
     // A dragged node distends its terrain's rim arbitrarily; separating on that
     // would catapult every other member of the terrain. Don't fight the user.
     let held: HashSet<Vec<String>> = dragged.iter().map(TerrainMember::keys).collect();
@@ -174,33 +157,39 @@ pub fn relax_terrain_overlap(
         .map(|region| held.iter().any(|keys| region.contains_path(keys)))
         .collect();
 
+    // How far each region is pushed, which is how far each of its members is.
+    // Summing per region keeps the pair loop O(regions²) rather than
+    // O(regions² * members).
     let dt = time.delta_secs();
-    let mut offsets: HashMap<Entity, Vec2> = HashMap::new();
+    let mut pushes = vec![Vec2::ZERO; visible.len()];
     for i in 0..visible.len() {
         for j in (i + 1)..visible.len() {
             if !visible[i].is_sibling_of(visible[j]) || holds_dragged[i] || holds_dragged[j] {
                 continue;
             }
-            let Some(step) = separation_step(visible[i], visible[j], dt) else {
-                continue;
-            };
-            for entity in &membership[i] {
-                *offsets.entry(*entity).or_default() -= step;
-            }
-            for entity in &membership[j] {
-                *offsets.entry(*entity).or_default() += step;
+            if let Some(step) = separation_step(visible[i], visible[j], dt) {
+                pushes[i] -= step;
+                pushes[j] += step;
             }
         }
     }
 
     let limit = MAX_RELAX_SPEED * dt;
-    for (entity, offset) in offsets {
-        let Ok((_, _, mut transform)) = members.get_mut(entity) else {
-            continue;
-        };
-        let offset = offset.clamp_length_max(limit);
-        transform.translation.x += offset.x;
-        transform.translation.y += offset.y;
+    for (member, mut transform) in members.iter_mut() {
+        // A member goes with its own terrain and with every one around that.
+        let keys = member.keys();
+        let offset: Vec2 = visible
+            .iter()
+            .zip(&pushes)
+            .filter(|(region, _)| region.contains_path(&keys))
+            .map(|(_, push)| *push)
+            .sum();
+        // Most members aren't pushed, and are left unwritten.
+        if offset != Vec2::ZERO {
+            let offset = offset.clamp_length_max(limit);
+            transform.translation.x += offset.x;
+            transform.translation.y += offset.y;
+        }
     }
 }
 
@@ -381,6 +370,30 @@ mod test {
 
         // A child sitting entirely inside its parent is the intended case.
         assert_eq!(position(&app, member), Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_nested_terrain_goes_with_the_one_around_it() {
+        let mut app = app();
+        spawn_region(&mut app, &["a"], Vec2::ZERO, 100.0);
+        spawn_region(&mut app, &["a", "b"], Vec2::ZERO, 50.0);
+        spawn_region(&mut app, &["c"], Vec2::new(150.0, 0.0), 100.0);
+        let outer = spawn_member(&mut app, &["a"], Vec2::new(0.0, 30.0));
+        let inner = spawn_member(&mut app, &["a", "b"], Vec2::ZERO);
+        let other = spawn_member(&mut app, &["c"], Vec2::new(150.0, 0.0));
+
+        app.update();
+
+        // One step, capped by the timestep: everything in `a` one way, however
+        // deep, and everything in `c` the other.
+        let step = Vec2::X * MAX_RELAX_SPEED / 60.0;
+        let moved = |member: Entity, from: Vec2, by: Vec2| {
+            let at = position(&app, member);
+            assert!((at - from - by).length() < 1e-4, "{at} from {from}");
+        };
+        moved(outer, Vec2::new(0.0, 30.0), -step);
+        moved(inner, Vec2::ZERO, -step);
+        moved(other, Vec2::new(150.0, 0.0), step);
     }
 
     #[test]

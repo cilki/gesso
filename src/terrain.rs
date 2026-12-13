@@ -58,7 +58,8 @@ const LABEL_Z: f32 = -1.0;
 
 /// How many levels deep the terrain hierarchy goes. Outer terrains are padded
 /// by how far above the deepest level they sit, so they stay visibly outside the
-/// terrains they contain. Changing it rebuilds all terrains.
+/// terrains they contain. A change is eased into, like any other change of a
+/// terrain's bounds.
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerrainLevels(pub usize);
 
@@ -149,7 +150,7 @@ impl TerrainRegion {
 
     /// Whether `keys` names this region or one of its descendants.
     pub fn contains_path(&self, keys: &[String]) -> bool {
-        keys.len() >= self.path.len() && keys[..self.path.len()] == self.path[..]
+        keys.starts_with(&self.path)
     }
 
     /// Rim radius along the bearing from this region's centroid toward `point`,
@@ -159,12 +160,7 @@ impl TerrainRegion {
     /// bucket boundary makes the measured radius jump by whole steps as two
     /// regions drift past each other, which reads as jitter.
     pub fn radius_toward(&self, point: Vec2) -> f32 {
-        let delta = point - self.centroid;
-        if delta.length_squared() < 1e-6 {
-            return self.radii[0];
-        }
-        let angle = delta.y.atan2(delta.x).rem_euclid(std::f32::consts::TAU);
-        let scaled = angle / std::f32::consts::TAU * RIM as f32;
+        let scaled = rim_position(point - self.centroid);
         let low = scaled.floor();
         let frac = scaled - low;
         let i = low as usize % RIM;
@@ -178,16 +174,15 @@ pub struct TerrainLabel {
     pub path: Vec<String>,
 }
 
-/// Rim bucket a direction vector falls in; `0` for a degenerate direction.
-fn rim_bucket(direction: Vec2) -> usize {
-    if direction.length() < 1e-3 {
-        return 0;
+/// Where around the rim a direction vector points, in buckets: the whole part
+/// is the bucket it falls in, the rest how far it is toward the next. `0` for
+/// a degenerate direction.
+fn rim_position(direction: Vec2) -> f32 {
+    if direction.length_squared() < 1e-6 {
+        return 0.0;
     }
-    let angle = direction
-        .y
-        .atan2(direction.x)
-        .rem_euclid(std::f32::consts::TAU);
-    (angle / std::f32::consts::TAU * RIM as f32).floor() as usize % RIM
+    let angle = direction.y.atan2(direction.x);
+    angle.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * RIM as f32
 }
 
 /// Deterministic fill/label colors for a terrain, keyed on its path so a given
@@ -235,92 +230,74 @@ fn write_blob_mesh(mesh: &mut Mesh, radii: &[f32; RIM]) {
     mesh.insert_indices(Indices::U32(indices));
 }
 
-/// A stable hash of the current membership and depth, used to skip terrain
-/// rebuilds when nothing relevant changed. Hashing the paths rather than the
-/// members means a node whose group changed also triggers a rebuild.
-fn membership_signature(paths: &[Vec<String>], levels: &TerrainLevels) -> u64 {
-    let mut sorted = paths.to_vec();
-    sorted.sort_unstable();
-    let mut hasher = DefaultHasher::new();
-    sorted.hash(&mut hasher);
-    levels.0.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Spawn/despawn terrain regions (and their labels) to match the current
-/// members. Only runs when the membership or [`TerrainLevels`] changes.
+/// members. Only runs when the membership changes.
 pub fn rebuild_terrains(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
-    levels: Res<TerrainLevels>,
     members: Query<(&TerrainMember, &Transform)>,
     regions: Query<(Entity, &TerrainRegion)>,
     labels: Query<(Entity, &TerrainLabel)>,
     mut last_signature: Local<Option<u64>>,
 ) {
-    let paths: Vec<Vec<String>> = members.iter().map(|(member, _)| member.keys()).collect();
-    let signature = membership_signature(&paths, &levels);
-    if *last_signature == Some(signature) && !levels.is_changed() {
+    // A stable hash of the membership. Hashing the paths rather than the
+    // members means a node whose group changed also triggers a rebuild.
+    let mut paths: Vec<Vec<String>> = members.iter().map(|(member, _)| member.keys()).collect();
+    paths.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    paths.hash(&mut hasher);
+    let signature = hasher.finish();
+    if *last_signature == Some(signature) {
         return;
     }
     *last_signature = Some(signature);
 
-    // Desired terrains: every path prefix, with its depth and display name.
+    // Wanted terrains: every path prefix, with its display name and where its
+    // members are (their sum, and how many), so a newly spawned region starts
+    // among them rather than visibly growing out of the world origin.
     // Visibility deliberately plays no part here — a hidden member's region is
     // hidden by `update_terrain_bounds` instead, so hiding and showing members
     // doesn't despawn and respawn every region.
-    let mut desired: HashMap<Vec<String>, (usize, String)> = HashMap::new();
-    // Where a newly spawned region should start, so it doesn't visibly grow out
-    // of the world origin on its first frames.
-    let mut seeds: HashMap<Vec<String>, (Vec2, f32)> = HashMap::new();
+    let mut wanted: HashMap<Vec<String>, (String, Vec2, f32)> = HashMap::new();
     for (member, transform) in members.iter() {
         let mut prefix = Vec::new();
         for (key, display) in &member.segments {
             prefix.push(key.clone());
-            let depth = prefix.len();
-            desired
+            let (_, sum, count) = wanted
                 .entry(prefix.clone())
-                .or_insert((depth, display.clone()));
-            let seed = seeds.entry(prefix.clone()).or_insert((Vec2::ZERO, 0.0));
-            seed.0 += transform.translation.truncate();
-            seed.1 += 1.0;
+                .or_insert_with(|| (display.clone(), Vec2::ZERO, 0.0));
+            *sum += transform.translation.truncate();
+            *count += 1.0;
         }
     }
 
-    // Despawn regions/labels that are no longer wanted.
-    let existing: HashSet<Vec<String>> = regions.iter().map(|(_, r)| r.path.clone()).collect();
-    for (entity, region) in regions.iter() {
-        if !desired.contains_key(&region.path) {
-            commands.entity(entity).despawn();
-        }
-    }
+    // Despawn regions/labels that are no longer wanted, which leaves the
+    // newly wanted ones in the map.
     for (entity, label) in labels.iter() {
-        if !desired.contains_key(&label.path) {
+        if !wanted.contains_key(&label.path) {
+            commands.entity(entity).despawn();
+        }
+    }
+    for (entity, region) in regions.iter() {
+        if wanted.remove(&region.path).is_none() {
             commands.entity(entity).despawn();
         }
     }
 
-    // Spawn regions/labels that are newly wanted.
-    for (path, (depth, name)) in &desired {
-        if existing.contains(path) {
-            continue;
-        }
-        let (fill, label_color) = colors_for(path, *depth);
+    for (path, (name, sum, count)) in wanted {
+        let depth = path.len();
+        let (fill, label_color) = colors_for(&path, depth);
         // Drawn as it starts out, so the mesh always matches the region's
         // radii and `update_terrain_bounds` only has to write what changes.
         let radii = [MIN_RADIUS; RIM];
         let mesh = meshes.add(blob_mesh(&radii));
-        let z = FILL_Z + *depth as f32;
-        let centroid = seeds
-            .get(path)
-            .filter(|(_, count)| *count > 0.0)
-            .map(|(sum, count)| *sum / *count)
-            .unwrap_or(Vec2::ZERO);
+        let z = FILL_Z + depth as f32;
+        let centroid = sum / count;
         commands.spawn((
             TerrainRegion {
                 path: path.clone(),
-                depth: *depth,
+                depth,
                 centroid,
                 radii,
             },
@@ -329,8 +306,8 @@ pub fn rebuild_terrains(
             Transform::from_xyz(centroid.x, centroid.y, z),
         ));
         commands.spawn((
-            TerrainLabel { path: path.clone() },
-            Text2d::new(name.clone()),
+            TerrainLabel { path },
+            Text2d::new(name),
             TextFont::from_font_size(18.0),
             TextColor(label_color),
             Transform::from_xyz(centroid.x, centroid.y, LABEL_Z),
@@ -354,7 +331,7 @@ pub fn enclosing_rim(members: &[Vec2], padding: f32) -> (Vec2, [f32; RIM]) {
     for pos in members {
         let delta = *pos - centroid;
         let dist = delta.length() + padding;
-        let bucket = rim_bucket(delta);
+        let bucket = rim_position(delta) as usize % RIM;
         for offset in -MEMBER_SPREAD..=MEMBER_SPREAD {
             let i = (bucket as i32 + offset).rem_euclid(RIM as i32) as usize;
             if dist > target[i] {
@@ -653,6 +630,70 @@ mod test {
             app.update();
         }
         assert!(app.world().resource::<Rewrites>().0 > growing);
+    }
+
+    /// Every terrain there is: its entity, its path and where it is.
+    fn regions(app: &mut App) -> Vec<(Entity, String, Vec2)> {
+        let world = app.world_mut();
+        let mut regions: Vec<_> = world
+            .query::<(Entity, &TerrainRegion)>()
+            .iter(world)
+            .map(|(entity, region)| (entity, region.path.join("/"), region.centroid))
+            .collect();
+        regions.sort_by(|a, b| a.1.cmp(&b.1));
+        regions
+    }
+
+    fn labels(app: &mut App) -> Vec<String> {
+        let world = app.world_mut();
+        let mut labels: Vec<_> = world
+            .query::<&TerrainLabel>()
+            .iter(world)
+            .map(|label| label.path.join("/"))
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    #[test]
+    fn terrains_come_and_go_with_their_members() {
+        let mut app = app();
+        spawn_member(&mut app, "a", 100.0, 40.0);
+        let inner = spawn_member(&mut app, "a", 500.0, 40.0);
+        app.world_mut()
+            .get_mut::<TerrainMember>(inner)
+            .unwrap()
+            .segments
+            .push(("b".to_string(), "b".to_string()));
+        app.update();
+
+        // One for every prefix of a member's path, each starting out in the
+        // middle of its own members rather than at the origin.
+        let before = regions(&mut app);
+        let places: Vec<(&str, Vec2)> = before
+            .iter()
+            .map(|(_, path, centroid)| (path.as_str(), *centroid))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("a", Vec2::new(300.0, 40.0)),
+                ("a/b", Vec2::new(500.0, 40.0))
+            ]
+        );
+        assert_eq!(labels(&mut app), ["a", "a/b"]);
+
+        // The terrain nothing is in any more goes, with its label. The one
+        // that is still wanted is the entity it was, and stays that entity
+        // when it is only the levels that change.
+        app.world_mut().entity_mut(inner).despawn();
+        for levels in [1, 3] {
+            app.world_mut().resource_mut::<TerrainLevels>().0 = levels;
+            app.update();
+            let after: Vec<Entity> = regions(&mut app).iter().map(|region| region.0).collect();
+            assert_eq!(after, [before[0].0], "{levels}");
+            assert_eq!(labels(&mut app), ["a"], "{levels}");
+        }
     }
 
     #[test]
