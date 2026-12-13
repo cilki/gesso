@@ -12,7 +12,8 @@
 //! upstream when they land rather than maintaining our own versions.
 //!
 //! Read the current contents by querying [`EditableText`] and calling
-//! [`EditableText::value`]; the currently focused entity is in [`InputFocus`].
+//! [`EditableText::value`]; the currently focused entity is in
+//! [`InputFocus`](bevy::input_focus::InputFocus).
 //! Because focus targets the editor entity directly (and `FocusedInput` bubbles
 //! *up*), attach the caller's marker component to the same entity as the editor,
 //! e.g. `parent.spawn((MyInput, text_input(theme)))`.
@@ -20,31 +21,9 @@
 use super::gating::WantsKeyboard;
 use super::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedText};
 use bevy::input_focus::tab_navigation::TabIndex;
-use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::prelude::*;
 use bevy::text::{EditableText, TextCursorStyle};
 use bevy_ui_widgets::TextInput;
-
-/// Move [`InputFocus`] to a text field when it's clicked.
-///
-/// Bevy's input dispatch doesn't focus on click by itself, so clicking a second
-/// field in a form leaves focus on the first one — or nowhere. That matters
-/// beyond the caret: every world hotkey is gated on
-/// [`UiPointerState::wants_keyboard`](super::gating::UiPointerState), which is
-/// derived from focus, so an unfocused field means the user's keystrokes fall
-/// through and fire `L`/`N`/`T`/`P`/`H` instead of typing.
-///
-/// Registered as a global observer by [`super::UiPlugin`], so every
-/// [`text_input`] gets this without opting in.
-pub fn focus_text_input_on_click(
-    click: On<PointerClick>,
-    fields: Query<(), With<EditableText>>,
-    mut focus: ResMut<InputFocus>,
-) {
-    if fields.contains(click.entity) && focus.get() != Some(click.entity) {
-        focus.set(click.entity, FocusCause::Navigated);
-    }
-}
 
 /// A themed single-line [`EditableText`] bundle.
 pub fn text_input(theme: &Theme) -> impl Bundle {
@@ -67,6 +46,10 @@ pub fn text_input(theme: &Theme) -> impl Bundle {
         theme.text_font(font_size),
         TextColor(theme.color(Role::Text)),
         ThemedText(Role::Text),
+        // Also what lets a press focus the field: `PointerFocusPlugin` (in
+        // `UiWidgetsPlugins`) focuses the pressed entity if it has a
+        // `TabIndex`. Without focus, `wants_keyboard` stays false and typing
+        // fires the world's hotkeys instead.
         TabIndex(0),
         Node {
             min_width: Val::Px(220.0),
@@ -83,4 +66,53 @@ pub fn text_input(theme: &Theme) -> impl Bundle {
         BorderColor::all(theme.color(Role::Border)),
         ThemedBorder(Role::Border),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::camera::NormalizedRenderTarget;
+    use bevy::input_focus::pointer_focus::PointerFocusPlugin;
+    use bevy::input_focus::{InputFocus, InputFocusPlugin};
+    use bevy::picking::backend::HitData;
+    use bevy::picking::pointer::{Location, PointerButton, PointerId};
+    use bevy::window::PrimaryWindow;
+
+    /// Pressing a field focuses it, and pressing another moves focus there,
+    /// by bevy's pointer focus alone: the bundle only has to be focusable.
+    #[test]
+    fn pressing_a_field_focuses_it() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, InputFocusPlugin, PointerFocusPlugin));
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let theme = Theme::default();
+        let field = app.world_mut().spawn(text_input(&theme)).id();
+        let other = app.world_mut().spawn(text_input(&theme)).id();
+        app.update();
+        for target in [field, other] {
+            let pointer = Pointer::new(
+                PointerId::Mouse,
+                Location {
+                    target: NormalizedRenderTarget::None {
+                        width: 1,
+                        height: 1,
+                    },
+                    position: Vec2::ZERO,
+                },
+            );
+            app.world_mut().trigger(PointerPress {
+                entity: target,
+                pointer,
+                button: PointerButton::Primary,
+                hit: HitData::new(window, 0.0, None, None),
+                count: 1,
+            });
+            app.world_mut().flush();
+            app.update();
+            assert_eq!(app.world().resource::<InputFocus>().get(), Some(target));
+        }
+    }
 }
