@@ -80,7 +80,6 @@ impl Plugin for UiPlugin {
             .add_plugins(chart::ChartPlugin)
             .add_plugins(gauge::GaugePlugin)
             .add_plugins(table::TablePlugin)
-            .add_plugins(tooltip::TooltipPlugin)
-            .add_observer(text_input::focus_text_input_on_click);
+            .add_plugins(tooltip::TooltipPlugin);
     }
 }
