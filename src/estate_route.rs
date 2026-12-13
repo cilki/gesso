@@ -187,31 +187,27 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     // Costs, cheapest first, ties broken by state so the search always goes
     // the same way.
     let mut heap = BinaryHeap::new();
+    // The search state at each port, heading out of its side or, `inward`,
+    // into it.
+    let states = |ports: &[Port], inward: bool| -> Vec<usize> {
+        ports
+            .iter()
+            .map(|port| {
+                let heading = port.side.heading();
+                let heading = if inward { reverse(heading) } else { heading };
+                state(index_of(&xs, port.at.x), index_of(&ys, port.at.y), heading)
+            })
+            .collect()
+    };
     // A route starts at a port, heading out of its side, and nothing comes
     // before it.
-    let starts: Vec<usize> = request
-        .from
-        .ports
-        .iter()
-        .map(|port| {
-            let (ix, iy) = (index_of(&xs, port.at.x), index_of(&ys, port.at.y));
-            state(ix, iy, port.side.heading())
-        })
-        .collect();
+    let starts = states(&request.from.ports, false);
     for &start in &starts {
         cost[start] = 0.0;
         heap.push(Reverse((FloatOrd(0.0), start)));
     }
     // And arrives straight into the side it ends on.
-    let arrivals: Vec<usize> = request
-        .to
-        .ports
-        .iter()
-        .map(|port| {
-            let (ix, iy) = (index_of(&xs, port.at.x), index_of(&ys, port.at.y));
-            state(ix, iy, reverse(port.side.heading()))
-        })
-        .collect();
+    let arrivals = states(&request.to.ports, true);
 
     // How far a point is from the nearest way in, at the least, which
     // steers the search toward the far end without ever making it miss a
@@ -274,22 +270,10 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     }
     points.reverse();
 
-    let start = request
-        .from
-        .ports
-        .iter()
-        .zip(&starts)
-        .find(|(_, start)| **start == current)?
-        .0;
-    let end = request
-        .to
-        .ports
-        .iter()
-        .zip(&arrivals)
-        .find(|(_, arrival)| **arrival == arrived)?
-        .0;
-    points.insert(0, start.tip);
-    points.push(end.tip);
+    let start = starts.iter().position(|&start| start == current)?;
+    let end = arrivals.iter().position(|&arrival| arrival == arrived)?;
+    points.insert(0, request.from.ports[start].tip);
+    points.push(request.to.ports[end].tip);
     Some(corners(points))
 }
 
@@ -361,7 +345,6 @@ fn spread(routes: &mut [Option<Vec<Vec2>>]) {
     }
     runs.sort_by_key(|run| (run.across, FloatOrd(run.at), FloatOrd(run.lo), run.route));
 
-    let mut shifts = Vec::new();
     let mut first = 0;
     while first < runs.len() {
         // Runs on the same line whose stretches overlap, one after another.
@@ -397,23 +380,19 @@ fn spread(routes: &mut [Option<Vec<Vec2>>]) {
             let width = LANE.min(2.0 * (LINE - CLEARANCE) / (count - 1.0).max(1.0));
             for (run, lane) in cluster.iter().zip(lanes) {
                 let offset = (lane as f32 - (count - 1.0) / 2.0) * width;
-                shifts.push((run.route, run.index, run.across, offset));
+                let Some(points) = &mut routes[run.route] else {
+                    continue;
+                };
+                for point in &mut points[run.index..run.index + 2] {
+                    if run.across {
+                        point.y += offset;
+                    } else {
+                        point.x += offset;
+                    }
+                }
             }
         }
         first = last;
-    }
-
-    for (route, index, across, offset) in shifts {
-        let Some(points) = &mut routes[route] else {
-            continue;
-        };
-        for point in &mut points[index..index + 2] {
-            if across {
-                point.y += offset;
-            } else {
-                point.x += offset;
-            }
-        }
     }
 }
 
