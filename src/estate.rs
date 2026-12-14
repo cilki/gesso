@@ -762,18 +762,28 @@ pub fn follow_open_composites(
     mut terrains: Query<(&EstateTerrain, &mut Transform), Without<EstateNode>>,
     nodes: Query<(&EstateNode, &Transform)>,
 ) {
+    if terrains.is_empty() {
+        return;
+    }
+    // One pass over the nodes, each counted toward every composite it is
+    // inside, rather than one pass per composite.
+    let mut inside: HashMap<&str, (Vec2, u32)> = HashMap::new();
+    for (node, transform) in &nodes {
+        let at = transform.translation.truncate();
+        for (end, _) in node.path.match_indices('/') {
+            let (sum, count) = inside.entry(&node.path[..end]).or_default();
+            *sum += at;
+            *count += 1;
+        }
+    }
     for (terrain, mut transform) in &mut terrains {
-        let inside = format!("{}/", terrain.path);
-        let (sum, count) = nodes
-            .iter()
-            .filter(|(node, _)| node.path.starts_with(&inside))
-            .fold((Vec2::ZERO, 0), |(sum, count), (_, transform)| {
-                (sum + transform.translation.truncate(), count + 1)
-            });
-        if count > 0 {
+        if let Some(&(sum, count)) = inside.get(terrain.path.as_str()) {
             let middle = sum / count as f32;
-            transform.translation.x = middle.x;
-            transform.translation.y = middle.y;
+            // Written only when it moves, so a still estate changes nothing.
+            if transform.translation.truncate() != middle {
+                transform.translation.x = middle.x;
+                transform.translation.y = middle.y;
+            }
         }
     }
 }
@@ -2885,6 +2895,29 @@ mod test_estate {
             let worker = where_node(&mut app, "shop/worker");
             let stand_in = where_terrain(&mut app, "shop");
             assert!(stand_in.distance(api.midpoint(worker)) < 1.0);
+        }
+
+        #[test]
+        fn a_stand_in_counts_everything_inside_it_and_nothing_beside_it() {
+            let mut app = app(r#"Estate([Repository(id: "shop", components: [
+                    Component(id: "api", components: [
+                        Component(id: "auth"),
+                        Component(id: "billing"),
+                    ]),
+                    Component(id: "apiary"),
+                ])])"#);
+            open(&mut app, "shop/api");
+            app.update();
+
+            let auth = where_node(&mut app, "shop/api/auth");
+            let billing = where_node(&mut app, "shop/api/billing");
+            let apiary = where_node(&mut app, "shop/apiary");
+            // `shop/apiary` starts with `shop/api`, but isn't inside it.
+            assert!(where_terrain(&mut app, "shop/api").distance(auth.midpoint(billing)) < 1.0);
+            // What is inside an open composite inside `shop` counts toward
+            // `shop` one node at a time.
+            let middle = (auth + billing + apiary) / 3.0;
+            assert!(where_terrain(&mut app, "shop").distance(middle) < 1.0);
         }
 
         /// One of the examples, closed or with everything open, with its
