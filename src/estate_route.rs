@@ -109,9 +109,115 @@ fn index_of(lines: &[f32], value: f32) -> usize {
         .expect("every port is on a grid line")
 }
 
+/// What a search writes down, kept from one link to the next.
+///
+/// A grid has a cell for every pair of lines, so it grows with the square of
+/// what is on screen, while a search only visits the few cells near its way
+/// through. Rather than allocate and clear a grid's worth of memory for each
+/// link, every entry is stamped with the search that wrote it, and an entry
+/// with an older stamp reads as never written.
+///
+/// States are numbered in 32 bits, which is room for a grid of a billion
+/// points, far beyond what fits on a screen.
+#[derive(Default)]
+struct Scratch {
+    /// The current search, which no entry is stamped with until it writes.
+    search: u32,
+    /// Per point: when the step after it in x, and in y, was found to pass
+    /// through a block.
+    blocked: Vec<[u32; 2]>,
+    /// Per state, together so that a visit touches one place in memory.
+    states: Vec<Visit>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Visit {
+    /// When it was reached, and then how cheaply and from where.
+    reached: u32,
+    came_from: u32,
+    cost: f32,
+    /// When the cheapest way to it was settled.
+    closed: u32,
+}
+
+/// What comes before a state a route starts at.
+const NOWHERE: u32 = u32::MAX;
+
+impl Scratch {
+    /// Start a search over `cells` points of a grid.
+    fn begin(&mut self, cells: usize) {
+        assert!(cells * 4 < NOWHERE as usize, "a grid too large to search");
+        self.search = self.search.wrapping_add(1);
+        if self.search == 0 {
+            // Every stamp has been used: start again from nothing.
+            *self = Scratch {
+                search: 1,
+                ..Scratch::default()
+            };
+        }
+        if self.blocked.len() < cells {
+            self.blocked.resize(cells, [0; 2]);
+        }
+        if self.states.len() < cells * 4 {
+            self.states.resize(cells * 4, Visit::default());
+        }
+    }
+
+    fn block(&mut self, cell: usize, axis: usize) {
+        self.blocked[cell][axis] = self.search;
+    }
+
+    fn is_blocked(&self, cell: usize, axis: usize) -> bool {
+        self.blocked[cell][axis] == self.search
+    }
+
+    fn cost(&self, state: u32) -> f32 {
+        let visit = &self.states[state as usize];
+        if visit.reached == self.search {
+            visit.cost
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    fn reach(&mut self, state: u32, cost: f32, came_from: u32) {
+        let visit = &mut self.states[state as usize];
+        visit.reached = self.search;
+        visit.cost = cost;
+        visit.came_from = came_from;
+    }
+
+    fn came_from(&self, state: u32) -> Option<u32> {
+        let visit = &self.states[state as usize];
+        (visit.reached == self.search && visit.came_from != NOWHERE).then_some(visit.came_from)
+    }
+
+    /// Settle `state`, unless it was already: then `false`.
+    fn close(&mut self, state: u32) -> bool {
+        let visit = &mut self.states[state as usize];
+        let open = visit.closed != self.search;
+        visit.closed = self.search;
+        open
+    }
+}
+
+/// A place in the search's queue: a state, and what a route through it costs
+/// at the least. Ordered by that cost, then by state, so the search always
+/// goes the same way. Costs are never negative, and a non-negative `f32`'s
+/// bits order the same as its value, so the two fit one integer.
+fn queued(cost: f32, state: u32) -> Reverse<u64> {
+    debug_assert!(cost >= 0.0);
+    Reverse(u64::from(cost.to_bits()) << 32 | u64::from(state))
+}
+
 /// The route for one link, as the points where it starts, turns and stops.
 /// `None` when there is no way through.
+#[cfg(test)]
 fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
+    route_with(&mut Scratch::default(), obstacles, request)
+}
+
+fn route_with(scratch: &mut Scratch, obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     let mut blocks: Vec<Rect> = request
         .avoid
         .iter()
@@ -139,13 +245,12 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     let (xs, ys) = (lines(xs), lines(ys));
     let (nx, ny) = (xs.len(), ys.len());
     let point = |ix: usize, iy: usize| Vec2::new(xs[ix], ys[iy]);
-    let state = |ix: usize, iy: usize, heading: Heading| (iy * nx + ix) * 4 + heading;
+    let state = |ix: usize, iy: usize, heading: Heading| ((iy * nx + ix) * 4 + heading) as u32;
 
     // Which steps of the grid pass through a block, worked out a block at a
-    // time over just the lines it covers: `across[i]` for the step from a
-    // point to the one after it in x, `up[i]` in y.
-    let mut across = vec![false; nx * ny];
-    let mut up = vec![false; nx * ny];
+    // time over just the lines it covers: axis 0 for the step from a point to
+    // the one after it in x, axis 1 in y.
+    scratch.begin(nx * ny);
     // The lines strictly inside `lo..hi`, and the steps between lines that
     // reach into it.
     let inside = |lines: &[f32], lo: f32, hi: f32| {
@@ -159,20 +264,20 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     for block in &blocks {
         for iy in inside(&ys, block.min.y, block.max.y) {
             for ix in reaching(&xs, block.min.x, block.max.x) {
-                across[iy * nx + ix] = true;
+                scratch.block(iy * nx + ix, 0);
             }
         }
         for ix in inside(&xs, block.min.x, block.max.x) {
             for iy in reaching(&ys, block.min.y, block.max.y) {
-                up[iy * nx + ix] = true;
+                scratch.block(iy * nx + ix, 1);
             }
         }
     }
-    let open = |ix: usize, iy: usize, heading: Heading| match heading {
-        0 => !across[iy * nx + ix],
-        1 => !across[iy * nx + ix - 1],
-        2 => !up[iy * nx + ix],
-        _ => !up[(iy - 1) * nx + ix],
+    let open = |scratch: &Scratch, ix: usize, iy: usize, heading: Heading| match heading {
+        0 => !scratch.is_blocked(iy * nx + ix, 0),
+        1 => !scratch.is_blocked(iy * nx + ix - 1, 0),
+        2 => !scratch.is_blocked(iy * nx + ix, 1),
+        _ => !scratch.is_blocked((iy - 1) * nx + ix, 1),
     };
     let step = |ix: usize, iy: usize, heading: Heading| {
         let (dx, dy) = STEPS[heading];
@@ -181,15 +286,10 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
             .then_some((jx as usize, jy as usize))
     };
 
-    let mut cost = vec![f32::INFINITY; nx * ny * 4];
-    let mut came_from = vec![usize::MAX; nx * ny * 4];
-    let mut closed = vec![false; nx * ny * 4];
-    // Costs, cheapest first, ties broken by state so the search always goes
-    // the same way.
     let mut heap = BinaryHeap::new();
     // The search state at each port, heading out of its side or, `inward`,
     // into it.
-    let states = |ports: &[Port], inward: bool| -> Vec<usize> {
+    let states = |ports: &[Port], inward: bool| -> Vec<u32> {
         ports
             .iter()
             .map(|port| {
@@ -203,8 +303,8 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     // before it.
     let starts = states(&request.from.ports, false);
     for &start in &starts {
-        cost[start] = 0.0;
-        heap.push(Reverse((FloatOrd(0.0), start)));
+        scratch.reach(start, 0.0, NOWHERE);
+        heap.push(queued(0.0, start));
     }
     // And arrives straight into the side it ends on.
     let arrivals = states(&request.to.ports, true);
@@ -221,18 +321,19 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     };
 
     let mut arrived = None;
-    while let Some(Reverse((_, current))) = heap.pop() {
-        let so_far = cost[current];
-        if closed[current] {
+    while let Some(Reverse(key)) = heap.pop() {
+        let current = key as u32;
+        if !scratch.close(current) {
             continue;
         }
-        closed[current] = true;
         if arrivals.contains(&current) {
             arrived = Some(current);
             break;
         }
-        let heading = current % 4;
-        let (ix, iy) = ((current / 4) % nx, (current / 4) / nx);
+        let so_far = scratch.cost(current);
+        let heading = current as usize % 4;
+        let cell = current as usize / 4;
+        let (ix, iy) = (cell % nx, cell / nx);
         let leaving = starts.contains(&current);
         for next_heading in 0..4 {
             // Straight out of the side it starts on, and never back on itself.
@@ -242,17 +343,16 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
             let Some((jx, jy)) = step(ix, iy, next_heading) else {
                 continue;
             };
-            if !open(ix, iy, next_heading) {
+            if !open(scratch, ix, iy, next_heading) {
                 continue;
             }
             let (a, b) = (point(ix, iy), point(jx, jy));
             let turn = if next_heading == heading { 0.0 } else { BEND };
             let next = state(jx, jy, next_heading);
             let total = so_far + a.distance(b) + turn;
-            if total < cost[next] {
-                cost[next] = total;
-                came_from[next] = current;
-                heap.push(Reverse((FloatOrd(total + ahead(b)), next)));
+            if total < scratch.cost(next) {
+                scratch.reach(next, total, current);
+                heap.push(queued(total + ahead(b), next));
             }
         }
     }
@@ -261,11 +361,11 @@ fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     let mut points = Vec::new();
     let mut current = arrived;
     loop {
-        let cell = current / 4;
+        let cell = current as usize / 4;
         points.push(point(cell % nx, cell / nx));
-        match came_from[current] {
-            usize::MAX => break,
-            previous => current = previous,
+        match scratch.came_from(current) {
+            None => break,
+            Some(previous) => current = previous,
         }
     }
     points.reverse();
@@ -299,9 +399,10 @@ fn corners(points: Vec<Vec2>) -> Vec<Vec2> {
 /// Route every link, then move apart the ones that share a line. A link with
 /// no way through is `None`.
 pub fn route_all(obstacles: &[Rect], requests: &[Request]) -> Vec<Option<Vec<Vec2>>> {
+    let mut scratch = Scratch::default();
     let mut routes: Vec<Option<Vec<Vec2>>> = requests
         .iter()
-        .map(|request| route(obstacles, request))
+        .map(|request| route_with(&mut scratch, obstacles, request))
         .collect();
     spread(&mut routes);
     routes
@@ -532,6 +633,34 @@ mod test_estate_route {
         assert!(straight(&a) && straight(&b));
         assert_eq!(a[0].y, -b[0].y);
         assert_eq!((a[0].y - b[0].y).abs(), LANE);
+    }
+
+    #[test]
+    fn a_link_is_routed_as_if_it_were_the_only_one() {
+        // The first link has to go around the wall, the second may go through
+        // it: what the first search wrote down is not in the second's way.
+        let wall = Rect::from_corners(Vec2::new(100.0, -200.0), Vec2::new(200.0, 200.0));
+        // Far off, in line with the wall across and up and down, so that both
+        // links are searched over the same grid lines.
+        let above = Rect::from_corners(Vec2::new(100.0, 1000.0), Vec2::new(200.0, 1100.0));
+        let beside = Rect::from_corners(Vec2::new(2000.0, -200.0), Vec2::new(2100.0, 200.0));
+        let obstacles = [wall, above, beside];
+        let around = Request {
+            from: node(Vec2::ZERO),
+            to: node(Vec2::new(300.0, 0.0)),
+            avoid: vec![0, 1, 2],
+        };
+        let through = Request {
+            avoid: vec![1, 2],
+            ..around.clone()
+        };
+        let routes = route_all(&obstacles, &[around.clone(), through.clone()]);
+        assert_eq!(routes[0], route(&obstacles, &around));
+        assert_eq!(routes[1], route(&obstacles, &through));
+        assert_eq!(
+            routes[1],
+            Some(vec![Vec2::new(58.0, 0.0), Vec2::new(242.0, 0.0)])
+        );
     }
 
     #[test]
