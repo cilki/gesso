@@ -114,8 +114,11 @@ fn is_drag(origin: Vec2, cursor: Vec2) -> bool {
     cursor.distance(origin) > CLICK_SLOP
 }
 
-/// Handle node selection on click (single-click to select, Ctrl-click to
-/// multi-select).
+/// Grab a node on press, let go of it on release, and select on click
+/// (single-click to select, Ctrl-click to multi-select).
+///
+/// A press on a node puts [`Dragging`] on it, for [`update_node_drag`] to move
+/// it by; the release takes it off again.
 ///
 /// Selection is decided on *release*, and only when the pointer stayed within
 /// [`CLICK_SLOP`] of where it went down. Deciding on press would mean grabbing a
@@ -123,7 +126,8 @@ fn is_drag(origin: Vec2, cursor: Vec2) -> bool {
 /// whatever stream that panel shows, so dragging a node would start a shell
 /// session. Releasing after a drag leaves the selection exactly as it was, which
 /// also stops a camera pan from clearing it.
-pub fn handle_node_selection(
+#[allow(clippy::too_many_arguments)]
+pub fn handle_node_press(
     ui_pointer: Res<UiPointerState>,
     mouse_button: Res<ButtonInput<MouseButton>>,
     keyboard: Res<ButtonInput<KeyCode>>,
@@ -132,6 +136,7 @@ pub fn handle_node_selection(
     mut commands: Commands,
     node_query: Clickable,
     selected: Query<Entity, With<Selected>>,
+    dragged: Query<Entity, With<Dragging>>,
     mut pending: Local<Option<PendingPress>>,
 ) {
     let cursor = windows
@@ -142,20 +147,32 @@ pub fn handle_node_selection(
     if mouse_button.just_pressed(MouseButton::Left) {
         // A press that starts over blocking UI belongs to that UI, so nothing is
         // recorded and the release below finds nothing to do.
-        *pending = match (ui_pointer.over_ui_blocking, cursor) {
-            (false, Some(origin)) => Some(PendingPress {
-                origin,
-                // Hit-tested now rather than on release: if this turns out to be
-                // a drag, the node will have moved out from under the pointer.
-                node: cursor_world_position(&windows, &camera_query)
-                    .and_then(|world_position| clicked_node(world_position, &node_query)),
-            }),
-            _ => None,
-        };
+        *pending = None;
+        if !ui_pointer.over_ui_blocking
+            && let Some(origin) = cursor
+        {
+            // Hit-tested now rather than on release: if this turns out to be a
+            // drag, the node will have moved out from under the pointer.
+            let world_position = cursor_world_position(&windows, &camera_query);
+            let node = world_position.and_then(|at| clicked_node(at, &node_query));
+            if let (Some(entity), Some(at)) = (node, world_position)
+                && let Ok((_, transform, _, _)) = node_query.get(entity)
+            {
+                commands.entity(entity).insert(Dragging {
+                    offset: at - transform.translation.truncate(),
+                    origin,
+                    moved: false,
+                });
+            }
+            *pending = Some(PendingPress { origin, node });
+        }
     }
 
     if !mouse_button.just_released(MouseButton::Left) {
         return;
+    }
+    for entity in &dragged {
+        commands.entity(entity).remove::<Dragging>();
     }
     let Some(press) = pending.take() else {
         return;
@@ -189,47 +206,6 @@ pub fn handle_node_selection(
         None if ctrl_pressed => {}
         // Replace the selection with the clicked node, or clear it.
         _ => select_only(&mut commands, &selected, clicked_node),
-    }
-}
-
-/// Detect mouse click on nodes and start dragging
-pub fn start_node_drag(
-    ui_pointer: Res<UiPointerState>,
-    mouse_button: Res<ButtonInput<MouseButton>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
-    mut commands: Commands,
-    node_query: Clickable,
-) {
-    // Don't start drag if the pointer is over blocking UI
-    if ui_pointer.over_ui_blocking {
-        return;
-    }
-
-    // Only start drag on left mouse button press
-    if !mouse_button.just_pressed(MouseButton::Left) {
-        return;
-    };
-
-    let Some(origin) = windows
-        .single()
-        .ok()
-        .and_then(|window| window.cursor_position())
-    else {
-        return;
-    };
-    let Some(world_position) = cursor_world_position(&windows, &camera_query) else {
-        return;
-    };
-
-    if let Some(entity) = clicked_node(world_position, &node_query)
-        && let Ok((_, transform, _, _)) = node_query.get(entity)
-    {
-        commands.entity(entity).insert(Dragging {
-            offset: world_position - transform.translation.truncate(),
-            origin,
-            moved: false,
-        });
     }
 }
 
@@ -272,19 +248,6 @@ pub fn update_node_drag(
     }
 }
 
-/// Stop dragging when mouse button is released
-pub fn stop_node_drag(
-    mouse_button: Res<ButtonInput<MouseButton>>,
-    mut commands: Commands,
-    dragged: Query<Entity, With<Dragging>>,
-) {
-    if mouse_button.just_released(MouseButton::Left) {
-        for entity in &dragged {
-            commands.entity(entity).remove::<Dragging>();
-        }
-    }
-}
-
 /// Disable physics forces on dragged nodes
 pub fn disable_forces_while_dragging(mut nodes: Query<&mut ExternalForce, With<Dragging>>) {
     for mut force in nodes.iter_mut() {
@@ -296,23 +259,129 @@ pub fn disable_forces_while_dragging(mut nodes: Query<&mut ExternalForce, With<D
 #[cfg(test)]
 mod test_drag {
     use super::*;
+    use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+    use bevy::window::WindowResolution;
 
-    #[test]
-    fn a_still_pointer_is_a_click() {
-        assert!(!is_drag(Vec2::new(100.0, 100.0), Vec2::new(100.0, 100.0)));
+    /// Selection and dragging alone, an 800×600 window, a camera on the
+    /// origin at a scale of 1, and a node there with a hitbox 50 across.
+    fn app() -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.init_resource::<UiPointerState>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, (handle_node_press, update_node_drag).chain());
+        let world = app.world_mut();
+        let window = world
+            .spawn((
+                Window {
+                    resolution: WindowResolution::new(800, 600),
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        world.spawn((
+            WorldView,
+            Camera {
+                computed: ComputedCameraValues {
+                    // What an orthographic projection of the window at a
+                    // scale of 1 comes to, near enough for x and y.
+                    clip_from_view: Mat4::from_scale(Vec3::new(
+                        1.0 / 400.0,
+                        1.0 / 300.0,
+                        1.0 / 1000.0,
+                    )),
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::new(800, 600),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+            GlobalTransform::IDENTITY,
+        ));
+        let node = world
+            .spawn((
+                Transform::default(),
+                NodeHitbox { radius: 50.0 },
+                Velocity::zero(),
+            ))
+            .id();
+        (app, window, node)
+    }
+
+    /// Put the pointer `at` a point of the window, in pixels from its middle,
+    /// down positive.
+    fn point(app: &mut App, window: Entity, at: Vec2) {
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(400.0, 300.0) + at));
+        app.update();
+    }
+
+    fn left_button(app: &mut App, down: bool) {
+        let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        if down {
+            buttons.press(MouseButton::Left);
+        } else {
+            buttons.release(MouseButton::Left);
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+    }
+
+    fn state(app: &App, node: Entity) -> (Vec2, bool, bool) {
+        let node = app.world().entity(node);
+        (
+            node.get::<Transform>()
+                .unwrap()
+                .translation
+                .truncate()
+                .round(),
+            node.contains::<Selected>(),
+            node.contains::<Dragging>(),
+        )
     }
 
     #[test]
-    fn a_shaky_hand_is_still_a_click() {
-        // Without some slop, a click that moved a pixel would read as a drag and
-        // silently do nothing.
-        assert!(!is_drag(Vec2::new(100.0, 100.0), Vec2::new(102.0, 102.0)));
-    }
+    fn a_click_selects_without_moving_and_a_drag_moves_without_selecting() {
+        let (mut app, window, node) = app();
+        // Off-centre on the node, with a shaky hand: a click.
+        point(&mut app, window, Vec2::new(10.0, 0.0));
+        left_button(&mut app, true);
+        assert_eq!(state(&app, node), (Vec2::ZERO, false, true));
+        point(&mut app, window, Vec2::new(12.0, 2.0));
+        assert_eq!(state(&app, node), (Vec2::ZERO, false, true));
+        left_button(&mut app, false);
+        assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
 
-    #[test]
-    fn moving_the_node_is_a_drag() {
-        assert!(is_drag(Vec2::new(100.0, 100.0), Vec2::new(140.0, 100.0)));
-        assert!(is_drag(Vec2::new(100.0, 100.0), Vec2::new(100.0, 60.0)));
+        // Clicking away from it lets it go.
+        point(&mut app, window, Vec2::new(200.0, 0.0));
+        left_button(&mut app, true);
+        left_button(&mut app, false);
+        assert_eq!(state(&app, node), (Vec2::ZERO, false, false));
+
+        // Grabbed off-centre and taken right and up, it keeps where it was held.
+        point(&mut app, window, Vec2::new(10.0, 0.0));
+        left_button(&mut app, true);
+        point(&mut app, window, Vec2::new(110.0, -50.0));
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, true));
+        left_button(&mut app, false);
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
+
+        // Pressed over blocking UI, it isn't grabbed at all.
+        point(&mut app, window, Vec2::new(110.0, -50.0));
+        app.world_mut()
+            .resource_mut::<UiPointerState>()
+            .over_ui_blocking = true;
+        left_button(&mut app, true);
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
+        left_button(&mut app, false);
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
     }
 
     #[test]
@@ -393,12 +462,10 @@ impl Plugin for SelectionPlugin {
         app.add_systems(
             Update,
             (
-                handle_node_selection,
                 // So the camera sees the drag that a press starts in the same
                 // frame, rather than panning under it.
-                start_node_drag.before(crate::input::handle_camera),
+                handle_node_press.before(crate::input::handle_camera),
                 update_node_drag,
-                stop_node_drag,
                 disable_forces_while_dragging,
                 update_selection_ui,
             ),
