@@ -19,6 +19,7 @@
 
 use bevy::math::FloatOrd;
 use bevy::prelude::*;
+use bevy::tasks::{ComputeTaskPool, TaskPool};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -398,11 +399,31 @@ fn corners(points: Vec<Vec2>) -> Vec<Vec2> {
 
 /// Route every link, then move apart the ones that share a line. A link with
 /// no way through is `None`.
+///
+/// Each link's search is its own, so they are shared out over bevy's compute
+/// threads, each with a scratch of its own. Thread `t` of `n` takes every
+/// `n`th link from the `t`th, which spreads the long searches more evenly than
+/// handing each thread a run of links next to one another would.
 pub fn route_all(obstacles: &[Rect], requests: &[Request]) -> Vec<Option<Vec<Vec2>>> {
-    let mut scratch = Scratch::default();
-    let mut routes: Vec<Option<Vec<Vec2>>> = requests
-        .iter()
-        .map(|request| route_with(&mut scratch, obstacles, request))
+    let pool = ComputeTaskPool::get_or_init(TaskPool::default);
+    let threads = pool.thread_num().clamp(1, requests.len().max(1));
+    let shares = pool.scope(|scope| {
+        for first in 0..threads {
+            scope.spawn(async move {
+                let mut scratch = Scratch::default();
+                requests
+                    .iter()
+                    .skip(first)
+                    .step_by(threads)
+                    .map(|request| route_with(&mut scratch, obstacles, request))
+                    .collect::<Vec<_>>()
+            });
+        }
+    });
+    // Back in the order of the requests.
+    let mut shares: Vec<_> = shares.into_iter().map(Vec::into_iter).collect();
+    let mut routes: Vec<Option<Vec<Vec2>>> = (0..requests.len())
+        .map(|index| shares[index % threads].next().flatten())
         .collect();
     spread(&mut routes);
     routes
