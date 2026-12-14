@@ -39,10 +39,18 @@ impl Default for LayoutConfig {
 ///
 /// The push is the same both ways, so each pair is worked out once and given
 /// to both nodes, and each node's force is written once with its total.
+///
+/// With no strength there is no force, so the pairs aren't visited at all.
+/// That is how the estate view switches this off, and visiting every pair of
+/// nodes on screen each frame to add nothing grows with their square.
 pub fn apply_repulsion_forces(
     mut nodes: Query<(&Transform, &mut ExternalForce), With<NodeId>>,
     config: Res<LayoutConfig>,
 ) {
+    if config.repulsion_strength == 0.0 {
+        return;
+    }
+
     let positions: Vec<Vec3> = nodes
         .iter()
         .map(|(transform, _)| transform.translation)
@@ -87,6 +95,11 @@ pub fn apply_spring_forces(
     mut nodes: Query<(Entity, &Transform, &mut ExternalForce, &NodeId)>,
     config: Res<LayoutConfig>,
 ) {
+    // With no strength a spring pulls on nothing, wherever its ends are.
+    if config.spring_strength == 0.0 {
+        return;
+    }
+
     // Build a map of NodeId to Entity for quick lookup
     let mut id_to_entity = std::collections::HashMap::new();
     for (entity, _, _, id) in nodes.iter() {
@@ -201,5 +214,47 @@ mod tests {
                 "{position}: pushed {force}, expected {expected}"
             );
         }
+    }
+
+    /// Two nodes 100 apart, pushed apart by the layout for one frame.
+    fn pushed(config: LayoutConfig) -> (App, [Entity; 2]) {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(LayoutPlugin)
+            .insert_resource(config);
+        let nodes = [0.0, 100.0].map(|x| {
+            app.world_mut()
+                .spawn((
+                    NodeId(x as u64),
+                    Transform::from_xyz(x, 0.0, 0.0),
+                    ExternalForce::default(),
+                    Velocity::default(),
+                ))
+                .id()
+        });
+        app.update();
+        (app, nodes)
+    }
+
+    /// Switched off, the layout doesn't touch a node's force, not even to add
+    /// nothing to it: every node's force changing every frame is work for
+    /// whatever watches it.
+    #[test]
+    fn with_no_strength_no_force_is_touched() {
+        let (mut app, nodes) = pushed(LayoutConfig {
+            repulsion_strength: 0.0,
+            spring_strength: 0.0,
+            ..default()
+        });
+        let changed = |app: &App| {
+            nodes.map(|node| {
+                let force = app.world().entity(node).get_ref::<ExternalForce>().unwrap();
+                assert_eq!(force.force, Vec2::ZERO);
+                force.last_changed()
+            })
+        };
+        let before = changed(&app);
+        app.update();
+        assert_eq!(changed(&app), before);
     }
 }
