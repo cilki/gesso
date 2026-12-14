@@ -1684,16 +1684,26 @@ impl NodePanel for EstatePanel {
         let size = theme.metrics.font_md;
         let contents = contents_line(&self.graph, node);
 
+        // The panel is a fixed width, and what a file writes is often one long
+        // word: an image pinned by digest, an ARN, a base DN. Break such a word
+        // where it meets the edge rather than letting it run out of the panel.
+        let wrapped = |content: String, role: Role| {
+            (
+                text(theme, content, size, role),
+                TextLayout::linebreak(LineBreak::WordOrCharacter),
+            )
+        };
+
         ctx.children(|body| {
-            body.spawn(text(theme, node.kind.clone(), size, Role::TextMuted));
+            body.spawn(wrapped(node.kind.clone(), Role::TextMuted));
             if !node.description.is_empty() {
-                body.spawn(text(theme, node.description.clone(), size, Role::Text));
+                body.spawn(wrapped(node.description.clone(), Role::Text));
             }
             for (label, value) in &node.details {
-                body.spawn(text(theme, format!("{label}: {value}"), size, Role::Text));
+                body.spawn(wrapped(format!("{label}: {value}"), Role::Text));
             }
             if let Some(contents) = contents {
-                body.spawn(text(theme, contents, size, Role::Text));
+                body.spawn(wrapped(contents, Role::Text));
                 body.spawn(text(
                     theme,
                     "Double-click the node to open it.",
@@ -3172,6 +3182,54 @@ mod test_estate {
                 first.world().resource::<LinkRoutes>(),
                 second.world().resource::<LinkRoutes>()
             );
+        }
+    }
+
+    #[test]
+    fn a_panel_breaks_a_word_too_long_for_it() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let estate = Estate::from_ron(
+            r#"Estate([Cluster(id: "prod", namespaces: [Namespace(id: "shop", workloads: [
+                Workload(
+                    id: "api",
+                    description: "Serves the storefront.",
+                    image: "123456789012.dkr.ecr.eu-west-1.amazonaws.com/api@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                ),
+            ])])])"#,
+        )
+        .unwrap();
+        let (graph, problems) = Graph::build(&estate);
+        assert!(problems.is_empty(), "{problems:?}");
+        let panel = EstatePanel::new(Arc::new(graph));
+
+        let mut world = World::new();
+        let body = world.spawn_empty().id();
+        world
+            .run_system_once(move |mut commands: Commands| {
+                let theme = crate::ui::theme::Theme::default();
+                panel.build_detail(&mut PanelCtx {
+                    commands: &mut commands,
+                    body,
+                    node: body,
+                    target: PanelTarget::node(node_id("prod/shop/api")),
+                    theme: &theme,
+                    verbosity: crate::ui::node_panel::Verbosity::Detailed,
+                });
+            })
+            .unwrap();
+
+        let lines: Vec<(String, LineBreak)> = world
+            .query::<(&Text, &TextLayout)>()
+            .iter(&world)
+            .map(|(text, layout)| (text.0.clone(), layout.linebreak))
+            .collect();
+        assert!(
+            lines.iter().any(|(text, _)| text.contains("@sha256:")),
+            "{lines:?}"
+        );
+        for (text, linebreak) in &lines {
+            assert_eq!(*linebreak, LineBreak::WordOrCharacter, "{text}");
         }
     }
 }
