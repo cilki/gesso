@@ -62,7 +62,7 @@ macro_rules! embedded_assets {
 /// The fonts installed on the machine are loaded behind it, for a family
 /// asked for by name and for the glyphs the embedded font lacks: a scraped
 /// favicon may be nothing but an emoji in a `<text>`. They are scanned once,
-/// the first time an SVG is parsed.
+/// the first time an SVG with text is parsed.
 static SVG_PARSER: LazyLock<SvgParser> = LazyLock::new(|| SvgParser::new(true));
 
 /// The options and fonts an SVG is parsed with. usvg takes them apart: the
@@ -75,20 +75,27 @@ struct SvgParser {
 impl SvgParser {
     /// A parser whose fonts are bevy's default font, with the machine's
     /// installed fonts behind it if `system_fonts`.
+    ///
+    /// The fonts are only gathered when a `<text>` first needs one: most icons
+    /// have none, and scanning the machine's fonts takes far longer than
+    /// drawing one.
     fn new(system_fonts: bool) -> Self {
-        let mut fonts = usvg::fontdb::Database::new();
-        if system_fonts {
-            // Before the embedded font: where fontconfig is set up, this
-            // points the generic families at installed fonts.
-            fonts.load_system_fonts();
-        }
-        let family = use_embedded_font(&mut fonts);
+        let family = use_embedded_font(&mut usvg::fontdb::Database::new());
         Self {
             options: usvg::Options {
                 font_family: family,
                 ..usvg::Options::default()
             },
-            fonts: usvg::FontdbResolver::new(move || fonts),
+            fonts: usvg::FontdbResolver::new(move || {
+                let mut fonts = usvg::fontdb::Database::new();
+                if system_fonts {
+                    // Before the embedded font: where fontconfig is set up,
+                    // this points the generic families at installed fonts.
+                    fonts.load_system_fonts();
+                }
+                use_embedded_font(&mut fonts);
+                fonts
+            }),
         }
     }
 
