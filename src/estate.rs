@@ -1316,20 +1316,40 @@ pub fn place_links(
 ///
 /// The arrowhead is scaled against the camera when the view is pulled out, so
 /// which way a link points can still be made out.
+///
+/// Gizmos are drawn afresh every frame, but the lines only change with the
+/// routes or the camera's scale, so they are worked out again only then.
+/// Cutting every stretch of every link around every label is most of the
+/// work, and in nearly every frame neither has changed.
 pub fn draw_links(
     mut gizmos: Gizmos,
     routes: Res<LinkRoutes>,
     view: Query<&Projection, With<WorldView>>,
+    mut drawn: Local<(f32, Vec<(Vec2, Vec2, Color)>)>,
 ) {
     let scale = view_scale(&view).max(1.0);
+    let (drawn_scale, lines) = &mut *drawn;
+    if routes.is_changed() || *drawn_scale != scale {
+        *drawn_scale = scale;
+        *lines = link_lines(&routes.0, scale);
+    }
+    for &(start, end, color) in lines.iter() {
+        gizmos.line_2d(start, end, color);
+    }
+}
+
+/// The lines that draw `routes` as arrows, with arrowheads `scale` times
+/// their size on screen.
+fn link_lines(routes: &[LinkRoute], scale: f32) -> Vec<(Vec2, Vec2, Color)> {
     // Every label is left clear, so one sitting in its link's gap isn't
     // crossed out by a link in the next lane, or by one passing across it.
-    let labels: Vec<Rect> = routes.0.iter().filter_map(|route| route.label).collect();
-    for route in &routes.0 {
+    let labels: Vec<Rect> = routes.iter().filter_map(|route| route.label).collect();
+    let mut lines = Vec::new();
+    for route in routes {
         let color = route.color;
         for pair in route.points.windows(2) {
             for (start, end) in uncovered(pair[0], pair[1], &labels) {
-                gizmos.line_2d(start, end, color);
+                lines.push((start, end, color));
             }
         }
 
@@ -1338,9 +1358,10 @@ pub fn draw_links(
         };
         let back = -(end - before).normalize_or_zero() * ARROW_LENGTH * scale;
         for turn in [ARROW_SPREAD, -ARROW_SPREAD] {
-            gizmos.line_2d(end, end + Vec2::from_angle(turn).rotate(back), color);
+            lines.push((end, end + Vec2::from_angle(turn).rotate(back), color));
         }
     }
+    lines
 }
 
 /// The composites on screen that could be opened: entity, path and position.
