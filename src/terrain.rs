@@ -380,6 +380,7 @@ pub fn rim_bounds(centroid: Vec2, radii: &[f32; RIM]) -> Rect {
 /// lerp the smoothed bounds toward it, rewrite the blob mesh, and reposition the
 /// label. This is what keeps every node inside its terrain and makes the bounds
 /// grow smoothly when a node is dragged out.
+#[allow(clippy::too_many_arguments)]
 pub fn update_terrain_bounds(
     time: Res<Time>,
     levels: Res<TerrainLevels>,
@@ -389,12 +390,44 @@ pub fn update_terrain_bounds(
     // `Without<TerrainRegion>` here and `Without<TerrainMember>` on the labels
     // are what keep these three `Transform` accesses disjoint; dropping either
     // is a runtime B0001 panic, not a compile error.
-    members: Query<(&TerrainMember, &Transform, Option<&Visibility>), Without<TerrainRegion>>,
+    members: Query<
+        (Ref<TerrainMember>, Ref<Transform>, Option<Ref<Visibility>>),
+        Without<TerrainRegion>,
+    >,
     mut labels: Query<
-        (&TerrainLabel, &mut Transform, &mut Visibility),
+        (Ref<TerrainLabel>, &mut Transform, &mut Visibility),
         (Without<TerrainRegion>, Without<TerrainMember>),
     >,
+    mut removed_members: RemovedComponents<TerrainMember>,
+    mut removed_visibilities: RemovedComponents<Visibility>,
+    // Whether the last run left every region where it already was. Nothing
+    // eases any further from there until something it is worked out from
+    // changes, so until then there is nothing to do.
+    mut settled: Local<bool>,
 ) {
+    // Read in full whatever else is true, so an old removal isn't seen again.
+    let removed = removed_members.read().count() + removed_visibilities.read().count() > 0;
+    let changed = removed
+        || levels.is_changed()
+        || placement.is_changed()
+        || members.iter().any(|(member, transform, visibility)| {
+            member.is_changed()
+                || transform.is_changed()
+                || visibility.is_some_and(|visibility| visibility.is_changed())
+        })
+        || regions
+            .iter_mut()
+            .any(|(region, _, transform, visibility)| {
+                region.is_changed() || transform.is_changed() || visibility.is_changed()
+            })
+        || labels.iter().any(|(label, _, _)| label.is_changed());
+    if *settled && !changed {
+        return;
+    }
+    let t = (LERP_RATE * time.delta_secs()).clamp(0.0, 1.0);
+    // A frame that took no time eases nothing, which isn't being settled.
+    *settled = t > 0.0;
+
     // Visible members, and under the hash of each prefix of their path the
     // ones it is a prefix of, in query order. Hidden members are left out so a
     // region whose members are all filtered away stops tracking them. Looking
@@ -402,8 +435,8 @@ pub fn update_terrain_bounds(
     // than every member for every region.
     let visible: Vec<(Vec2, &TerrainMember)> = members
         .iter()
-        .filter(|(_, _, visibility)| *visibility != Some(&Visibility::Hidden))
-        .map(|(member, transform, _)| (transform.translation.truncate(), member))
+        .filter(|(_, _, visibility)| visibility.as_deref() != Some(&Visibility::Hidden))
+        .map(|(member, transform, _)| (transform.translation.truncate(), member.into_inner()))
         .collect();
     let mut by_prefix: HashMap<u64, Vec<usize>> = HashMap::new();
     for (index, (_, member)) in visible.iter().enumerate() {
@@ -416,8 +449,6 @@ pub fn update_terrain_bounds(
         }
     }
     let mut positions: Vec<Vec2> = Vec::new();
-
-    let t = (LERP_RATE * time.delta_secs()).clamp(0.0, 1.0);
 
     // Where each terrain's label should sit (top of its blob), filled while we
     // update regions and consumed afterwards.
@@ -446,19 +477,25 @@ pub fn update_terrain_bounds(
         if positions.is_empty() {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
+                *settled = false;
             }
             hidden_paths.insert(region.path.clone());
             continue;
         }
         if *visibility != Visibility::Inherited {
             *visibility = Visibility::Inherited;
+            *settled = false;
         }
 
         let padding = BASE_PADDING + (levels.0.saturating_sub(region.depth)) as f32 * LEVEL_PADDING;
         let (target_centroid, smoothed) = enclosing_rim(&positions, padding);
 
         // Ease current bounds toward the (rounded) target.
-        region.centroid = region.centroid.lerp(target_centroid, t);
+        let centroid = region.centroid.lerp(target_centroid, t);
+        if centroid != region.centroid {
+            region.centroid = centroid;
+            *settled = false;
+        }
         let mut radii = region.radii;
         for i in 0..RIM {
             radii[i] += (smoothed[i] - radii[i]) * t;
@@ -472,6 +509,7 @@ pub fn update_terrain_bounds(
         // would mark it changed, and a changed mesh is uploaded again.
         if radii != region.radii {
             region.radii = radii;
+            *settled = false;
             if let Some(mut mesh) = meshes.get_mut(&mesh_handle.0) {
                 write_blob_mesh(&mut mesh, &region.radii);
             }
@@ -664,6 +702,59 @@ mod test {
             app.update();
         }
         assert!(app.world().resource::<Rewrites>().0 > growing);
+    }
+
+    /// How far the only terrain reaches toward `point`.
+    fn reach(app: &mut App, point: Vec2) -> f32 {
+        let world = app.world_mut();
+        world
+            .query::<&TerrainRegion>()
+            .single(world)
+            .unwrap()
+            .radius_toward(point)
+    }
+
+    #[test]
+    fn a_terrain_at_rest_still_lets_go_of_a_member_that_is_hidden_or_gone() {
+        let far = Vec2::new(800.0, 0.0);
+        for despawn in [false, true] {
+            let mut app = app();
+            spawn_member(&mut app, "a", 0.0, 0.0);
+            spawn_member(&mut app, "a", 0.0, 100.0);
+            let member = spawn_member(&mut app, "a", far.x, far.y);
+            for _ in 0..600 {
+                app.update();
+            }
+            let at_rest = reach(&mut app, far);
+            assert!(at_rest > 400.0, "{at_rest}");
+
+            // Neither moves anything, so all that says the terrain has to
+            // change is the member leaving.
+            if despawn {
+                app.world_mut().entity_mut(member).despawn();
+            } else {
+                app.world_mut()
+                    .entity_mut(member)
+                    .insert(Visibility::Hidden);
+            }
+            for _ in 0..600 {
+                app.update();
+            }
+            let shrunk = reach(&mut app, far);
+            assert!(
+                shrunk < at_rest / 2.0,
+                "despawn={despawn}: {shrunk} of {at_rest}"
+            );
+
+            // And a hidden member coming back is taken in again.
+            if !despawn {
+                *app.world_mut().get_mut::<Visibility>(member).unwrap() = Visibility::Inherited;
+                for _ in 0..600 {
+                    app.update();
+                }
+                assert!(reach(&mut app, far) > 400.0);
+            }
+        }
     }
 
     /// Every terrain there is: its entity, its path and where it is.
