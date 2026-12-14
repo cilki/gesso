@@ -314,24 +314,28 @@ fn route_with(
     // time over just the lines it covers: axis 0 for the step from a point to
     // the one after it in x, axis 1 in y.
     scratch.grid(nx * ny);
-    // The lines strictly inside `lo..hi`, and the steps between lines that
-    // reach into it.
+    // The lines strictly inside `lo..hi`. The steps between lines that reach
+    // into it are those from the line before the first of them to the last.
+    // Each is looked up once per block, not once per line it covers.
     let inside = |lines: &[f32], lo: f32, hi: f32| {
         lines.partition_point(|&v| v <= lo)..lines.partition_point(|&v| v < hi)
     };
-    let reaching = |lines: &[f32], lo: f32, hi: f32| {
-        let first = lines.partition_point(|&v| v <= lo).saturating_sub(1);
-        let last = lines.partition_point(|&v| v < hi).min(lines.len() - 1);
-        first..last
+    let reaching = |inside: &std::ops::Range<usize>, count: usize| {
+        inside.start.saturating_sub(1)..inside.end.min(count - 1)
     };
     for block in &blocks {
-        for iy in inside(&ys, block.min.y, block.max.y) {
-            for ix in reaching(&xs, block.min.x, block.max.x) {
+        let (in_x, in_y) = (
+            inside(&xs, block.min.x, block.max.x),
+            inside(&ys, block.min.y, block.max.y),
+        );
+        let (reach_x, reach_y) = (reaching(&in_x, nx), reaching(&in_y, ny));
+        for iy in in_y {
+            for ix in reach_x.clone() {
                 scratch.block(iy * nx + ix, 0);
             }
         }
-        for ix in inside(&xs, block.min.x, block.max.x) {
-            for iy in reaching(&ys, block.min.y, block.max.y) {
+        for ix in in_x {
+            for iy in reach_y.clone() {
                 scratch.block(iy * nx + ix, 1);
             }
         }
