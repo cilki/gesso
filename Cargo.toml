@@ -54,6 +54,17 @@ roniker = { git = "https://github.com/fossable/roniker", features = ["lsp"], opt
 serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
 
+# `cargo run` and `cargo test` build in the dev profile. Bevy at opt-level 0
+# makes the viewer too slow to use: an estate of a few hundred nodes takes
+# about 10 ms a frame doing nothing. Optimising keeps debug assertions and
+# overflow checks. These profiles only apply when gesso is the root package, so
+# they don't change how an embedder builds it.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [build-dependencies]
 # Indexes `src/model` for `gesso lsp`
 roniker = { git = "https://github.com/fossable/roniker", features = ["analyze"], optional = true }
