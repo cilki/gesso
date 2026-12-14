@@ -96,6 +96,31 @@ fn reverse(heading: Heading) -> Heading {
     heading ^ 1
 }
 
+/// How many turns a route at `at`, heading `heading`, takes at the least to
+/// arrive at `target` heading `arriving`: none when the target is straight
+/// ahead and it already heads that way, one when the two headings are at
+/// right angles, and otherwise two.
+///
+/// That undercounts (a target behind takes more), but never by being too
+/// high, and going straight never lowers it, nor does a turn by more than one:
+/// so a search guided by it still finds the cheapest route.
+fn turns(at: Vec2, heading: Heading, target: Vec2, arriving: Heading) -> f32 {
+    if heading == arriving {
+        let to = target - at;
+        let straight_ahead = match heading {
+            0 => to.y.abs() < 0.01 && to.x >= 0.0,
+            1 => to.y.abs() < 0.01 && to.x <= 0.0,
+            2 => to.x.abs() < 0.01 && to.y >= 0.0,
+            _ => to.x.abs() < 0.01 && to.y <= 0.0,
+        };
+        if straight_ahead { 0.0 } else { 2.0 }
+    } else if heading == reverse(arriving) {
+        2.0
+    } else {
+        1.0
+    }
+}
+
 /// The grid lines that run alongside every obstacle, in x and in y, each
 /// with the obstacle it runs along.
 ///
@@ -376,14 +401,23 @@ fn route_with(
     // And arrives straight into the side it ends on.
     let arrivals = states(&request.to.ports, true);
 
-    // How far a point is from the nearest way in, at the least, which
-    // steers the search toward the far end without ever making it miss a
-    // shorter route.
-    let targets: Vec<Vec2> = request.to.ports.iter().map(|port| port.at).collect();
-    let ahead = |at: Vec2| {
+    // What is left to pay from a point, heading one way, to the nearest way
+    // in, at the least: the distance there and the turns it takes to arrive
+    // heading into it. This steers the search toward the far end without
+    // ever making it miss a cheaper route, and counting the turns keeps it
+    // from trying every way that is only as short as the distance.
+    let targets: Vec<(Vec2, Heading)> = request
+        .to
+        .ports
+        .iter()
+        .map(|port| (port.at, reverse(port.side.heading())))
+        .collect();
+    let ahead = |at: Vec2, heading: Heading| {
         targets
             .iter()
-            .map(|target| (*target - at).abs().element_sum())
+            .map(|&(target, arriving)| {
+                (target - at).abs().element_sum() + BEND * turns(at, heading, target, arriving)
+            })
             .fold(f32::INFINITY, f32::min)
     };
 
@@ -419,7 +453,7 @@ fn route_with(
             let total = so_far + a.distance(b) + turn;
             if total < scratch.cost(next) {
                 scratch.reach(next, total, current);
-                heap.push(queued(total + ahead(b), next));
+                heap.push(queued(total + ahead(b, next_heading), next));
             }
         }
     }
@@ -699,6 +733,73 @@ mod test_estate_route {
                 Vec2::new(542.0, 300.0)
             ]
         );
+    }
+
+    #[test]
+    fn turns_never_overcounts_and_steps_never_lower_it_by_more_than_they_cost() {
+        // Every point of a small grid, every heading, into the middle of it
+        // every way: the fewest turns found by trying, against `turns`.
+        const R: i32 = 4;
+        let target = IVec2::ZERO;
+        let at = |p: IVec2| p.as_vec2();
+        let inside = |p: IVec2| p.x.abs() <= R && p.y.abs() <= R;
+        for arriving in 0..4 {
+            // The fewest turns to the target from each state, worked out
+            // backwards from it, a turn at a time.
+            let mut fewest = std::collections::HashMap::new();
+            let mut queue = std::collections::VecDeque::new();
+            // Arriving is a step into the target heading `arriving`.
+            fewest.insert((target, arriving), 0);
+            queue.push_back((target, arriving));
+            while let Some((p, heading)) = queue.pop_front() {
+                let so_far = fewest[&(p, heading)];
+                // Which states step into this one: from the point behind it,
+                // heading the same way (no turn) or any way but back (a turn).
+                let (dx, dy) = STEPS[heading];
+                let behind = p - IVec2::new(dx, dy);
+                if !inside(behind) {
+                    continue;
+                }
+                for before in 0..4 {
+                    if before == reverse(heading) {
+                        continue;
+                    }
+                    let turns = so_far + usize::from(before != heading);
+                    let state = (behind, before);
+                    if fewest.get(&state).is_none_or(|&known| turns < known) {
+                        fewest.insert(state, turns);
+                        if before == heading {
+                            queue.push_front(state);
+                        } else {
+                            queue.push_back(state);
+                        }
+                    }
+                }
+            }
+            for x in -R..=R {
+                for y in -R..=R {
+                    let p = IVec2::new(x, y);
+                    for heading in 0..4 {
+                        let guess = turns(at(p), heading, at(target), arriving);
+                        if let Some(&fewest) = fewest.get(&(p, heading)) {
+                            assert!(guess <= fewest as f32, "{p} {heading} -> {arriving}");
+                        }
+                        // A step costs a turn if it turns, and lowers the
+                        // guess by no more than that.
+                        for next in 0..4 {
+                            if next == reverse(heading) {
+                                continue;
+                            }
+                            let (dx, dy) = STEPS[next];
+                            let q = p + IVec2::new(dx, dy);
+                            let cost = if next == heading { 0.0 } else { 1.0 };
+                            let after = turns(at(q), next, at(target), arriving);
+                            assert!(guess <= cost + after, "{p} {heading} -> {q} {next}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
