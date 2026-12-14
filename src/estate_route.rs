@@ -96,9 +96,44 @@ fn reverse(heading: Heading) -> Heading {
     heading ^ 1
 }
 
-/// Sorted, with values closer than a hundredth of a unit taken as one.
-fn lines(mut values: Vec<f32>) -> Vec<f32> {
-    values.sort_by(f32::total_cmp);
+/// The grid lines that run alongside every obstacle, in x and in y, each
+/// with the obstacle it runs along.
+///
+/// They are sorted once for all the links. A link's grid keeps the lines of
+/// the obstacles it goes around, which come out of here already in order,
+/// rather than sorting what is on screen again for every link.
+struct ObstacleLines {
+    xs: Vec<(f32, usize)>,
+    ys: Vec<(f32, usize)>,
+}
+
+impl ObstacleLines {
+    fn new(obstacles: &[Rect]) -> Self {
+        let mut xs = Vec::with_capacity(obstacles.len() * 2);
+        let mut ys = Vec::with_capacity(obstacles.len() * 2);
+        for (index, rect) in obstacles.iter().enumerate() {
+            xs.extend([(rect.min.x - LINE, index), (rect.max.x + LINE, index)]);
+            ys.extend([(rect.min.y - LINE, index), (rect.max.y + LINE, index)]);
+        }
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ObstacleLines { xs, ys }
+    }
+}
+
+/// `along`, already sorted, and `own` together, sorted, with values closer
+/// than a hundredth of a unit taken as one.
+fn lines(along: impl Iterator<Item = f32>, mut own: Vec<f32>) -> Vec<f32> {
+    own.sort_by(f32::total_cmp);
+    let mut own = own.into_iter().peekable();
+    let mut values = Vec::new();
+    for value in along {
+        while let Some(before) = own.next_if(|own| own.total_cmp(&value).is_lt()) {
+            values.push(before);
+        }
+        values.push(value);
+    }
+    values.extend(own);
     values.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     values
 }
@@ -124,6 +159,8 @@ fn index_of(lines: &[f32], value: f32) -> usize {
 struct Scratch {
     /// The current search, which no entry is stamped with until it writes.
     search: u32,
+    /// Per obstacle: when it was found to be one the route goes around.
+    avoided: Vec<u32>,
     /// Per point: when the step after it in x, and in y, was found to pass
     /// through a block.
     blocked: Vec<[u32; 2]>,
@@ -145,9 +182,8 @@ struct Visit {
 const NOWHERE: u32 = u32::MAX;
 
 impl Scratch {
-    /// Start a search over `cells` points of a grid.
-    fn begin(&mut self, cells: usize) {
-        assert!(cells * 4 < NOWHERE as usize, "a grid too large to search");
+    /// Start a search among `obstacles`, going around the ones in `avoid`.
+    fn begin(&mut self, obstacles: usize, avoid: &[usize]) {
         self.search = self.search.wrapping_add(1);
         if self.search == 0 {
             // Every stamp has been used: start again from nothing.
@@ -156,6 +192,25 @@ impl Scratch {
                 ..Scratch::default()
             };
         }
+        if self.avoided.len() < obstacles {
+            self.avoided.resize(obstacles, 0);
+        }
+        for &index in avoid {
+            self.avoided[index] = self.search;
+        }
+    }
+
+    /// Of `lines`, those alongside what the route goes around.
+    fn kept<'a>(&'a self, lines: &'a [(f32, usize)]) -> impl Iterator<Item = f32> + 'a {
+        lines
+            .iter()
+            .filter(|&&(_, obstacle)| self.avoided[obstacle] == self.search)
+            .map(|&(value, _)| value)
+    }
+
+    /// Make room for the search's grid of `cells` points.
+    fn grid(&mut self, cells: usize) {
+        assert!(cells * 4 < NOWHERE as usize, "a grid too large to search");
         if self.blocked.len() < cells {
             self.blocked.resize(cells, [0; 2]);
         }
@@ -215,10 +270,16 @@ fn queued(cost: f32, state: u32) -> Reverse<u64> {
 /// `None` when there is no way through.
 #[cfg(test)]
 fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
-    route_with(&mut Scratch::default(), obstacles, request)
+    let lines = ObstacleLines::new(obstacles);
+    route_with(&mut Scratch::default(), &lines, obstacles, request)
 }
 
-fn route_with(scratch: &mut Scratch, obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
+fn route_with(
+    scratch: &mut Scratch,
+    along: &ObstacleLines,
+    obstacles: &[Rect],
+    request: &Request,
+) -> Option<Vec<Vec2>> {
     let mut blocks: Vec<Rect> = request
         .avoid
         .iter()
@@ -228,14 +289,12 @@ fn route_with(scratch: &mut Scratch, obstacles: &[Rect], request: &Request) -> O
     blocks.push(request.from.bounds);
     blocks.push(request.to.bounds);
 
+    // Lines alongside everything it goes around and its own ends, and through
+    // its ports.
+    scratch.begin(obstacles.len(), &request.avoid);
     let mut xs = Vec::new();
     let mut ys = Vec::new();
-    let around = request
-        .avoid
-        .iter()
-        .map(|&index| &obstacles[index])
-        .chain([&request.from.bounds, &request.to.bounds]);
-    for rect in around {
+    for rect in [&request.from.bounds, &request.to.bounds] {
         xs.extend([rect.min.x - LINE, rect.max.x + LINE]);
         ys.extend([rect.min.y - LINE, rect.max.y + LINE]);
     }
@@ -243,7 +302,10 @@ fn route_with(scratch: &mut Scratch, obstacles: &[Rect], request: &Request) -> O
         xs.push(port.at.x);
         ys.push(port.at.y);
     }
-    let (xs, ys) = (lines(xs), lines(ys));
+    let (xs, ys) = (
+        lines(scratch.kept(&along.xs), xs),
+        lines(scratch.kept(&along.ys), ys),
+    );
     let (nx, ny) = (xs.len(), ys.len());
     let point = |ix: usize, iy: usize| Vec2::new(xs[ix], ys[iy]);
     let state = |ix: usize, iy: usize, heading: Heading| ((iy * nx + ix) * 4 + heading) as u32;
@@ -251,7 +313,7 @@ fn route_with(scratch: &mut Scratch, obstacles: &[Rect], request: &Request) -> O
     // Which steps of the grid pass through a block, worked out a block at a
     // time over just the lines it covers: axis 0 for the step from a point to
     // the one after it in x, axis 1 in y.
-    scratch.begin(nx * ny);
+    scratch.grid(nx * ny);
     // The lines strictly inside `lo..hi`, and the steps between lines that
     // reach into it.
     let inside = |lines: &[f32], lo: f32, hi: f32| {
@@ -405,6 +467,7 @@ fn corners(points: Vec<Vec2>) -> Vec<Vec2> {
 /// `n`th link from the `t`th, which spreads the long searches more evenly than
 /// handing each thread a run of links next to one another would.
 pub fn route_all(obstacles: &[Rect], requests: &[Request]) -> Vec<Option<Vec<Vec2>>> {
+    let along = &ObstacleLines::new(obstacles);
     let pool = ComputeTaskPool::get_or_init(TaskPool::default);
     let threads = pool.thread_num().clamp(1, requests.len().max(1));
     let shares = pool.scope(|scope| {
@@ -415,7 +478,7 @@ pub fn route_all(obstacles: &[Rect], requests: &[Request]) -> Vec<Option<Vec<Vec
                     .iter()
                     .skip(first)
                     .step_by(threads)
-                    .map(|request| route_with(&mut scratch, obstacles, request))
+                    .map(|request| route_with(&mut scratch, along, obstacles, request))
                     .collect::<Vec<_>>()
             });
         }
@@ -550,6 +613,18 @@ mod test_estate_route {
         points
             .windows(2)
             .all(|pair| pair[0].x == pair[1].x || pair[0].y == pair[1].y)
+    }
+
+    #[test]
+    fn a_links_own_lines_are_merged_into_the_sorted_ones_in_order() {
+        let along = [-40.0, 0.0, 10.0, 10.005, 50.0];
+        let own = vec![60.0, -50.0, 10.0, 49.999, 0.0, -40.0];
+        assert_eq!(
+            lines(along.into_iter(), own),
+            [-50.0, -40.0, 0.0, 10.0, 49.999, 60.0]
+        );
+        assert_eq!(lines([].into_iter(), vec![2.0, 1.0]), [1.0, 2.0]);
+        assert_eq!(lines([1.0, 2.0].into_iter(), vec![]), [1.0, 2.0]);
     }
 
     #[test]
