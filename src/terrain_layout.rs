@@ -22,8 +22,8 @@
 use crate::drag::Dragging;
 use crate::terrain::{TerrainMember, TerrainRegion};
 use bevy::prelude::*;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Clearance (world units) required between two non-nested terrain rims, so the
@@ -151,10 +151,9 @@ pub fn relax_terrain_overlap(
 
     // A dragged node distends its terrain's rim arbitrarily; separating on that
     // would catapult every other member of the terrain. Don't fight the user.
-    let held: HashSet<Vec<String>> = dragged.iter().map(TerrainMember::keys).collect();
     let holds_dragged: Vec<bool> = visible
         .iter()
-        .map(|region| held.iter().any(|keys| region.contains_path(keys)))
+        .map(|region| dragged.iter().any(|member| region.holds(member)))
         .collect();
 
     // How far each region is pushed, which is how far each of its members is.
@@ -177,11 +176,10 @@ pub fn relax_terrain_overlap(
     let limit = MAX_RELAX_SPEED * dt;
     for (member, mut transform) in members.iter_mut() {
         // A member goes with its own terrain and with every one around that.
-        let keys = member.keys();
         let offset: Vec2 = visible
             .iter()
             .zip(&pushes)
-            .filter(|(region, _)| region.contains_path(&keys))
+            .filter(|(region, _)| region.holds(member))
             .map(|(_, push)| *push)
             .sum();
         // Most members aren't pushed, and are left unwritten.

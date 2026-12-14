@@ -148,9 +148,14 @@ impl TerrainRegion {
         self.path.len() == other.path.len() && self.parent_path() == other.parent_path()
     }
 
-    /// Whether `keys` names this region or one of its descendants.
-    pub fn contains_path(&self, keys: &[String]) -> bool {
-        keys.starts_with(&self.path)
+    /// Whether `member` is in this region or in one inside it.
+    pub fn holds(&self, member: &TerrainMember) -> bool {
+        member.segments.len() >= self.path.len()
+            && member
+                .segments
+                .iter()
+                .zip(&self.path)
+                .all(|((key, _), wanted)| key == wanted)
     }
 
     /// Rim radius along the bearing from this region's centroid toward `point`,
@@ -430,17 +435,12 @@ pub fn update_terrain_bounds(
         }
         positions.clear();
         if let Some(indices) = by_prefix.get(&hasher.finish()) {
-            positions.extend(indices.iter().map(|&index| visible[index]).filter_map(
-                |(position, member)| {
-                    let inside = member.segments.len() >= region.path.len()
-                        && member
-                            .segments
-                            .iter()
-                            .zip(&region.path)
-                            .all(|((key, _), wanted)| key == wanted);
-                    inside.then_some(position)
-                },
-            ));
+            positions.extend(
+                indices
+                    .iter()
+                    .map(|&index| visible[index])
+                    .filter_map(|(position, member)| region.holds(member).then_some(position)),
+            );
         }
 
         if positions.is_empty() {
@@ -751,12 +751,19 @@ mod test {
     }
 
     #[test]
-    fn contains_path_matches_self_and_descendants() {
+    fn a_region_holds_its_members_and_theirs() {
+        let member = |keys: &[&str]| TerrainMember {
+            segments: keys
+                .iter()
+                .map(|key| (key.to_string(), String::new()))
+                .collect(),
+        };
         let parent = region(&["a"], [100.0; RIM]);
-        assert!(parent.contains_path(&["a".to_string()]));
-        assert!(parent.contains_path(&["a".to_string(), "b".to_string()]));
-        assert!(!parent.contains_path(&["b".to_string()]));
-        assert!(!parent.contains_path(&[]));
+        assert!(parent.holds(&member(&["a"])));
+        assert!(parent.holds(&member(&["a", "b"])));
+        assert!(!parent.holds(&member(&["b"])));
+        assert!(!parent.holds(&member(&["b", "a"])));
+        assert!(!parent.holds(&member(&[])));
     }
 
     #[test]
