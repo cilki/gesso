@@ -40,7 +40,6 @@ use crate::estate::{EstateNode, Presence};
 use crate::graph::Graph;
 use crate::terrain::{BASE_PADDING, LEVEL_PADDING, enclosing_rim, rim_bounds};
 use bevy::math::FloatOrd;
-use bevy::platform::collections::HashMap as FastMap;
 use bevy::prelude::*;
 use std::collections::HashMap;
 
@@ -140,38 +139,134 @@ fn apart(a: &Span, b: &Span) -> i32 {
 }
 
 /// Rectangles on the lattice, and which of them has each step of it.
+///
+/// Which has each step is kept in a dense grid over `area`, which grows to
+/// take in whatever is put down. Packing asks about every step around
+/// everything once per rectangle, so this is where it spends its time.
 struct Lattice {
     spans: Vec<Option<Span>>,
-    taken: FastMap<(i32, i32), usize>,
+    area: Span,
+    taken: Vec<Option<usize>>,
 }
 
 impl Lattice {
+    fn new(count: usize) -> Self {
+        Self {
+            spans: vec![None; count],
+            area: Span {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            taken: Vec::new(),
+        }
+    }
+
+    /// Which rectangle has the step at `(x, y)`, if any does.
+    fn owner(&self, x: i32, y: i32) -> Option<usize> {
+        let (dx, dy) = (x - self.area.x, y - self.area.y);
+        if dx < 0 || dy < 0 || dx >= self.area.w || dy >= self.area.h {
+            return None;
+        }
+        self.taken[(dy * self.area.w + dx) as usize]
+    }
+
     /// Whether `unit` could be at `span`: nothing else has any of it.
     fn free(&self, unit: usize, span: &Span) -> bool {
         (span.y..span.y + span.h).all(|y| {
-            (span.x..span.x + span.w)
-                .all(|x| self.taken.get(&(x, y)).is_none_or(|owner| *owner == unit))
+            (span.x..span.x + span.w).all(|x| self.owner(x, y).is_none_or(|owner| owner == unit))
         })
     }
 
-    fn lift(&mut self, unit: usize) {
-        let Some(span) = self.spans[unit].take() else {
-            return;
-        };
+    /// Every place a `w` by `h` rectangle with its top left corner between
+    /// `from` and `to` (both inclusive) could be put for `unit`, row by row.
+    ///
+    /// A step that something else has rules out every place in the row that
+    /// would cover it, so the search jumps past it instead of trying each of
+    /// them in turn: most places around a packed lattice are taken.
+    fn free_places(
+        &self,
+        unit: usize,
+        w: i32,
+        h: i32,
+        from: (i32, i32),
+        to: (i32, i32),
+    ) -> impl Iterator<Item = Span> + '_ {
+        (from.1..=to.1).flat_map(move |y| {
+            let mut x = from.0;
+            std::iter::from_fn(move || {
+                while x <= to.0 {
+                    // The rightmost column of the place that something else
+                    // has a step in.
+                    let blocked = (x..x + w).rev().find(|&column| {
+                        (y..y + h).any(|row| self.owner(column, row).is_some_and(|o| o != unit))
+                    });
+                    match blocked {
+                        Some(column) => x = column + 1,
+                        None => {
+                            x += 1;
+                            return Some(Span { x: x - 1, y, w, h });
+                        }
+                    }
+                }
+                None
+            })
+        })
+    }
+
+    /// Give every step of `span` to `owner`.
+    fn fill(&mut self, span: &Span, owner: Option<usize>) {
         for y in span.y..span.y + span.h {
+            let row = (y - self.area.y) * self.area.w - self.area.x;
             for x in span.x..span.x + span.w {
-                self.taken.remove(&(x, y));
+                self.taken[(row + x) as usize] = owner;
             }
+        }
+    }
+
+    /// Grow the grid to take in `span`, with room to spare so that growing
+    /// outward a step at a time doesn't copy it every time.
+    fn reach(&mut self, span: &Span) {
+        let area = self.area;
+        if span.x >= area.x
+            && span.y >= area.y
+            && span.x + span.w <= area.x + area.w
+            && span.y + span.h <= area.y + area.h
+        {
+            return;
+        }
+        // Everything it had and the span, and as much again on every side.
+        let spare = area.w.max(area.h).max(span.w).max(span.h).max(8);
+        let left = area.x.min(span.x) - spare;
+        let top = area.y.min(span.y) - spare;
+        let grown = Span {
+            x: left,
+            y: top,
+            w: (area.x + area.w).max(span.x + span.w) + spare - left,
+            h: (area.y + area.h).max(span.y + span.h) + spare - top,
+        };
+        let mut taken = vec![None; (grown.w * grown.h) as usize];
+        for y in 0..area.h {
+            let from = (y * area.w) as usize;
+            let to = ((area.y + y - grown.y) * grown.w + area.x - grown.x) as usize;
+            taken[to..to + area.w as usize]
+                .copy_from_slice(&self.taken[from..from + area.w as usize]);
+        }
+        self.area = grown;
+        self.taken = taken;
+    }
+
+    fn lift(&mut self, unit: usize) {
+        if let Some(span) = self.spans[unit].take() {
+            self.fill(&span, None);
         }
     }
 
     fn put(&mut self, unit: usize, span: Span) {
         self.lift(unit);
-        for y in span.y..span.y + span.h {
-            for x in span.x..span.x + span.w {
-                self.taken.insert((x, y), unit);
-            }
-        }
+        self.reach(&span);
+        self.fill(&span, Some(unit));
         self.spans[unit] = Some(span);
     }
 
@@ -235,10 +330,7 @@ pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, 
             .sum()
     };
 
-    let mut lattice = Lattice {
-        spans: vec![None; count],
-        taken: FastMap::default(),
-    };
+    let mut lattice = Lattice::new(count);
     for _ in 0..count {
         // Next is the one with the most links to what is down, then the most
         // links, then the biggest, then the first.
@@ -262,7 +354,7 @@ pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, 
         };
         let (w, h) = (sizes[unit].0.max(1), sizes[unit].1.max(1));
 
-        if lattice.taken.is_empty() {
+        if lattice.spans.iter().all(Option::is_none) {
             lattice.put(unit, Span { x: 0, y: 0, w, h });
             continue;
         }
@@ -271,9 +363,8 @@ pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, 
         // The best of the free places, the lower the better: what its links
         // cost there, how big the whole becomes, how far up and to the left
         // it grows it, and then the row and the column.
-        let span = ((top - h)..=bottom)
-            .flat_map(|y| ((left - w)..=right).map(move |x| Span { x, y, w, h }))
-            .filter(|span| lattice.free(unit, span))
+        let span = lattice
+            .free_places(unit, w, h, (left - w, top - h), (right, bottom))
             .min_by_key(|span| {
                 let width = (right.max(span.x + w) - left.min(span.x)) as f32;
                 let height = (bottom.max(span.y + h) - top.min(span.y)) as f32;
@@ -323,7 +414,7 @@ pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, 
                     let (saved, other) = if lattice.free(unit, &there) {
                         (here - cost(&lattice, unit, &there, None), None)
                     } else {
-                        let Some(&other) = lattice.taken.get(&(x, y)) else {
+                        let Some(other) = lattice.owner(x, y) else {
                             continue;
                         };
                         if other == unit || lattice.spans[other] != Some(there) {
