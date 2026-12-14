@@ -48,7 +48,7 @@ use crate::node::{
 };
 use crate::node_panel::ActiveNodePanel;
 use crate::terrain::{
-    TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
+    RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
     rim_bounds, update_terrain_bounds,
 };
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
@@ -931,6 +931,41 @@ pub struct RouteCache {
     obstacles: Vec<Rect>,
     requests: Vec<Request>,
     routes: Vec<Option<Vec<Vec2>>>,
+    /// Everything the links on screen were last placed from. While it stays
+    /// the same, so does everything worked out from it, labels included.
+    scale: f32,
+    ends: Vec<SeenEnd>,
+    links: Vec<SeenLink>,
+}
+
+/// A link end as [`place_links`] last saw it.
+#[derive(PartialEq)]
+struct SeenEnd {
+    id: NodeId,
+    path: String,
+    terrain: bool,
+    shape: EndShape,
+}
+
+/// Where an end is and how big: a node's centre and radius, or an open
+/// composite's centre and the centre and rim of its terrain.
+type EndShape = (Vec2, f32, Option<(Vec2, [f32; RIM])>);
+
+/// A link as [`place_links`] last saw it: its label, its ends, its colour and
+/// how long its label is.
+type SeenLink = (Entity, NodeId, NodeId, Color, usize);
+
+impl LinkEnd<'_> {
+    fn shape(&self) -> EndShape {
+        match *self {
+            LinkEnd::Node { center, radius } => (center, radius, None),
+            LinkEnd::Terrain { center, region } => (
+                center,
+                0.0,
+                region.map(|region| (region.centroid, region.radii)),
+            ),
+        }
+    }
 }
 
 /// How much of a link running along `direction` a label of `chars` characters
@@ -1122,16 +1157,14 @@ pub fn place_links(
 ) {
     let scale = view_scale(&view);
 
-    // Everything on screen, as an end and as something to go around.
-    let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
-    let mut obstacles = Vec::new();
+    // Everything on screen: an end, and something to go around.
+    let mut present: Vec<(NodeId, &str, bool, LinkEnd)> = Vec::new();
     for (id, node, transform, hitbox) in &nodes {
         let end = LinkEnd::Node {
             center: transform.translation.truncate(),
             radius: hitbox.radius + LINK_NODE_GAP,
         };
-        ends.insert(*id, (end, node.path.as_str()));
-        obstacles.push((end.routed(false).bounds, *id, node.path.as_str(), false));
+        present.push((*id, node.path.as_str(), false, end));
     }
     for (id, transform, terrain) in &terrains {
         let end = LinkEnd::Terrain {
@@ -1142,8 +1175,49 @@ pub fn place_links(
                 .iter()
                 .find(|region| region.path.last() == Some(&terrain.path)),
         };
-        ends.insert(*id, (end, terrain.path.as_str()));
-        obstacles.push((end.routed(false).bounds, *id, terrain.path.as_str(), true));
+        present.push((*id, terrain.path.as_str(), true, end));
+    }
+    let seen_links: Vec<SeenLink> = links
+        .iter()
+        .map(|(entity, link, ..)| (entity, link.from, link.to, link.color, link.chars))
+        .collect();
+
+    // With nothing moved, every route, label and transform is already where
+    // this would put it. Working that out again is most of an idle frame:
+    // each link's obstacles alone are every link against every end.
+    let unchanged = cache.scale == scale
+        && cache.links == seen_links
+        && cache.ends.len() == present.len()
+        && cache
+            .ends
+            .iter()
+            .zip(&present)
+            .all(|(seen, (id, path, terrain, end))| {
+                seen.id == *id
+                    && seen.path == *path
+                    && seen.terrain == *terrain
+                    && seen.shape == end.shape()
+            });
+    if unchanged {
+        return;
+    }
+    cache.scale = scale;
+    cache.links = seen_links;
+    cache.ends = present
+        .iter()
+        .map(|(id, path, terrain, end)| SeenEnd {
+            id: *id,
+            path: path.to_string(),
+            terrain: *terrain,
+            shape: end.shape(),
+        })
+        .collect();
+
+    let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
+    let mut obstacles = Vec::new();
+    for &(id, path, terrain, end) in &present {
+        ends.insert(id, (end, path));
+        obstacles.push((end.routed(false).bounds, id, path, terrain));
     }
 
     let mut shown = Vec::new();
@@ -2350,6 +2424,37 @@ mod test_estate {
                 }),
                 "{ends:?} around {web}"
             );
+        }
+
+        #[test]
+        fn a_link_is_placed_again_when_an_end_moves_and_left_alone_otherwise() {
+            let mut app = app(r#"Estate([
+                Host(id: "web"),
+                Bucket(id: "assets"),
+                Link(from: "web", to: "assets", label: "reads"),
+            ])"#);
+            settle(&mut app);
+            let before = app.world().resource::<LinkRoutes>().0.clone();
+            assert_eq!(before.len(), 1);
+
+            // Nothing moved: nothing is placed again.
+            let tick = app.world().resource_ref::<LinkRoutes>().last_changed();
+            app.update();
+            assert_eq!(
+                app.world().resource_ref::<LinkRoutes>().last_changed(),
+                tick
+            );
+
+            // An end moved: the link follows it.
+            let web = node(&mut app, "web");
+            app.world_mut()
+                .get_mut::<Transform>(web)
+                .unwrap()
+                .translation
+                .y += 500.0;
+            app.update();
+            let after = app.world().resource::<LinkRoutes>().0.clone();
+            assert_ne!(after[0].points, before[0].points);
         }
 
         #[test]
