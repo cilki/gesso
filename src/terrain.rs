@@ -241,13 +241,19 @@ pub fn rebuild_terrains(
     labels: Query<(Entity, &TerrainLabel)>,
     mut last_signature: Local<Option<u64>>,
 ) {
-    // A stable hash of the membership. Hashing the paths rather than the
-    // members means a node whose group changed also triggers a rebuild.
-    let mut paths: Vec<Vec<String>> = members.iter().map(|(member, _)| member.keys()).collect();
-    paths.sort_unstable();
-    let mut hasher = DefaultHasher::new();
-    paths.hash(&mut hasher);
-    let signature = hasher.finish();
+    // A hash of the membership. Hashing the paths rather than the members
+    // means a node whose group changed also triggers a rebuild. The paths'
+    // hashes are summed, so the order the query yields them in doesn't
+    // matter, and nothing is copied or sorted in the frames (nearly all of
+    // them) where nothing changed.
+    let signature = members.iter().fold(0u64, |signature, (member, _)| {
+        let mut hasher = DefaultHasher::new();
+        for (key, _) in &member.segments {
+            key.hash(&mut hasher);
+        }
+        member.segments.len().hash(&mut hasher);
+        signature.wrapping_add(hasher.finish())
+    });
     if *last_signature == Some(signature) {
         return;
     }
@@ -384,13 +390,27 @@ pub fn update_terrain_bounds(
         (Without<TerrainRegion>, Without<TerrainMember>),
     >,
 ) {
-    // Member positions keyed by their group path. Hidden members are left out
-    // so a region whose members are all filtered away stops tracking them.
-    let member_paths: Vec<(Vec2, Vec<String>)> = members
+    // Visible members, and under the hash of each prefix of their path the
+    // ones it is a prefix of, in query order. Hidden members are left out so a
+    // region whose members are all filtered away stops tracking them. Looking
+    // a region up by the hash of its path touches only its own members rather
+    // than every member for every region.
+    let visible: Vec<(Vec2, &TerrainMember)> = members
         .iter()
         .filter(|(_, _, visibility)| *visibility != Some(&Visibility::Hidden))
-        .map(|(member, transform, _)| (transform.translation.truncate(), member.keys()))
+        .map(|(member, transform, _)| (transform.translation.truncate(), member))
         .collect();
+    let mut by_prefix: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (index, (_, member)) in visible.iter().enumerate() {
+        // The empty prefix too: a region with no path holds every member.
+        let mut hasher = DefaultHasher::new();
+        by_prefix.entry(hasher.finish()).or_default().push(index);
+        for (key, _) in &member.segments {
+            key.hash(&mut hasher);
+            by_prefix.entry(hasher.finish()).or_default().push(index);
+        }
+    }
+    let mut positions: Vec<Vec2> = Vec::new();
 
     let t = (LERP_RATE * time.delta_secs()).clamp(0.0, 1.0);
 
@@ -403,13 +423,27 @@ pub fn update_terrain_bounds(
 
     for (mut region, mesh_handle, mut transform, mut visibility) in regions.iter_mut() {
         // Descendant member positions: those whose path starts with this terrain.
-        let members: Vec<Vec2> = member_paths
-            .iter()
-            .filter(|(_, path)| region.contains_path(path))
-            .map(|(pos, _)| *pos)
-            .collect();
+        // The hash only narrows them down; the keys are still compared.
+        let mut hasher = DefaultHasher::new();
+        for key in &region.path {
+            key.hash(&mut hasher);
+        }
+        positions.clear();
+        if let Some(indices) = by_prefix.get(&hasher.finish()) {
+            positions.extend(indices.iter().map(|&index| visible[index]).filter_map(
+                |(position, member)| {
+                    let inside = member.segments.len() >= region.path.len()
+                        && member
+                            .segments
+                            .iter()
+                            .zip(&region.path)
+                            .all(|((key, _), wanted)| key == wanted);
+                    inside.then_some(position)
+                },
+            ));
+        }
 
-        if members.is_empty() {
+        if positions.is_empty() {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
             }
@@ -421,7 +455,7 @@ pub fn update_terrain_bounds(
         }
 
         let padding = BASE_PADDING + (levels.0.saturating_sub(region.depth)) as f32 * LEVEL_PADDING;
-        let (target_centroid, smoothed) = enclosing_rim(&members, padding);
+        let (target_centroid, smoothed) = enclosing_rim(&positions, padding);
 
         // Ease current bounds toward the (rounded) target.
         region.centroid = region.centroid.lerp(target_centroid, t);
