@@ -17,8 +17,8 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Number of rim vertices used to approximate each terrain blob.
@@ -173,11 +173,10 @@ impl TerrainRegion {
     }
 }
 
-/// A world-space name label for a terrain, matched to its region by `path`.
+/// A world-space name label for a terrain: a child of its region, so it goes
+/// wherever the region does, is hidden with it and despawned with it.
 #[derive(Component)]
-pub struct TerrainLabel {
-    pub path: Vec<String>,
-}
+pub struct TerrainLabel;
 
 /// Where around the rim a direction vector points, in buckets: the whole part
 /// is the bucket it falls in, the rest how far it is toward the next. `0` for
@@ -243,7 +242,6 @@ pub fn rebuild_terrains(
     mut materials: ResMut<Assets<ColorMaterial>>,
     members: Query<(&TerrainMember, &Transform)>,
     regions: Query<(Entity, &TerrainRegion)>,
-    labels: Query<(Entity, &TerrainLabel)>,
     mut last_signature: Local<Option<u64>>,
 ) {
     // A hash of the membership. Hashing the paths rather than the members
@@ -283,13 +281,8 @@ pub fn rebuild_terrains(
         }
     }
 
-    // Despawn regions/labels that are no longer wanted, which leaves the
-    // newly wanted ones in the map.
-    for (entity, label) in labels.iter() {
-        if !wanted.contains_key(&label.path) {
-            commands.entity(entity).despawn();
-        }
-    }
+    // Despawn regions (and their labels) that are no longer wanted, which
+    // leaves the newly wanted ones in the map.
     for (entity, region) in regions.iter() {
         if wanted.remove(&region.path).is_none() {
             commands.entity(entity).despawn();
@@ -307,7 +300,7 @@ pub fn rebuild_terrains(
         let centroid = sum / count;
         commands.spawn((
             TerrainRegion {
-                path: path.clone(),
+                path,
                 depth,
                 centroid,
                 radii,
@@ -315,13 +308,14 @@ pub fn rebuild_terrains(
             Mesh2d(mesh),
             MeshMaterial2d(materials.add(ColorMaterial::from(fill))),
             Transform::from_xyz(centroid.x, centroid.y, z),
-        ));
-        commands.spawn((
-            TerrainLabel { path },
-            Text2d::new(name),
-            TextFont::from_font_size(18.0),
-            TextColor(label_color),
-            Transform::from_xyz(centroid.x, centroid.y, LABEL_Z),
+            children![(
+                TerrainLabel,
+                Text2d::new(name),
+                TextFont::from_font_size(18.0),
+                TextColor(label_color),
+                // In front of every fill, wherever its own region is.
+                Transform::from_xyz(0.0, 0.0, LABEL_Z - z),
+            )],
         ));
     }
 }
@@ -386,17 +380,28 @@ pub fn update_terrain_bounds(
     levels: Res<TerrainLevels>,
     placement: Res<TerrainLabelPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut regions: Query<(&mut TerrainRegion, &Mesh2d, &mut Transform, &mut Visibility)>,
-    // `Without<TerrainRegion>` here and `Without<TerrainMember>` on the labels
-    // are what keep these three `Transform` accesses disjoint; dropping either
-    // is a runtime B0001 panic, not a compile error.
+    mut regions: Query<(
+        &mut TerrainRegion,
+        &Mesh2d,
+        &mut Transform,
+        &mut Visibility,
+        Option<&Children>,
+    )>,
+    // `Without<TerrainRegion>` here and on the labels, and
+    // `Without<TerrainMember>` on the labels, are what keep these three
+    // `Transform` accesses disjoint; dropping one is a runtime B0001 panic,
+    // not a compile error.
     members: Query<
         (Ref<TerrainMember>, Ref<Transform>, Option<Ref<Visibility>>),
         Without<TerrainRegion>,
     >,
     mut labels: Query<
-        (Ref<TerrainLabel>, &mut Transform, &mut Visibility),
-        (Without<TerrainRegion>, Without<TerrainMember>),
+        &mut Transform,
+        (
+            With<TerrainLabel>,
+            Without<TerrainRegion>,
+            Without<TerrainMember>,
+        ),
     >,
     mut removed_members: RemovedComponents<TerrainMember>,
     mut removed_visibilities: RemovedComponents<Visibility>,
@@ -417,10 +422,9 @@ pub fn update_terrain_bounds(
         })
         || regions
             .iter_mut()
-            .any(|(region, _, transform, visibility)| {
+            .any(|(region, _, transform, visibility, _)| {
                 region.is_changed() || transform.is_changed() || visibility.is_changed()
-            })
-        || labels.iter().any(|(label, _, _)| label.is_changed());
+            });
     if *settled && !changed {
         return;
     }
@@ -450,14 +454,7 @@ pub fn update_terrain_bounds(
     }
     let mut positions: Vec<Vec2> = Vec::new();
 
-    // Where each terrain's label should sit (top of its blob), filled while we
-    // update regions and consumed afterwards.
-    let mut label_anchors: HashMap<Vec<String>, Vec2> = HashMap::new();
-    // Regions with no visible members are hidden rather than despawned, so
-    // their bounds are still correct when their members come back.
-    let mut hidden_paths: HashSet<Vec<String>> = HashSet::new();
-
-    for (mut region, mesh_handle, mut transform, mut visibility) in regions.iter_mut() {
+    for (mut region, mesh_handle, mut transform, mut visibility, children) in regions.iter_mut() {
         // Descendant member positions: those whose path starts with this terrain.
         // The hash only narrows them down; the keys are still compared.
         let mut hasher = DefaultHasher::new();
@@ -474,12 +471,14 @@ pub fn update_terrain_bounds(
             );
         }
 
+        // Regions with no visible members are hidden rather than despawned,
+        // so their bounds are still correct when their members come back.
+        // Their labels are hidden with them.
         if positions.is_empty() {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
                 *settled = false;
             }
-            hidden_paths.insert(region.path.clone());
             continue;
         }
         if *visibility != Visibility::Inherited {
@@ -518,26 +517,11 @@ pub fn update_terrain_bounds(
         // Place the label against the blob's top edge (inside it, by
         // default). `RIM / 4` is the bucket pointing straight up (+Y), so its
         // radius is the local top.
-        let top_radius = region.radii[RIM / 4];
-        label_anchors.insert(
-            region.path.clone(),
-            region.centroid + Vec2::new(0.0, top_radius * placement.top_fraction + placement.lift),
-        );
-    }
-
-    for (label, mut transform, mut visibility) in labels.iter_mut() {
-        if let Some(anchor) = label_anchors.get(&label.path) {
-            transform.translation.x = anchor.x;
-            transform.translation.y = anchor.y;
-        }
-        let hidden = hidden_paths.contains(&label.path);
-        let wanted = if hidden {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        if *visibility != wanted {
-            *visibility = wanted;
+        let top = region.radii[RIM / 4] * placement.top_fraction + placement.lift;
+        for &child in children.into_iter().flatten() {
+            if let Ok(mut label) = labels.get_mut(child) {
+                label.translation.y = top;
+            }
         }
     }
 }
@@ -769,12 +753,17 @@ mod test {
         regions
     }
 
+    /// The path of the region each label is on.
     fn labels(app: &mut App) -> Vec<String> {
         let world = app.world_mut();
-        let mut labels: Vec<_> = world
-            .query::<&TerrainLabel>()
+        let parents: Vec<Entity> = world
+            .query_filtered::<&ChildOf, With<TerrainLabel>>()
             .iter(world)
-            .map(|label| label.path.join("/"))
+            .map(ChildOf::parent)
+            .collect();
+        let mut labels: Vec<_> = parents
+            .into_iter()
+            .map(|region| world.get::<TerrainRegion>(region).unwrap().path.join("/"))
             .collect();
         labels.sort();
         labels

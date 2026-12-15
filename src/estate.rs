@@ -3143,17 +3143,22 @@ mod test_estate {
                     }
                     assert_eq!(grown > 0, open_all, "{name}");
 
-                    // A name is a line of text around where its label is.
-                    for (label, transform) in world
-                        .query::<(&crate::terrain::TerrainLabel, &Transform)>()
-                        .iter(world)
+                    // A name is a line of text around where its label is,
+                    // which is placed from the middle of its region.
+                    for (region, children) in
+                        world.query::<(&TerrainRegion, &Children)>().iter(world)
                     {
-                        let at = transform.translation.truncate();
-                        assert!(
-                            within(at - 12.0) && within(at + 12.0),
-                            "{name} open_all={open_all}: the name of {:?} is at {at}, out of {min}..{max}",
-                            label.path
-                        );
+                        for &child in children {
+                            let Some(label) = world.get::<Transform>(child) else {
+                                continue;
+                            };
+                            let at = region.centroid + label.translation.truncate();
+                            assert!(
+                                within(at - 12.0) && within(at + 12.0),
+                                "{name} open_all={open_all}: the name of {:?} is at {at}, out of {min}..{max}",
+                                region.path
+                            );
+                        }
                     }
 
                     for (node, transform) in world.query::<(&EstateNode, &Transform)>().iter(world)
