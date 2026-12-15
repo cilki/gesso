@@ -400,6 +400,21 @@ fn route_with(
     }
     // And arrives straight into the side it ends on.
     let arrivals = states(&request.to.ports, true);
+    // Something right up against the far end can shut every way into it, as
+    // happens while the estate glides into a new arrangement. Searching would
+    // find that out only after visiting every state there is.
+    let way_in = |arrival: u32| {
+        let cell = arrival as usize / 4;
+        let (ix, iy) = (cell % nx, cell / nx);
+        let back = reverse(arrival as usize % 4);
+        step(ix, iy, back).is_some() && open(scratch, ix, iy, back)
+    };
+    if !arrivals
+        .iter()
+        .any(|&arrival| starts.contains(&arrival) || way_in(arrival))
+    {
+        return None;
+    }
 
     // What is left to pay from a point, heading one way, to the nearest way
     // in, at the least: the distance there and the turns it takes to arrive
@@ -819,6 +834,28 @@ mod test_estate_route {
             avoid: vec![0, 1, 2, 3],
         };
         assert_eq!(route(&walls, &request), None);
+    }
+
+    #[test]
+    fn a_route_into_an_end_with_every_way_in_shut_is_not_searched_for() {
+        // Something over the far end's every port, as when a node glides
+        // across another on its way to its place.
+        let over = Rect::from_center_half_size(Vec2::new(1000.0, 0.0), Vec2::splat(100.0));
+        let request = Request {
+            from: node(Vec2::ZERO),
+            to: node(Vec2::new(1000.0, 0.0)),
+            avoid: vec![0],
+        };
+        let mut scratch = Scratch::default();
+        let lines = ObstacleLines::new(&[over]);
+        assert_eq!(route_with(&mut scratch, &lines, &[over], &request), None);
+        // Given up on before a single state was settled.
+        assert!(
+            scratch
+                .states
+                .iter()
+                .all(|visit| visit.closed != scratch.search)
+        );
     }
 
     #[test]
