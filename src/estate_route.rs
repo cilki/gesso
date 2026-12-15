@@ -147,19 +147,34 @@ impl ObstacleLines {
 }
 
 /// `along`, already sorted, and `own` together, sorted, with values closer
-/// than a hundredth of a unit taken as one.
-fn lines(along: impl Iterator<Item = f32>, mut own: Vec<f32>) -> Vec<f32> {
+/// than a hundredth of a unit taken as one. Each of `along`'s lines is handed
+/// to `placed` with the obstacle it runs along and where it ended up.
+fn lines(
+    along: impl Iterator<Item = (f32, usize)>,
+    mut own: Vec<f32>,
+    mut placed: impl FnMut(usize, usize),
+) -> Vec<f32> {
     own.sort_by(f32::total_cmp);
     let mut own = own.into_iter().peekable();
     let mut values = Vec::new();
-    for value in along {
-        while let Some(before) = own.next_if(|own| own.total_cmp(&value).is_lt()) {
-            values.push(before);
+    let push = |values: &mut Vec<f32>, value: f32| {
+        if !values
+            .last()
+            .is_some_and(|last: &f32| (value - last).abs() < 0.01)
+        {
+            values.push(value);
         }
-        values.push(value);
+        values.len() - 1
+    };
+    for (value, obstacle) in along {
+        while let Some(before) = own.next_if(|own| own.total_cmp(&value).is_lt()) {
+            push(&mut values, before);
+        }
+        placed(obstacle, push(&mut values, value));
     }
-    values.extend(own);
-    values.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    for value in own {
+        push(&mut values, value);
+    }
     values
 }
 
@@ -186,6 +201,9 @@ struct Scratch {
     search: u32,
     /// Per obstacle: when it was found to be one the route goes around.
     avoided: Vec<u32>,
+    /// Per obstacle the route goes around, in x and in y: where the grid line
+    /// before it and the one after it are among the route's lines.
+    spans: Vec<[[usize; 2]; 2]>,
     /// Per point: when the step after it in x, and in y, was found to pass
     /// through a block.
     blocked: Vec<[u32; 2]>,
@@ -226,11 +244,40 @@ impl Scratch {
     }
 
     /// Of `lines`, those alongside what the route goes around.
-    fn kept<'a>(&'a self, lines: &'a [(f32, usize)]) -> impl Iterator<Item = f32> + 'a {
+    fn kept<'a>(
+        avoided: &'a [u32],
+        search: u32,
+        lines: &'a [(f32, usize)],
+    ) -> impl Iterator<Item = (f32, usize)> + 'a {
         lines
             .iter()
-            .filter(|&&(_, obstacle)| self.avoided[obstacle] == self.search)
-            .map(|&(value, _)| value)
+            .filter(move |&&(_, obstacle)| avoided[obstacle] == search)
+            .copied()
+    }
+
+    /// The route's grid lines on `axis` (0 for x, 1 for y): `own` and those
+    /// alongside what it goes around, writing down where each obstacle's two
+    /// lines are among them.
+    fn lines(&mut self, along: &[(f32, usize)], own: Vec<f32>, axis: usize) -> Vec<f32> {
+        let Scratch {
+            search,
+            avoided,
+            spans,
+            ..
+        } = self;
+        if spans.len() < avoided.len() {
+            spans.resize(avoided.len(), [[0; 2]; 2]);
+        }
+        // An obstacle's line before it comes first, so once both have been
+        // seen the span holds the one before, then the one after.
+        lines(
+            Self::kept(avoided, *search, along),
+            own,
+            |obstacle, index| {
+                let span = &mut spans[obstacle][axis];
+                *span = [span[1], index];
+            },
+        )
     }
 
     /// Make room for the search's grid of `cells` points.
@@ -305,15 +352,6 @@ fn route_with(
     obstacles: &[Rect],
     request: &Request,
 ) -> Option<Vec<Vec2>> {
-    let mut blocks: Vec<Rect> = request
-        .avoid
-        .iter()
-        .map(|&index| obstacles[index].inflate(CLEARANCE))
-        .collect();
-    // Its own ends it may come right up to, but not cross.
-    blocks.push(request.from.bounds);
-    blocks.push(request.to.bounds);
-
     // Lines alongside everything it goes around and its own ends, and through
     // its ports.
     scratch.begin(obstacles.len(), &request.avoid);
@@ -328,8 +366,8 @@ fn route_with(
         ys.push(port.at.y);
     }
     let (xs, ys) = (
-        lines(scratch.kept(&along.xs), xs),
-        lines(scratch.kept(&along.ys), ys),
+        scratch.lines(&along.xs, xs, 0),
+        scratch.lines(&along.ys, ys, 1),
     );
     let (nx, ny) = (xs.len(), ys.len());
     let point = |ix: usize, iy: usize| Vec2::new(xs[ix], ys[iy]);
@@ -339,31 +377,54 @@ fn route_with(
     // time over just the lines it covers: axis 0 for the step from a point to
     // the one after it in x, axis 1 in y.
     scratch.grid(nx * ny);
-    // The lines strictly inside `lo..hi`. The steps between lines that reach
-    // into it are those from the line before the first of them to the last.
-    // Each is looked up once per block, not once per line it covers.
-    let inside = |lines: &[f32], lo: f32, hi: f32| {
-        lines.partition_point(|&v| v <= lo)..lines.partition_point(|&v| v < hi)
-    };
+    // The steps between lines that reach into a block are those from the line
+    // before the first line inside it to the last.
     let reaching = |inside: &std::ops::Range<usize>, count: usize| {
         inside.start.saturating_sub(1)..inside.end.min(count - 1)
     };
-    for block in &blocks {
-        let (in_x, in_y) = (
-            inside(&xs, block.min.x, block.max.x),
-            inside(&ys, block.min.y, block.max.y),
-        );
-        let (reach_x, reach_y) = (reaching(&in_x, nx), reaching(&in_y, ny));
-        for iy in in_y {
-            for ix in reach_x.clone() {
-                scratch.block(iy * nx + ix, 0);
+    let block =
+        |scratch: &mut Scratch, in_x: std::ops::Range<usize>, in_y: std::ops::Range<usize>| {
+            let (reach_x, reach_y) = (reaching(&in_x, nx), reaching(&in_y, ny));
+            for iy in in_y {
+                for ix in reach_x.clone() {
+                    scratch.block(iy * nx + ix, 0);
+                }
             }
-        }
-        for ix in in_x {
-            for iy in reach_y.clone() {
-                scratch.block(iy * nx + ix, 1);
+            for ix in in_x {
+                for iy in reach_y.clone() {
+                    scratch.block(iy * nx + ix, 1);
+                }
             }
+        };
+    // What it goes around is kept at a distance, less than that of the grid
+    // lines alongside it, so the lines inside one are found by stepping in
+    // from those two, which are never more than a line or two away.
+    let inside_span = |lines: &[f32], lo: f32, hi: f32, [before, after]: [usize; 2]| {
+        let mut start = before;
+        while lines[start] <= lo {
+            start += 1;
         }
+        let mut end = after + 1;
+        while lines[end - 1] >= hi {
+            end -= 1;
+        }
+        start..end
+    };
+    for &index in &request.avoid {
+        let rect = obstacles[index].inflate(CLEARANCE);
+        let [span_x, span_y] = scratch.spans[index];
+        let in_x = inside_span(&xs, rect.min.x, rect.max.x, span_x);
+        let in_y = inside_span(&ys, rect.min.y, rect.max.y, span_y);
+        block(scratch, in_x, in_y);
+    }
+    // Its own ends it may come right up to, but not cross.
+    let inside = |lines: &[f32], lo: f32, hi: f32| {
+        lines.partition_point(|&v| v <= lo)..lines.partition_point(|&v| v < hi)
+    };
+    for rect in [request.from.bounds, request.to.bounds] {
+        let in_x = inside(&xs, rect.min.x, rect.max.x);
+        let in_y = inside(&ys, rect.min.y, rect.max.y);
+        block(scratch, in_x, in_y);
     }
     let open = |scratch: &Scratch, ix: usize, iy: usize, heading: Heading| match heading {
         0 => !scratch.is_blocked(iy * nx + ix, 0),
@@ -658,11 +719,22 @@ mod test_estate_route {
         let along = [-40.0, 0.0, 10.0, 10.005, 50.0];
         let own = vec![60.0, -50.0, 10.0, 49.999, 0.0, -40.0];
         assert_eq!(
-            lines(along.into_iter(), own),
+            lines(along.into_iter().map(|value| (value, 0)), own, |_, _| {}),
             [-50.0, -40.0, 0.0, 10.0, 49.999, 60.0]
         );
-        assert_eq!(lines([].into_iter(), vec![2.0, 1.0]), [1.0, 2.0]);
-        assert_eq!(lines([1.0, 2.0].into_iter(), vec![]), [1.0, 2.0]);
+        // Each obstacle's line is told where it went, merged ones included.
+        let mut placed = Vec::new();
+        lines(
+            [(-40.0, 0), (10.0, 1), (10.005, 0), (50.0, 1)].into_iter(),
+            vec![-50.0, 49.999],
+            |obstacle, index| placed.push((obstacle, index)),
+        );
+        assert_eq!(placed, [(0, 1), (1, 2), (0, 2), (1, 3)]);
+        assert_eq!(lines([].into_iter(), vec![2.0, 1.0], |_, _| {}), [1.0, 2.0]);
+        assert_eq!(
+            lines([(1.0, 0), (2.0, 0)].into_iter(), vec![], |_, _| {}),
+            [1.0, 2.0]
+        );
     }
 
     #[test]
