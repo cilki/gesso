@@ -36,37 +36,46 @@ impl Default for LayoutConfig {
 
 /// Apply Coulomb's law repulsion forces between all node pairs
 /// F_repel = k_repel / distance²
+///
+/// The push is the same both ways, so each pair is worked out once and given
+/// to both nodes, and each node's force is written once with its total.
 pub fn apply_repulsion_forces(
     mut nodes: Query<(&Transform, &mut ExternalForce), With<NodeId>>,
     config: Res<LayoutConfig>,
 ) {
-    // Collect all node positions first
     let positions: Vec<Vec3> = nodes
         .iter()
         .map(|(transform, _)| transform.translation)
         .collect();
+    let mut pushes = vec![Vec3::ZERO; positions.len()];
+    let (strength, max_force) = (config.repulsion_strength, config.max_force);
 
-    // Apply repulsion between all pairs
-    for (idx_a, (transform_a, mut force_a)) in nodes.iter_mut().enumerate() {
-        let pos_a = transform_a.translation;
-
-        for (idx_b, pos_b) in positions.iter().enumerate() {
-            if idx_a == idx_b {
-                continue; // Skip self
+    for (a, &pos_a) in positions.iter().enumerate() {
+        let (done, rest) = pushes.split_at_mut(a + 1);
+        let push_a = &mut done[a];
+        for (&pos_b, push_b) in positions[a + 1..].iter().zip(rest) {
+            let delta = pos_a - pos_b;
+            let length_squared = delta.length_squared();
+            // Coulomb's law: F = k / r², with r at least 1 so that it is never
+            // divided by zero.
+            let distance_squared = length_squared.max(1.0);
+            // The push is `delta / length * min(k / r², max_force)`, which
+            // takes this one division.
+            let scale = (distance_squared * length_squared.sqrt()).recip();
+            // What `normalize_or_zero` rules out: no direction to push in.
+            if !(scale.is_finite() && scale > 0.0) {
+                continue;
             }
+            let push = delta * (strength * scale).min(max_force * distance_squared * scale);
+            *push_a += push;
+            *push_b -= push;
+        }
+    }
 
-            let delta = pos_a - *pos_b;
-            let distance = delta.length().max(1.0); // Prevent division by zero
-
-            // Coulomb's law: F = k / r²
-            let force_magnitude = config.repulsion_strength / (distance * distance);
-            let force_magnitude = force_magnitude.min(config.max_force);
-
-            let force_direction = delta.normalize_or_zero();
-            let repulsion_force = force_direction * force_magnitude;
-
-            // Apply force to node A
-            force_a.force += repulsion_force.truncate();
+    // The same query in the same frame visits the nodes in the same order.
+    for ((_, mut force), push) in nodes.iter_mut().zip(pushes) {
+        if push != Vec3::ZERO {
+            force.force += push.truncate();
         }
     }
 }
@@ -140,5 +149,57 @@ impl Plugin for LayoutPlugin {
             Update,
             (apply_repulsion_forces, apply_spring_forces, apply_damping),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Each node is pushed by every other one, as if the pairs were visited
+    /// from both ends: overlapping nodes push nothing, close ones are held to
+    /// the force limit, and z counts towards the distance.
+    #[test]
+    fn every_node_is_pushed_by_every_other() {
+        let config = LayoutConfig::default();
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100.0, 0.0, 0.0),
+            Vec3::new(30.0, -80.0, 5.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.5, 0.25, 0.0),
+            Vec3::new(-400.0, 250.0, 1.0),
+        ];
+        let mut world = World::new();
+        world.insert_resource(config.clone());
+        let nodes = positions.map(|position| {
+            world
+                .spawn((
+                    NodeId(0),
+                    Transform::from_translation(position),
+                    ExternalForce::default(),
+                ))
+                .id()
+        });
+        world.run_system_once(apply_repulsion_forces).unwrap();
+
+        for (node, position) in nodes.iter().zip(positions) {
+            let expected: Vec2 = positions
+                .iter()
+                .map(|other| {
+                    let delta = position - *other;
+                    let distance = delta.length().max(1.0);
+                    let magnitude =
+                        (config.repulsion_strength / (distance * distance)).min(config.max_force);
+                    (delta.normalize_or_zero() * magnitude).truncate()
+                })
+                .sum();
+            let force = world.get::<ExternalForce>(*node).unwrap().force;
+            assert!(
+                force.abs_diff_eq(expected, 1e-3),
+                "{position}: pushed {force}, expected {expected}"
+            );
+        }
     }
 }
