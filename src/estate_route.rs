@@ -146,6 +146,80 @@ impl ObstacleLines {
     }
 }
 
+/// The obstacles as a route keeps clear of them, [`CLEARANCE`] out, filed by
+/// where they are across and up and down.
+///
+/// A search only comes to the rows and columns of its grid near its way
+/// through, so rather than work out where every obstacle the link goes
+/// around crosses the whole grid, which is every link against everything on
+/// screen, the steps along a row are worked out when the search first comes
+/// to it, from just the obstacles filed where it runs.
+struct ObstacleBlocks {
+    rects: Vec<Rect>,
+    /// Filed by their extent in x, and in y.
+    strips: [Strips; 2],
+}
+
+/// Obstacles filed in strips of equal width along one axis, each in every
+/// strip it reaches into.
+struct Strips {
+    origin: f32,
+    width: f32,
+    filed: Vec<Vec<usize>>,
+}
+
+impl Strips {
+    /// From where each obstacle starts and stops along the axis.
+    fn new(extents: &[(f32, f32)]) -> Self {
+        let (lo, hi) = extents.iter().fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(lo, hi), &(min, max)| (lo.min(min), hi.max(max)),
+        );
+        // As many strips as obstacles: narrow enough that most of what a
+        // line's strip holds reaches the line, while one that spans the
+        // whole estate is still filed only that many times.
+        let count = extents.len().max(1);
+        let mut strips = Strips {
+            origin: if lo <= hi { lo } else { 0.0 },
+            width: ((hi - lo) / count as f32).max(1.0),
+            filed: vec![Vec::new(); count],
+        };
+        for (index, &(min, max)) in extents.iter().enumerate() {
+            for strip in strips.strip(min)..=strips.strip(max) {
+                strips.filed[strip].push(index);
+            }
+        }
+        strips
+    }
+
+    /// The strip `at` is in, or the nearest one to it.
+    fn strip(&self, at: f32) -> usize {
+        (((at - self.origin) / self.width).max(0.0) as usize).min(self.filed.len() - 1)
+    }
+
+    /// Every obstacle that reaches `at`, and maybe some that don't.
+    fn at(&self, at: f32) -> &[usize] {
+        &self.filed[self.strip(at)]
+    }
+}
+
+impl ObstacleBlocks {
+    fn new(obstacles: &[Rect]) -> Self {
+        let rects: Vec<Rect> = obstacles
+            .iter()
+            .map(|rect| rect.inflate(CLEARANCE))
+            .collect();
+        let strips = [0, 1].map(|axis| {
+            let extents: Vec<(f32, f32)> = rects
+                .iter()
+                .map(|rect| (rect.min[axis], rect.max[axis]))
+                .collect();
+            Strips::new(&extents)
+        });
+        ObstacleBlocks { rects, strips }
+    }
+}
+
 /// `along`, already sorted, and `own` together, sorted, with values closer
 /// than a hundredth of a unit taken as one.
 fn lines(along: impl Iterator<Item = f32>, mut own: Vec<f32>) -> Vec<f32> {
@@ -186,11 +260,25 @@ struct Scratch {
     search: u32,
     /// Per obstacle: when it was found to be one the route goes around.
     avoided: Vec<u32>,
+    /// Per obstacle, across and up and down: the steps that reach into it.
+    reaching: Vec<[Reaching; 2]>,
+    /// Per row of the grid, and per column: when the steps along it were
+    /// worked out, which is the first time the search comes to it.
+    worked_out: [Vec<u32>; 2],
     /// Per point: when the step after it in x, and in y, was found to pass
     /// through a block.
     blocked: Vec<[u32; 2]>,
     /// Per state, together so that a visit touches one place in memory.
     states: Vec<Visit>,
+}
+
+/// The steps along a line that reach into an obstacle: from `start` to
+/// before `end`, found in search `found`.
+#[derive(Default, Clone, Copy)]
+struct Reaching {
+    found: u32,
+    start: u32,
+    end: u32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -219,6 +307,7 @@ impl Scratch {
         }
         if self.avoided.len() < obstacles {
             self.avoided.resize(obstacles, 0);
+            self.reaching.resize(obstacles, [Reaching::default(); 2]);
         }
         for &index in avoid {
             self.avoided[index] = self.search;
@@ -233,15 +322,51 @@ impl Scratch {
             .map(|&(value, _)| value)
     }
 
-    /// Make room for the search's grid of `cells` points.
-    fn grid(&mut self, cells: usize) {
+    /// Make room for the search's grid of `nx` by `ny` points.
+    fn grid(&mut self, nx: usize, ny: usize) {
+        let cells = nx * ny;
         assert!(cells * 4 < NOWHERE as usize, "a grid too large to search");
+        for (worked_out, lines) in self.worked_out.iter_mut().zip([ny, nx]) {
+            if worked_out.len() < lines {
+                worked_out.resize(lines, 0);
+            }
+        }
         if self.blocked.len() < cells {
             self.blocked.resize(cells, [0; 2]);
         }
         if self.states.len() < cells * 4 {
             self.states.resize(cells * 4, Visit::default());
         }
+    }
+
+    /// Whether the steps along `line` (a row for `axis` 0, a column for 1)
+    /// are yet to be worked out in this search, which they will be now.
+    fn work_out(&mut self, axis: usize, line: usize) -> bool {
+        let first = self.worked_out[axis][line] != self.search;
+        if first {
+            self.worked_out[axis][line] = self.search;
+        }
+        first
+    }
+
+    /// The steps along `axis` that reach into an obstacle, found by `find`
+    /// the first time they are asked for in a search.
+    fn reaching(
+        &mut self,
+        obstacle: usize,
+        axis: usize,
+        find: impl FnOnce() -> std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        let reaching = &mut self.reaching[obstacle][axis];
+        if reaching.found != self.search {
+            let steps = find();
+            *reaching = Reaching {
+                found: self.search,
+                start: steps.start as u32,
+                end: steps.end as u32,
+            };
+        }
+        reaching.start as usize..reaching.end as usize
     }
 
     fn block(&mut self, cell: usize, axis: usize) {
@@ -296,27 +421,19 @@ fn queued(cost: f32, state: u32) -> Reverse<u64> {
 #[cfg(test)]
 fn route(obstacles: &[Rect], request: &Request) -> Option<Vec<Vec2>> {
     let lines = ObstacleLines::new(obstacles);
-    route_with(&mut Scratch::default(), &lines, obstacles, request)
+    let blocks = ObstacleBlocks::new(obstacles);
+    route_with(&mut Scratch::default(), &lines, &blocks, request)
 }
 
 fn route_with(
     scratch: &mut Scratch,
     along: &ObstacleLines,
-    obstacles: &[Rect],
+    blocks: &ObstacleBlocks,
     request: &Request,
 ) -> Option<Vec<Vec2>> {
-    let mut blocks: Vec<Rect> = request
-        .avoid
-        .iter()
-        .map(|&index| obstacles[index].inflate(CLEARANCE))
-        .collect();
-    // Its own ends it may come right up to, but not cross.
-    blocks.push(request.from.bounds);
-    blocks.push(request.to.bounds);
-
     // Lines alongside everything it goes around and its own ends, and through
     // its ports.
-    scratch.begin(obstacles.len(), &request.avoid);
+    scratch.begin(blocks.rects.len(), &request.avoid);
     let mut xs = Vec::new();
     let mut ys = Vec::new();
     for rect in [&request.from.bounds, &request.to.bounds] {
@@ -335,41 +452,62 @@ fn route_with(
     let point = |ix: usize, iy: usize| Vec2::new(xs[ix], ys[iy]);
     let state = |ix: usize, iy: usize, heading: Heading| ((iy * nx + ix) * 4 + heading) as u32;
 
-    // Which steps of the grid pass through a block, worked out a block at a
-    // time over just the lines it covers: axis 0 for the step from a point to
-    // the one after it in x, axis 1 in y.
-    scratch.grid(nx * ny);
-    // The lines strictly inside `lo..hi`. The steps between lines that reach
-    // into it are those from the line before the first of them to the last.
-    // Each is looked up once per block, not once per line it covers.
-    let inside = |lines: &[f32], lo: f32, hi: f32| {
-        lines.partition_point(|&v| v <= lo)..lines.partition_point(|&v| v < hi)
+    // Which steps of the grid pass through a block: axis 0 for the step from
+    // a point to the one after it in x, axis 1 in y. A block is anything the
+    // link goes around, and its own ends, which it may come right up to but
+    // not cross. The steps along a row, or a column, are worked out the first
+    // time the search comes to it.
+    scratch.grid(nx, ny);
+    let ends = [request.from.bounds, request.to.bounds];
+    // The lines strictly inside `lo..hi`, and the steps between lines that
+    // reach into it: from the line before the first of them to the last.
+    let reaching = |lines: &[f32], lo: f32, hi: f32| {
+        let inside = lines.partition_point(|&v| v <= lo)..lines.partition_point(|&v| v < hi);
+        inside.start.saturating_sub(1)..inside.end.min(lines.len() - 1)
     };
-    let reaching = |inside: &std::ops::Range<usize>, count: usize| {
-        inside.start.saturating_sub(1)..inside.end.min(count - 1)
-    };
-    for block in &blocks {
-        let (in_x, in_y) = (
-            inside(&xs, block.min.x, block.max.x),
-            inside(&ys, block.min.y, block.max.y),
-        );
-        let (reach_x, reach_y) = (reaching(&in_x, nx), reaching(&in_y, ny));
-        for iy in in_y {
-            for ix in reach_x.clone() {
-                scratch.block(iy * nx + ix, 0);
+    let work_out = |scratch: &mut Scratch, axis: usize, line: usize| {
+        // Across a row, or up and down a column, and where the line is on the
+        // other axis.
+        let (steps, other, at) = if axis == 0 {
+            (&xs, 1, ys[line])
+        } else {
+            (&ys, 0, xs[line])
+        };
+        let crosses = |block: &Rect| block.min[other] < at && at < block.max[other];
+        let steps_into = |block: &Rect| reaching(steps, block.min[axis], block.max[axis]);
+        let block = |scratch: &mut Scratch, steps: std::ops::Range<usize>| {
+            for along in steps {
+                let (ix, iy) = if axis == 0 {
+                    (along, line)
+                } else {
+                    (line, along)
+                };
+                scratch.block(iy * nx + ix, axis);
+            }
+        };
+        for &index in blocks.strips[other].at(at) {
+            let rect = &blocks.rects[index];
+            if scratch.avoided[index] == scratch.search && crosses(rect) {
+                let steps = scratch.reaching(index, axis, || steps_into(rect));
+                block(scratch, steps);
             }
         }
-        for ix in in_x {
-            for iy in reach_y.clone() {
-                scratch.block(iy * nx + ix, 1);
-            }
+        for end in ends.iter().filter(|end| crosses(end)) {
+            block(scratch, steps_into(end));
         }
-    }
-    let open = |scratch: &Scratch, ix: usize, iy: usize, heading: Heading| match heading {
-        0 => !scratch.is_blocked(iy * nx + ix, 0),
-        1 => !scratch.is_blocked(iy * nx + ix - 1, 0),
-        2 => !scratch.is_blocked(iy * nx + ix, 1),
-        _ => !scratch.is_blocked((iy - 1) * nx + ix, 1),
+    };
+    let open = |scratch: &mut Scratch, ix: usize, iy: usize, heading: Heading| {
+        let (ix, iy, axis) = match heading {
+            0 => (ix, iy, 0),
+            1 => (ix - 1, iy, 0),
+            2 => (ix, iy, 1),
+            _ => (ix, iy - 1, 1),
+        };
+        let line = if axis == 0 { iy } else { ix };
+        if scratch.work_out(axis, line) {
+            work_out(scratch, axis, line);
+        }
+        !scratch.is_blocked(iy * nx + ix, axis)
     };
     let step = |ix: usize, iy: usize, heading: Heading| {
         let (dx, dy) = STEPS[heading];
@@ -506,6 +644,7 @@ fn corners(points: Vec<Vec2>) -> Vec<Vec2> {
 /// handing each thread a run of links next to one another would.
 pub fn route_all(obstacles: &[Rect], requests: &[Request]) -> Vec<Option<Vec<Vec2>>> {
     let along = &ObstacleLines::new(obstacles);
+    let blocks = &ObstacleBlocks::new(obstacles);
     let pool = ComputeTaskPool::get_or_init(TaskPool::default);
     let threads = pool.thread_num().clamp(1, requests.len().max(1));
     let shares = pool.scope(|scope| {
@@ -516,7 +655,7 @@ pub fn route_all(obstacles: &[Rect], requests: &[Request]) -> Vec<Option<Vec<Vec
                     .iter()
                     .skip(first)
                     .step_by(threads)
-                    .map(|request| route_with(&mut scratch, along, obstacles, request))
+                    .map(|request| route_with(&mut scratch, along, blocks, request))
                     .collect::<Vec<_>>()
             });
         }
@@ -663,6 +802,32 @@ mod test_estate_route {
         );
         assert_eq!(lines([].into_iter(), vec![2.0, 1.0]), [1.0, 2.0]);
         assert_eq!(lines([1.0, 2.0].into_iter(), vec![]), [1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_line_finds_every_obstacle_that_reaches_it_in_its_strip() {
+        // Small and large, overlapping, nested, and one that spans the rest.
+        let extents = [
+            (0.0, 10.0),
+            (5.0, 6.0),
+            (-300.0, 900.0),
+            (40.0, 41.0),
+            (100.0, 400.0),
+            (120.0, 130.0),
+            (880.0, 900.0),
+        ];
+        let strips = Strips::new(&extents);
+        // Before, after, on and between every edge.
+        let mut ats: Vec<f32> = extents.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
+        ats.extend((-400..1000).map(|at| at as f32 + 0.5));
+        for at in ats {
+            for (index, &(lo, hi)) in extents.iter().enumerate() {
+                if lo <= at && at <= hi {
+                    assert!(strips.at(at).contains(&index), "{index} at {at}");
+                }
+            }
+        }
+        assert!(Strips::new(&[]).at(3.0).is_empty());
     }
 
     #[test]
