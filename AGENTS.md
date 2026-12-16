@@ -63,8 +63,10 @@ depth.
   spawning `link::Link`s for `link::render_links`. An `EstateLink` is one
   entity, which is also the link's label. Links are drawn as arrows
   from edge to edge, stopping at a terrain's rim, with a gap for the label on
-  the longest stretch. A label that would cover another moves along its link,
-  beside it, or to another stretch (`place_labels`). `estate_route` routes them: across and up and down
+  the longest stretch. A label that would cover another, or be over a node or
+  under its card (which is drawn over the world, and covers more of it the
+  further out the view is), moves along its link, beside it, or to another
+  stretch (`place_labels`). `estate_route` routes them: across and up and down
   only, around every node (icon and card) and every terrain that isn't one of
   the ends or around one, into a node's side or top but never from underneath,
   where the card would cover the arrowhead. Links sharing a line get a lane

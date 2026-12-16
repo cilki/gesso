@@ -46,12 +46,13 @@ use crate::model::generic::DEFAULT_ICON;
 use crate::node::{
     NodeHitbox, NodeId, NodeIdentity, Selected, WorldView, scale_node_svgs, spawn_node,
 };
-use crate::node_panel::ActiveNodePanel;
+use crate::node_panel::{ActiveNodePanel, NodePanelUi, PanelState};
 use crate::terrain::{
     RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
     rim_bounds, update_terrain_bounds,
 };
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
+use crate::ui::anchored::{WorldAnchored, top_under};
 use crate::ui::gating::UiPointerState;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use crate::ui::theme::Role;
@@ -934,6 +935,7 @@ pub struct RouteCache {
     /// Everything the links on screen were last placed from. While it stays
     /// the same, so does everything worked out from it, labels included.
     scale: f32,
+    cards: Vec<Rect>,
     ends: Vec<SeenEnd>,
     links: Vec<SeenLink>,
 }
@@ -968,6 +970,21 @@ impl LinkEnd<'_> {
     }
 }
 
+/// The part of the world a node's card covers at this camera scale.
+///
+/// A card is laid out in screen pixels (`size` of them, hung `offset` under
+/// the middle of its node) and the world is drawn under it, so how much of
+/// the world it hides grows as the view is pulled out.
+fn card_box(center: Vec2, radius: f32, offset: Vec2, size: Vec2, scale: f32) -> Rect {
+    let middle = center.x + offset.x * scale;
+    let top = center.y - top_under(offset.y, radius, scale) * scale;
+    let half = size.x / 2.0 * scale;
+    Rect::from_corners(
+        Vec2::new(middle - half, top - size.y * scale),
+        Vec2::new(middle + half, top),
+    )
+}
+
 /// How much of a link running along `direction` a label of `chars` characters
 /// covers, at this camera scale: the stretch of the link that is inside the
 /// label's box.
@@ -994,6 +1011,14 @@ fn label_size(chars: usize, scale: f32) -> Vec2 {
 /// for a link without one.
 fn label_box(at: Vec2, chars: usize, scale: f32) -> Option<Rect> {
     let half = label_size(chars, scale) / 2.0;
+    (chars > 0).then(|| Rect::from_corners(at - half, at + half))
+}
+
+/// The box the text of a label centred `at` takes up, without the room
+/// around it that [`label_box`] has: what has to be covered for the label to
+/// be hard to read.
+fn text_box(at: Vec2, chars: usize, scale: f32) -> Option<Rect> {
+    let half = Vec2::new(chars as f32 * LINK_LABEL_ADVANCE, 1.0) * LINK_LABEL_SIZE * scale / 2.0;
     (chars > 0).then(|| Rect::from_corners(at - half, at + half))
 }
 
@@ -1070,66 +1095,87 @@ fn beside(start: Vec2, end: Vec2, scale: f32) -> [Vec2; 2] {
     [middle + offset, middle - offset]
 }
 
+/// Every place the label of a link through `points` can go, best first: on
+/// the longest stretch where [`place_label`] puts it, further and further
+/// along that stretch either way while the stretch still shows on both sides
+/// of it, beside it, above and then below, then the same on the next longest
+/// stretch, and so on.
+fn label_spots(points: &[Vec2], chars: usize, scale: f32) -> impl Iterator<Item = Vec2> {
+    let length = |i: usize| points[i].distance(points[i + 1]);
+    // The longest stretch first, the first of them if there is a tie.
+    let mut runs: Vec<usize> = (0..points.len().saturating_sub(1)).collect();
+    runs.sort_by(|&a, &b| length(b).total_cmp(&length(a)));
+    runs.into_iter().flat_map(move |i| {
+        let (start, end) = (points[i], points[i + 1]);
+        let (at, gap) = place_label(start, end, chars, scale);
+        let mut spots = vec![at];
+        if gap > 0.0 {
+            // On the link: further along it either way, a line of text's
+            // height at a time, as long as it still fits. A label that has
+            // to move then moves no further than it has to.
+            let along = (end - start).normalize_or_zero();
+            let room = start.distance(end) / 2.0 - gap / 2.0 - 2.0 * ARROW_LENGTH * scale.max(1.0);
+            let step = LINK_LABEL_SIZE * scale;
+            let mut slide = step;
+            while slide <= room {
+                spots.extend([at + along * slide, at - along * slide]);
+                slide += step;
+            }
+        }
+        spots.extend(beside(start, end, scale).into_iter().filter(|&b| b != at));
+        spots
+    })
+}
+
 /// Where each link's label goes, given the link's points and how many
 /// characters its label has, in the order the links are given.
 ///
-/// A label goes where [`place_label`] puts it on the link's longest stretch,
-/// unless that covers a label placed before it. Then it takes the first
-/// place that doesn't: further along that stretch either way while the
-/// stretch still shows on both sides of it, then beside it, above and then
-/// below, then the same on the next longest stretch, and so on, as long as
-/// it doesn't cover any of `nodes` there either. If there is no such place
-/// it goes where it would have, on top of the other.
-///
-/// A label that doesn't have to move stays put even if it covers a node: on
-/// its link is where the reader looks for it.
+/// A label can go anywhere it doesn't cover a label already there, room
+/// around the two included, and its text isn't over one of `nodes`: a node's
+/// icon, or its card, which is drawn on top of the label and hides it. Every
+/// label that can go in the first of its [`label_spots`] does. Each of the
+/// others then takes the first of its spots it can go in, given every label
+/// placed so far. If it has no such spot it goes where it would have.
 fn place_labels(links: &[(&[Vec2], usize)], nodes: &[Rect], scale: f32) -> Vec<Vec2> {
-    let mut placed: Vec<Rect> = Vec::new();
-    links
+    let clear = |own: Option<Rect>, of: &[Rect]| {
+        own.is_none_or(|own| of.iter().all(|other| own.intersect(*other).is_empty()))
+    };
+    let free = |at: Vec2, chars: usize, placed: &[Rect]| {
+        clear(label_box(at, chars, scale), placed) && clear(text_box(at, chars, scale), nodes)
+    };
+    let mut places: Vec<Vec2> = links
         .iter()
         .map(|&(points, chars)| {
-            let length = |i: usize| points[i].distance(points[i + 1]);
-            // The longest stretch first, the first of them if there is a tie.
-            let mut runs: Vec<usize> = (0..points.len().saturating_sub(1)).collect();
-            runs.sort_by(|&a, &b| length(b).total_cmp(&length(a)));
-            let mut spots = runs.iter().flat_map(|&i| {
-                let (start, end) = (points[i], points[i + 1]);
-                let (at, gap) = place_label(start, end, chars, scale);
-                let mut spots = vec![at];
-                if gap > 0.0 {
-                    // On the link: further along it either way, a label's
-                    // length at a time, as long as it still fits.
-                    let along = (end - start).normalize_or_zero();
-                    let room =
-                        start.distance(end) / 2.0 - gap / 2.0 - 2.0 * ARROW_LENGTH * scale.max(1.0);
-                    let step = gap + LINK_LABEL_SIZE * scale;
-                    let mut slide = step;
-                    while slide <= room {
-                        spots.extend([at + along * slide, at - along * slide]);
-                        slide += step;
-                    }
-                }
-                spots.extend(beside(start, end, scale).into_iter().filter(|&b| b != at));
-                spots
-            });
-            let Some(first) = spots.next() else {
-                return points.first().copied().unwrap_or_default();
-            };
-            let clear = |at: Vec2, of: &[Rect]| {
-                label_box(at, chars, scale)
-                    .is_none_or(|own| of.iter().all(|other| own.intersect(*other).is_empty()))
-            };
-            let at = if clear(first, &placed) {
-                first
-            } else {
-                spots
-                    .find(|&at| clear(at, &placed) && clear(at, nodes))
-                    .unwrap_or(first)
-            };
-            placed.extend(label_box(at, chars, scale));
-            at
+            label_spots(points, chars, scale)
+                .next()
+                .or(points.first().copied())
+                .unwrap_or_default()
         })
-        .collect()
+        .collect();
+
+    // The labels that are fine where they are keep their place whatever the
+    // others do: one that has to move shouldn't take the spot a later one
+    // was going to have anyway.
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut moving = Vec::new();
+    for (index, (&(_, chars), &first)) in links.iter().zip(&places).enumerate() {
+        if free(first, chars, &placed) {
+            placed.extend(label_box(first, chars, scale));
+        } else {
+            moving.push(index);
+        }
+    }
+    for index in moving {
+        let (points, chars) = links[index];
+        if let Some(at) = label_spots(points, chars, scale)
+            .skip(1)
+            .find(|&at| free(at, chars, &placed))
+        {
+            places[index] = at;
+        }
+        placed.extend(label_box(places[index], chars, scale));
+    }
+    places
 }
 
 /// Whether `path` is somewhere inside the thing at `outer`.
@@ -1153,9 +1199,33 @@ pub fn place_links(
     nodes: Query<(&NodeId, &EstateNode, &Transform, &NodeHitbox)>,
     terrains: Query<(&NodeId, &Transform, &EstateTerrain)>,
     regions: Query<&TerrainRegion>,
+    panels: Query<(&NodePanelUi, &WorldAnchored, &ComputedNode)>,
     view: Query<&Projection, With<WorldView>>,
 ) {
     let scale = view_scale(&view);
+
+    // The card under each node. It is drawn over everything in the world, so
+    // a label behind one can't be read, and it is sized in pixels, so how
+    // much of the world it covers follows the zoom: `CARD_ROOM`, which the
+    // routes keep out of, is only about right, and only at the usual zoom.
+    // A card that hasn't been laid out yet has no size, and covers nothing.
+    let cards: Vec<Rect> = panels
+        .iter()
+        .filter(|(panel, ..)| matches!(panel.state, PanelState::Collapsed(_)))
+        .filter_map(|(panel, anchored, computed)| {
+            let (_, _, transform, hitbox) = nodes.get(panel.node).ok()?;
+            // Unrounded, so a card doesn't change size by a pixel as its node
+            // moves across the screen.
+            let size = computed.unrounded_size() * computed.inverse_scale_factor();
+            Some(card_box(
+                transform.translation.truncate(),
+                hitbox.radius,
+                anchored.offset,
+                size,
+                scale,
+            ))
+        })
+        .collect();
 
     // Everything on screen: an end, and something to go around.
     let mut present: Vec<(NodeId, &str, bool, LinkEnd)> = Vec::new();
@@ -1197,10 +1267,11 @@ pub fn place_links(
                     && seen.terrain == *terrain
                     && seen.shape == end.shape()
             });
-    if !moved && cache.scale == scale {
+    if !moved && cache.scale == scale && cache.cards == cards {
         return;
     }
     cache.scale = scale;
+    cache.cards = cards;
     if moved {
         cache.links = seen_links;
         cache.ends = present
@@ -1253,10 +1324,17 @@ pub fn place_links(
             avoid,
         });
     }
-    let nodes: Vec<Rect> = obstacles
+    // What would be drawn over a label: every node's icon, and its card.
+    let nodes: Vec<Rect> = present
         .iter()
-        .filter(|(.., terrain)| !terrain)
-        .map(|(rect, ..)| *rect)
+        .filter_map(|(.., end)| match *end {
+            LinkEnd::Node { center, radius } => Some(Rect::from_center_half_size(
+                center,
+                Vec2::splat(radius - LINK_NODE_GAP),
+            )),
+            LinkEnd::Terrain { .. } => None,
+        })
+        .chain(cache.cards.iter().copied())
         .collect();
     let obstacles: Vec<Rect> = obstacles.into_iter().map(|(rect, ..)| rect).collect();
     if moved && (cache.obstacles != obstacles || cache.requests != requests) {
@@ -1278,8 +1356,8 @@ pub fn place_links(
         routes.push((entity, link, points));
     }
     // On the link, its box leaves a gap in it; beside it, the box is clear of
-    // it. Either way it is kept off the nodes and the other labels where
-    // there is room to.
+    // it. Either way it is kept off the nodes, their cards and the other
+    // labels where there is room to.
     let placed = place_labels(
         &routes
             .iter()
@@ -2021,16 +2099,55 @@ mod test_estate {
         assert_eq!(at[2], at[0]);
         assert_eq!(at[3], Vec2::new(130.0, 60.0));
 
-        // Where no label is in the way, a label is where it always was, even
-        // over a node.
+        // A label with nothing in its way is in the middle of its link.
         let alone = [Vec2::ZERO, Vec2::new(600.0, 0.0), Vec2::new(600.0, 100.0)];
+        let middle = Vec2::new(300.0, 0.0);
+        assert_eq!(place_labels(&[(&alone, 10)], &[], 1.0), [middle]);
+
+        // A node there, or the card under one, would be drawn over it. It
+        // moves along its link like a label with another in its way.
         let node = Rect::from_corners(Vec2::new(280.0, -30.0), Vec2::new(320.0, 30.0));
-        for nodes in [&[][..], &[node]] {
-            assert_eq!(
-                place_labels(&[(&alone, 10)], nodes, 1.0),
-                [Vec2::new(300.0, 0.0)]
-            );
-        }
+        let at = place_labels(&[(&alone, 10)], &[node], 1.0)[0];
+        assert!(at.y == 0.0 && at.x > 320.0 && at.x < 600.0, "{at}");
+        assert!(
+            text_box(at, 10, 1.0).unwrap().intersect(node).is_empty(),
+            "{at}"
+        );
+        // No further than it has to: the next place back is still over it.
+        let back = at - Vec2::X * LINK_LABEL_SIZE;
+        assert!(!text_box(back, 10, 1.0).unwrap().intersect(node).is_empty());
+
+        // With nowhere on the link that is clear, it stays in the middle
+        // rather than going missing.
+        let everywhere = Rect::from_corners(Vec2::splat(-100.0), Vec2::splat(700.0));
+        assert_eq!(place_labels(&[(&alone, 10)], &[everywhere], 1.0), [middle]);
+
+        // Only a node over its text moves a label. One that reaches no
+        // further than the room around the text leaves it where it is.
+        let text = text_box(middle, 10, 1.0).unwrap();
+        let room = label_box(middle, 10, 1.0).unwrap();
+        assert!(room.min.x < text.min.x && room.max.y > text.max.y);
+        let near = Rect::from_corners(Vec2::new(200.0, -30.0), Vec2::new(text.min.x, 30.0));
+        assert!(!near.intersect(room).is_empty());
+        assert_eq!(place_labels(&[(&alone, 10)], &[near], 1.0), [middle]);
+
+        // A label that has to move doesn't take the place of one that is
+        // fine where it is, even one that comes after it. The first link's
+        // label is under a node and would move along to where the second
+        // link crosses it, which is where the second's label is: it goes on
+        // past that instead.
+        let across = [Vec2::ZERO, Vec2::new(600.0, 0.0)];
+        let node = Rect::from_corners(Vec2::new(262.0, -5.0), Vec2::new(280.0, 5.0));
+        let moved = place_labels(&[(&across, 10)], &[node], 1.0)[0];
+        assert!(moved.y == 0.0 && moved.x > 300.0, "{moved}");
+        let down = [Vec2::new(moved.x, 300.0), Vec2::new(moved.x, -300.0)];
+        let at = place_labels(&[(&across, 10), (&down, 2)], &[node], 1.0);
+        assert_eq!(at[1], Vec2::new(moved.x, 0.0));
+        assert!(at[0].y == 0.0 && at[0].x > moved.x, "{at:?}");
+        let (first, second) = (label_box(at[0], 10, 1.0), label_box(at[1], 2, 1.0));
+        assert!(first.unwrap().intersect(second.unwrap()).is_empty());
+        let text = text_box(at[0], 10, 1.0).unwrap();
+        assert!(text.intersect(node).is_empty(), "{at:?}");
 
         // One that has to move doesn't move onto a node: the second label
         // of the two side by side slides the other way instead.
@@ -2046,6 +2163,29 @@ mod test_estate {
                 .is_empty(),
             "{at:?}"
         );
+    }
+
+    #[test]
+    fn a_card_covers_more_of_the_world_the_further_out_the_view_is() {
+        // A card 100 pixels by 46, hung 55 pixels under the middle of a node
+        // 88 world units across.
+        let card = |scale: f32| {
+            card_box(
+                Vec2::new(10.0, 20.0),
+                44.0,
+                Vec2::new(0.0, 55.0),
+                Vec2::new(100.0, 46.0),
+                scale,
+            )
+        };
+        assert_eq!(card(1.0), Rect::new(-40.0, -81.0, 60.0, -35.0));
+        // Pulled out, the same pixels are twice as much of the world.
+        assert_eq!(card(2.0), Rect::new(-90.0, -182.0, 110.0, -90.0));
+        // Pushed in, the node's lower edge is 88 pixels under its middle and
+        // the card starts just under that instead: half as big, but no nearer.
+        let top = 20.0 - top_under(55.0, 44.0, 0.5) * 0.5;
+        assert!(top < 20.0 - 44.0, "{top}");
+        assert_eq!(card(0.5), Rect::new(-15.0, top - 23.0, 35.0, top));
     }
 
     #[test]
@@ -2152,6 +2292,7 @@ mod test_estate {
     /// The plugin in a windowless app, drawing `text`.
     mod in_an_app {
         use super::*;
+        use crate::ui::node_panel::Verbosity;
         use bevy::ecs::system::RunSystemOnce;
         use bevy::input::mouse::MouseScrollUnit;
         use bevy::input::touch::TouchPhase;
@@ -2526,6 +2667,72 @@ mod test_estate {
                 .single(world)
                 .unwrap();
             assert_eq!(label.scale, Vec3::splat(1.5));
+        }
+
+        #[test]
+        fn a_label_moves_out_from_under_a_card() {
+            let mut app = app(r#"Estate([
+                Host(id: "web"),
+                Bucket(id: "assets"),
+                Link(from: "web", to: "assets", label: "reads"),
+            ])"#);
+            view(&mut app, Vec2::ZERO, 1.0);
+            settle(&mut app);
+            // One under the other, far enough apart that the label has
+            // somewhere else to be on the link between them.
+            let (web, assets) = (where_node(&mut app, "web"), where_node(&mut app, "assets"));
+            drag(&mut app, "assets", web - Vec2::Y * 420.0 - assets);
+            let label = |app: &App| app.world().resource::<LinkRoutes>().0[0].label.unwrap();
+            let route = |app: &App| app.world().resource::<LinkRoutes>().0[0].points.clone();
+            let (middle, straight) = (label(&app), route(&app));
+            assert_eq!(middle.center().x, web.x);
+
+            // The card under `web`, as the panel host spawns one, and laid
+            // out taller than a real one so that it reaches the middle of
+            // the link.
+            let node = node(&mut app, "web");
+            let card = app
+                .world_mut()
+                .spawn((
+                    NodePanelUi {
+                        node,
+                        target: PanelTarget::node(node_id("web")),
+                        state: PanelState::Collapsed(Verbosity::Normal),
+                        key: String::new(),
+                        built_by: None,
+                    },
+                    WorldAnchored {
+                        target: node,
+                        offset: Vec2::new(0.0, 55.0),
+                        clamp: false,
+                    },
+                    ComputedNode {
+                        unrounded_size: Vec2::new(120.0, 200.0),
+                        inverse_scale_factor: 1.0,
+                        ..default()
+                    },
+                ))
+                .id();
+            let covered =
+                Rect::from_corners(web + Vec2::new(-60.0, -255.0), web + Vec2::new(60.0, -55.0));
+            assert!(!middle.intersect(covered).is_empty(), "{middle:?}");
+
+            // Nothing in the world moved, and the label still does: along its
+            // link, which stays where it was.
+            app.update();
+            let moved = label(&app);
+            assert!(moved.intersect(covered).is_empty(), "{moved:?}");
+            assert_eq!(moved.center().x, web.x);
+            assert_eq!(route(&app), straight);
+
+            // A selected node's panel is not a card under it, and the label
+            // is back in the middle, as it is with no panel at all.
+            app.world_mut().get_mut::<NodePanelUi>(card).unwrap().state = PanelState::Expanded;
+            app.update();
+            assert_eq!(label(&app), middle);
+            app.world_mut().entity_mut(card).despawn();
+            app.update();
+            assert_eq!(label(&app), middle);
         }
 
         #[test]

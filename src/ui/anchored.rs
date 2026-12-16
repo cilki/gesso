@@ -45,6 +45,17 @@ const CLEARANCE: f32 = 4.0;
 #[derive(Component)]
 pub struct ClearsTarget;
 
+/// How far under the middle of its target a [`ClearsTarget`] node starts, in
+/// logical pixels: `offset` pixels, or just clear of the target's lower edge
+/// where a target of this `radius`, seen at `scale` world units to the pixel,
+/// reaches further than that.
+///
+/// This is where [`update_world_anchored`] puts such a node, for whatever has
+/// to know what part of the world a card is drawn over.
+pub fn top_under(offset: f32, radius: f32, scale: f32) -> f32 {
+    offset.max(radius / scale + CLEARANCE)
+}
+
 /// The chrome shared by every card that floats beside a world entity: an
 /// absolutely positioned, themed row anchored under `target`.
 ///
@@ -305,7 +316,13 @@ mod test_anchored {
                 ))
                 .id();
             app.update();
-            [top(&app, clearing), top(&app, plain)]
+            // The node's center is 50 world units above the middle of the
+            // window, and `top_under` says how far under that the clearing
+            // card starts.
+            let clearing = top(&app, clearing);
+            let told = 360.0 - 50.0 / scale + top_under(55.0, 50.0, scale);
+            assert!((clearing - told).abs() < 1e-2, "{clearing} is not {told}");
+            [clearing, top(&app, plain)]
         };
         let close = |tops: [f32; 2], wanted: [f32; 2]| {
             assert!(
