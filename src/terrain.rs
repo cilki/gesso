@@ -46,8 +46,9 @@ const SMOOTH_PASSES: usize = 12;
 /// inside the blob near the upper edge. See [`TerrainLabelPlacement`].
 const LABEL_TOP_FRACTION: f32 = 0.72;
 
-/// How quickly current bounds approach their target (per second). Higher is
-/// snappier; this drives the "smoothly adjust" behavior.
+/// How quickly current bounds approach their target (per second) by default.
+/// Higher is snappier; this drives the "smoothly adjust" behavior. See
+/// [`TerrainEasing`].
 const LERP_RATE: f32 = 9.0;
 
 /// Base Z for terrain fills. Well behind nodes (Z=0) and selection rings (Z≈-0.1).
@@ -96,6 +97,31 @@ impl Default for TerrainLabelPlacement {
             top_fraction: LABEL_TOP_FRACTION,
             lift: 0.0,
         }
+    }
+}
+
+/// How a terrain's bounds get to where its members put them: `rate` of the
+/// way there for every second that passes.
+///
+/// By default they ease, so a terrain grows around a node dragged to its edge
+/// rather than jumping out to it. That takes a second or two to come to rest,
+/// which an application drawing something nobody watches come about (a
+/// picture) has no use for: it can have the bounds there at once.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct TerrainEasing {
+    pub rate: f32,
+}
+
+impl TerrainEasing {
+    /// Where the members put them, in the frame the members get there.
+    pub const AT_ONCE: Self = Self {
+        rate: f32::INFINITY,
+    };
+}
+
+impl Default for TerrainEasing {
+    fn default() -> Self {
+        Self { rate: LERP_RATE }
     }
 }
 
@@ -379,6 +405,7 @@ pub fn update_terrain_bounds(
     time: Res<Time>,
     levels: Res<TerrainLevels>,
     placement: Res<TerrainLabelPlacement>,
+    easing: Res<TerrainEasing>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut regions: Query<(
         &mut TerrainRegion,
@@ -428,8 +455,14 @@ pub fn update_terrain_bounds(
     if *settled && !changed {
         return;
     }
-    let t = (LERP_RATE * time.delta_secs()).clamp(0.0, 1.0);
     // A frame that took no time eases nothing, which isn't being settled.
+    // (Asked first: no time at an unbounded rate isn't a number.)
+    let elapsed = time.delta_secs();
+    let t = if elapsed > 0.0 {
+        (easing.rate * elapsed).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     *settled = t > 0.0;
 
     // Visible members, and under the hash of each prefix of their path the
@@ -538,6 +571,7 @@ impl Plugin for TerrainPlugin {
         app.init_resource::<TerrainLevels>()
             .init_resource::<TerrainLayoutConfig>()
             .init_resource::<TerrainLabelPlacement>()
+            .init_resource::<TerrainEasing>()
             // Terrain layout writes node transforms directly (like dragging), so
             // it runs after the drag systems have placed the held node and
             // before rapier picks up transform changes in PostUpdate.
@@ -593,6 +627,7 @@ mod test {
             ))
             .init_resource::<TerrainLevels>()
             .init_resource::<TerrainLabelPlacement>()
+            .init_resource::<TerrainEasing>()
             .init_resource::<Rewrites>()
             // The sprite plugin's doing in the program, and what makes a region
             // something `update_terrain_bounds` can see.
@@ -686,6 +721,56 @@ mod test {
             app.update();
         }
         assert!(app.world().resource::<Rewrites>().0 > growing);
+    }
+
+    #[test]
+    fn a_terrain_that_isnt_eased_is_where_its_members_put_it_at_once() {
+        let members = [Vec2::ZERO, Vec2::new(600.0, 0.0)];
+        let (centroid, radii) = enclosing_rim(&members, BASE_PADDING);
+        let bounds = |app: &mut App| {
+            let world = app.world_mut();
+            let region = world.query::<&TerrainRegion>().single(world).unwrap();
+            (region.centroid, region.radii)
+        };
+
+        let mut eased = app();
+        let mut at_once = app();
+        at_once.insert_resource(TerrainEasing::AT_ONCE);
+        let mut member = Entity::PLACEHOLDER;
+        for app in [&mut eased, &mut at_once] {
+            member = spawn_member(app, "a", members[0].x, members[0].y);
+            spawn_member(app, "a", members[1].x, members[1].y);
+            // One frame to appear in and one to grow in. The third is for
+            // the rounding: adding the whole of what was left to go can land
+            // a hair off, and the frame after that makes it exact.
+            for _ in 0..3 {
+                app.update();
+            }
+        }
+        assert_eq!(bounds(&mut at_once), (centroid, radii));
+        assert_ne!(bounds(&mut eased).1, radii);
+
+        // Being there, it is at rest: nothing is written again.
+        let growing = at_once.world().resource::<Rewrites>().0;
+        for _ in 0..10 {
+            at_once.update();
+        }
+        assert_eq!(at_once.world().resource::<Rewrites>().0, growing);
+
+        // And it goes wherever a member does, in the frame the member moves.
+        at_once
+            .world_mut()
+            .get_mut::<Transform>(member)
+            .unwrap()
+            .translation
+            .y = -400.0;
+        at_once.update();
+        let moved = enclosing_rim(&[Vec2::new(0.0, -400.0), members[1]], BASE_PADDING);
+        let (centroid, radii) = bounds(&mut at_once);
+        assert_eq!(centroid, moved.0);
+        for (i, (radius, wanted)) in radii.iter().zip(moved.1).enumerate() {
+            assert!((radius - wanted).abs() < 1e-3, "{i}: {radius} for {wanted}");
+        }
     }
 
     /// How far the only terrain reaches toward `point`.
