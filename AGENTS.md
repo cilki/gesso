@@ -39,7 +39,7 @@ the window, logging and the asset source) and extends the view through data:
 The world view has no notion of what a node _is_. Anything in it that Sandpolis
 relies on has to keep behaving the way it does: new behavior goes behind a
 resource whose default is the old behavior (`terrain_layout::TerrainLayoutConfig`,
-`terrain::TerrainLabelPlacement`).
+`terrain::TerrainLabelPlacement`, `terrain::TerrainEasing`).
 
 **The estate view** (`graph`, `estate`, `estate_layout`) decides what is in the
 world. `EstatePlugin` is opt-in, and Sandpolis doesn't use it. It draws a
@@ -133,8 +133,11 @@ gesso lsp                                         # language server on stdio
 
 `--open PATH` and `--open-all` choose what starts out open, for the viewer and
 for `render`. `render` holds itself to 60 frames a second (it doesn't wait on
-the display, which may not be showing the window), waits for the layout to stop
-moving, fits the view, and writes the window's contents. It needs a display.
+the display, which may not be showing the window), waits for the estate to come
+to rest, fits the view, and writes the window's contents. It waits on what it
+is waiting for (the icons, the nodes, the terrains) and then counts frames,
+never seconds: its terrains aren't eased (`TerrainEasing::AT_ONCE`), so nothing
+in a picture takes time. It needs a display.
 
 `SKILL.md` is the skill for having an agent model a codebase as an estate. It
 has to be enough on its own: an agent following it has not read this file.

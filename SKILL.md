@@ -444,7 +444,7 @@ A problem names the line its element starts on. A syntax error is reported
 alone, with its line and column, because nothing after it was read: fix it and
 check again.
 
-`render` writes a 1600 by 1000 image, prints its path, and takes five to ten
+`render` writes a 1600 by 1000 image, prints its path, and takes a few
 seconds. In it, each entity is its icon with its name and kind underneath, and
 `+3` beside an icon means three things are inside it. `--open` takes an
 entity's path and can be repeated; opening something opens everything it is

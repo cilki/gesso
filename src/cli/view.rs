@@ -18,6 +18,7 @@ use gesso::find::FindPlugin;
 use gesso::graph::Graph;
 use gesso::minimap::MinimapPlugin;
 use gesso::node::{NeedsScaling, WorldView};
+use gesso::terrain::{TerrainEasing, TerrainRegion};
 use gesso::ui::theme::{Role, Theme};
 use gesso::ui::widgets::text;
 use gesso::ui::z;
@@ -35,17 +36,19 @@ const RELOAD_DELAY_SECS: f32 = 0.15;
 /// The size of the picture `render` takes, in pixels.
 const RENDER_SIZE: (u32, u32) = (1600, 1000);
 
-/// `render` waits at least this long before judging whether the layout has
-/// settled, so icons have loaded.
-const SETTLE_MIN_SECS: f32 = 1.0;
-/// The layout counts as settled once every node has been on its slot for this
-/// long.
-const SETTLE_STILL_SECS: f32 = 0.5;
-/// A layout that never settles is drawn anyway after this long.
+/// How many frames in a row the estate has to have been at rest before the
+/// view is fitted to it, and how many the fitted view is then left alone
+/// before the picture.
+///
+/// Frames rather than seconds, because nothing in a picture takes time: its
+/// terrains aren't eased, and everything else follows a change by a frame or
+/// two. A panel is rebuilt for the zoom the view was fitted at, measured, and
+/// only then put under its node; a mesh or an image reaches the renderer the
+/// frame after it changes. One frame of each was enough when it was measured,
+/// and the rest is margin.
+const STILL_FRAMES: u32 = 4;
+/// An estate that never comes to rest is drawn anyway after this long.
 const SETTLE_MAX_SECS: f32 = 20.0;
-/// How long the fitted view is left alone before the picture, so node panels
-/// have caught up with it.
-const FRAMED_SECS: f32 = 0.5;
 /// How long the picture may take to come back from the renderer.
 const CAPTURE_MAX_SECS: f32 = 10.0;
 /// The frame `render` paces itself to.
@@ -119,9 +122,12 @@ pub fn render(path: PathBuf, screenshot: PathBuf, open: OpenArgs) -> Result<Exit
         .insert_resource(opened)
         .insert_resource(Capture {
             path: screenshot.clone(),
-            stage: Stage::Settling { still_since: None },
+            stage: Stage::Settling { still: 0 },
             outcome: outcome.clone(),
         })
+        // Nobody watches a picture being made, and the view can't be fitted to
+        // a terrain that is still growing.
+        .insert_resource(TerrainEasing::AT_ONCE)
         .add_systems(Update, capture)
         .add_systems(Last, pace);
     app.run();
@@ -441,10 +447,11 @@ struct Capture {
 }
 
 enum Stage {
-    /// Waiting for the layout to stop moving.
-    Settling { still_since: Option<f32> },
-    /// The view has been fitted; waiting for the panels to follow.
-    Framed { at: f32 },
+    /// Waiting for the estate to come to rest, which it has been for `still`
+    /// frames.
+    Settling { still: u32 },
+    /// The view was fitted `frames` ago; waiting for the panels to follow.
+    Framed { frames: u32 },
     /// The picture has been asked for.
     Requested { at: f32 },
 }
@@ -462,26 +469,22 @@ fn capture(
     nodes: Query<(&Transform, &Slot), (With<EstateNode>, Without<WorldView>)>,
     extent: EstateExtent,
     unscaled: Query<(), With<NeedsScaling>>,
+    reshaped: Query<(), Changed<TerrainRegion>>,
 ) {
     let now = time.elapsed_secs();
 
     match capture.stage {
-        Stage::Settling { still_since } => {
-            // A node that has glided to its slot lands on it exactly.
+        Stage::Settling { still } => {
+            // A node that has glided to its slot lands on it exactly, and a
+            // terrain that is where its members put it isn't written to.
             let arrived = nodes
                 .iter()
                 .all(|(transform, slot)| transform.translation.truncate() == slot.0);
-            let ready = !nodes.is_empty() && unscaled.is_empty() && arrived;
-            let still_since = match (ready, still_since) {
-                (false, _) => None,
-                (true, None) => Some(now),
-                (true, since) => since,
-            };
-            capture.stage = Stage::Settling { still_since };
-
-            let settled = now >= SETTLE_MIN_SECS
-                && still_since.is_some_and(|since| now - since >= SETTLE_STILL_SECS);
-            if !settled && now < SETTLE_MAX_SECS {
+            let at_rest =
+                !nodes.is_empty() && unscaled.is_empty() && arrived && reshaped.is_empty();
+            let still = if at_rest { still + 1 } else { 0 };
+            if still < STILL_FRAMES && now < SETTLE_MAX_SECS {
+                capture.stage = Stage::Settling { still };
                 return;
             }
 
@@ -499,10 +502,11 @@ fn capture(
                     ortho.scale = scale;
                 }
             }
-            capture.stage = Stage::Framed { at: now };
+            capture.stage = Stage::Framed { frames: 0 };
         }
-        Stage::Framed { at } => {
-            if now - at < FRAMED_SECS {
+        Stage::Framed { frames } => {
+            if frames < STILL_FRAMES {
+                capture.stage = Stage::Framed { frames: frames + 1 };
                 return;
             }
             let path = capture.path.clone();
@@ -539,6 +543,118 @@ fn capture(
 #[cfg(test)]
 mod test_view {
     use super::*;
+    use bevy::input::mouse::MouseWheel;
+    use bevy::time::TimeUpdateStrategy;
+    use bevy_svg::prelude::Svg;
+    use gesso::input::PanningState;
+    use gesso::model::Estate;
+    use gesso::node_panel::ActiveNodePanel;
+    use gesso::terrain::{RIM, TerrainPlugin};
+    use gesso::ui::gating::UiPointerState;
+
+    /// `render` with everything open, and neither a window nor a renderer:
+    /// the estate, its terrains and `capture`, at sixty frames a second.
+    fn picture(easing: TerrainEasing) -> App {
+        let estate = Estate::from_ron(
+            r#"Estate([
+                Repository(id: "shop", components: [
+                    Component(id: "api"),
+                    Component(id: "worker"),
+                    Component(id: "web"),
+                ]),
+                Bucket(id: "assets"),
+            ])"#,
+        )
+        .unwrap();
+        let (graph, problems) = Graph::build(&estate);
+        assert!(problems.is_empty(), "{problems:?}");
+        let mut opened = Opened::default();
+        opened.open_all(&graph);
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
+            .init_asset::<Svg>()
+            .init_asset::<Mesh>()
+            .init_asset::<ColorMaterial>()
+            // The sprite plugin's doing in the program.
+            .register_required_components::<Mesh2d, Visibility>()
+            .add_message::<MouseWheel>()
+            .init_resource::<UiPointerState>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<PanningState>()
+            .init_resource::<ActiveNodePanel>()
+            .add_plugins((TerrainPlugin, EstatePlugin))
+            .insert_resource(easing)
+            .insert_resource(EstateGraph::new(graph))
+            .insert_resource(opened)
+            .insert_resource(Capture {
+                path: PathBuf::from("estate.png"),
+                stage: Stage::Settling { still: 0 },
+                outcome: Outcome::default(),
+            })
+            .add_systems(Update, capture);
+        app
+    }
+
+    /// How far every terrain reaches, in the order of their paths.
+    fn rims(app: &mut App) -> Vec<[f32; RIM]> {
+        let world = app.world_mut();
+        let mut regions: Vec<&TerrainRegion> =
+            world.query::<&TerrainRegion>().iter(world).collect();
+        regions.sort_by(|a, b| a.path.cmp(&b.path));
+        regions.iter().map(|region| region.radii).collect()
+    }
+
+    #[test]
+    fn the_view_is_fitted_once_the_terrains_have_stopped_growing() {
+        // However they get to where they belong: `render` has them there at
+        // once, and waits for them all the same.
+        let mut waited = Vec::new();
+        for easing in [TerrainEasing::AT_ONCE, TerrainEasing::default()] {
+            let mut app = picture(easing);
+            app.update();
+            // The icons load, which nothing here does for them.
+            let world = app.world_mut();
+            let unscaled: Vec<Entity> = world
+                .query_filtered::<Entity, With<NeedsScaling>>()
+                .iter(world)
+                .collect();
+            assert!(!unscaled.is_empty());
+            for icon in unscaled {
+                world.entity_mut(icon).remove::<NeedsScaling>();
+            }
+
+            let mut frames = 0;
+            while matches!(
+                app.world().resource::<Capture>().stage,
+                Stage::Settling { .. }
+            ) {
+                app.update();
+                frames += 1;
+                assert!(frames < 600, "{easing:?}: the estate never came to rest");
+            }
+            waited.push(frames);
+
+            let fitted_to = rims(&mut app);
+            assert!(
+                fitted_to.iter().flatten().any(|radius| *radius > 150.0),
+                "{easing:?}: no terrain had any growing to do: {fitted_to:?}"
+            );
+            for _ in 0..120 {
+                app.update();
+            }
+            assert_eq!(rims(&mut app), fitted_to, "{easing:?}");
+        }
+
+        // At once is a few frames, and eased is a second or two.
+        let [at_once, eased] = waited[..] else {
+            unreachable!()
+        };
+        assert!(at_once <= STILL_FRAMES + 4, "{at_once}");
+        assert!(eased > 30, "{eased}");
+    }
 
     #[test]
     fn only_the_viewer_gets_a_minimap() {
