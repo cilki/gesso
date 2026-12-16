@@ -172,19 +172,15 @@ impl Lattice {
         self.taken[(dy * self.area.w + dx) as usize]
     }
 
-    /// Whether `unit` could be at `span`: nothing else has any of it.
-    fn free(&self, unit: usize, span: &Span) -> bool {
-        (span.y..span.y + span.h).all(|y| {
-            (span.x..span.x + span.w).all(|x| self.owner(x, y).is_none_or(|owner| owner == unit))
-        })
-    }
-
     /// Every place a `w` by `h` rectangle with its top left corner between
     /// `from` and `to` (both inclusive) could be put for `unit`, row by row.
     ///
     /// A step that something else has rules out every place in the row that
     /// would cover it, so the search jumps past it instead of trying each of
-    /// them in turn: most places around a packed lattice are taken.
+    /// them in turn: most places around a packed lattice are taken. Whether a
+    /// column is clear for the `h` rows of a place is counted once per row as
+    /// the place moves down, not looked up step by step for every place, and
+    /// the columns of a row already found clear aren't looked at again.
     fn free_places(
         &self,
         unit: usize,
@@ -193,16 +189,38 @@ impl Lattice {
         from: (i32, i32),
         to: (i32, i32),
     ) -> impl Iterator<Item = Span> + '_ {
-        (from.1..=to.1).flat_map(move |y| {
-            let mut x = from.0;
-            std::iter::from_fn(move || {
+        // For each column a place in the row could cover, how many of the
+        // place's rows something else has a step of it in.
+        let mut blocked = vec![0i32; (to.0 + w - from.0).max(0) as usize];
+        let tally = move |blocked: &mut [i32], row: i32, by: i32| {
+            for (column, count) in (from.0..).zip(blocked.iter_mut()) {
+                if self.owner(column, row).is_some_and(|owner| owner != unit) {
+                    *count += by;
+                }
+            }
+        };
+        for row in from.1..from.1 + h - 1 {
+            tally(&mut blocked, row, 1);
+        }
+        let (mut y, mut x, mut clear) = (from.1, from.0, from.0);
+        // Whether the bottom row of places in row `y` has been counted yet.
+        let mut counted = false;
+        std::iter::from_fn(move || {
+            while y <= to.1 {
+                if !counted {
+                    tally(&mut blocked, y + h - 1, 1);
+                    counted = true;
+                    (x, clear) = (from.0, from.0);
+                }
                 while x <= to.0 {
                     // The rightmost column of the place that something else
                     // has a step in.
-                    let blocked = (x..x + w).rev().find(|&column| {
-                        (y..y + h).any(|row| self.owner(column, row).is_some_and(|o| o != unit))
-                    });
-                    match blocked {
+                    let column = (clear.max(x)..x + w)
+                        .rev()
+                        .find(|&column| blocked[(column - from.0) as usize] > 0);
+                    // Every column from `x` up to here is clear in this row.
+                    clear = x + w;
+                    match column {
                         Some(column) => x = column + 1,
                         None => {
                             x += 1;
@@ -210,8 +228,11 @@ impl Lattice {
                         }
                     }
                 }
-                None
-            })
+                tally(&mut blocked, y, -1);
+                y += 1;
+                counted = false;
+            }
+            None
         })
     }
 
@@ -403,34 +424,42 @@ pub(crate) fn pack(sizes: &[(i32, i32)], links: &[(usize, usize)]) -> Vec<(i32, 
                     near_bottom = near_bottom.max(other.y + other.h);
                 }
             }
-            // Each place there is either free, or taken by something that
-            // could change places with this if it is the same size. A link
-            // between the two is as long either way round.
+            // Each place there is either free, or where something the same
+            // size is, which could change places with this. A link between the
+            // two is as long either way round.
             let here = cost(&lattice, unit, &span, None);
-            let mut best: Option<(i32, Span, Option<usize>)> = None;
-            for y in near_top.max(top)..=near_bottom.min(bottom - span.h) {
-                for x in near_left.max(left)..=near_right.min(right - span.w) {
-                    let there = Span { x, y, ..span };
-                    let (saved, other) = if lattice.free(unit, &there) {
-                        (here - cost(&lattice, unit, &there, None), None)
-                    } else {
-                        let Some(other) = lattice.owner(x, y) else {
-                            continue;
-                        };
-                        if other == unit || lattice.spans[other] != Some(there) {
-                            continue;
-                        }
-                        let before = cost(&lattice, unit, &span, Some(other))
-                            + cost(&lattice, other, &there, Some(unit));
-                        let after = cost(&lattice, unit, &there, Some(other))
-                            + cost(&lattice, other, &span, Some(unit));
-                        (before - after, Some(other))
-                    };
-                    if saved > best.map_or(0, |(saved, _, _)| saved) {
-                        best = Some((saved, there, other));
+            let from = (near_left.max(left), near_top.max(top));
+            let to = (
+                near_right.min(right - span.w),
+                near_bottom.min(bottom - span.h),
+            );
+            let moves = lattice
+                .free_places(unit, span.w, span.h, from, to)
+                .map(|there| (here - cost(&lattice, unit, &there, None), there, None));
+            let swaps = lattice
+                .spans
+                .iter()
+                .enumerate()
+                .filter_map(|(other, there)| {
+                    let there = (*there)?;
+                    if other == unit
+                        || (there.w, there.h) != (span.w, span.h)
+                        || !(from.0..=to.0).contains(&there.x)
+                        || !(from.1..=to.1).contains(&there.y)
+                    {
+                        return None;
                     }
-                }
-            }
+                    let before = cost(&lattice, unit, &span, Some(other))
+                        + cost(&lattice, other, &there, Some(unit));
+                    let after = cost(&lattice, unit, &there, Some(other))
+                        + cost(&lattice, other, &span, Some(unit));
+                    Some((before - after, there, Some(other)))
+                });
+            // The one that saves the most, then the topmost and leftmost.
+            let best = moves
+                .chain(swaps)
+                .filter(|(saved, _, _)| *saved > 0)
+                .min_by_key(|(saved, there, _)| (std::cmp::Reverse(*saved), there.y, there.x));
             if let Some((_, there, other)) = best {
                 lattice.lift(unit);
                 if let Some(other) = other {
