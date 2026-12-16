@@ -1132,11 +1132,6 @@ fn place_labels(links: &[(&[Vec2], usize)], nodes: &[Rect], scale: f32) -> Vec<V
         .collect()
 }
 
-/// Whether `path` is somewhere inside the thing at `outer`.
-fn is_inside(path: &str, outer: &str) -> bool {
-    path.len() > outer.len() && path.starts_with(outer) && path[outer.len()..].starts_with('/')
-}
-
 /// Work out where every link whose ends are both on screen is drawn, and put
 /// its label on its longest straight stretch.
 ///
@@ -1215,10 +1210,17 @@ pub fn place_links(
     }
 
     let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
+    // Which obstacles are each end, and each terrain, by id and by path.
+    let mut with_id: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    let mut terrains_at: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut obstacles = Vec::new();
-    for &(id, path, terrain, end) in &present {
+    for (index, &(id, path, terrain, end)) in present.iter().enumerate() {
         ends.insert(id, (end, path));
-        obstacles.push((end.routed(false).bounds, id, path, terrain));
+        with_id.entry(id).or_default().push(index);
+        if terrain {
+            terrains_at.entry(path).or_default().push(index);
+        }
+        obstacles.push((end.routed(false).bounds, terrain));
     }
 
     let mut shown = Vec::new();
@@ -1235,22 +1237,23 @@ pub fn place_links(
         if !moved {
             continue;
         }
-        // Everything but its own ends and what they are inside, which it has
-        // to cross to get out.
-        let avoid = obstacles
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, id, path, terrain))| {
-                *id != link.from
-                    && *id != link.to
-                    && !(*terrain && (is_inside(from_path, path) || is_inside(to_path, path)))
-            })
-            .map(|(index, _)| index)
+        // Its own ends and what they are inside, which it has to cross to get
+        // out: the terrains at its ends' paths up to each `/`.
+        let inside = [from_path, to_path].into_iter().flat_map(|path| {
+            path.match_indices('/')
+                .filter_map(|(at, _)| terrains_at.get(&path[..at]))
+        });
+        let crosses = [&link.from, &link.to]
+            .into_iter()
+            .filter_map(|id| with_id.get(id))
+            .chain(inside)
+            .flatten()
+            .copied()
             .collect();
         requests.push(Request {
             from: from.routed(true),
             to: to.routed(false),
-            avoid,
+            crosses,
         });
     }
     let nodes: Vec<Rect> = obstacles

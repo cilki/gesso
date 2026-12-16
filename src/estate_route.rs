@@ -82,9 +82,10 @@ pub struct End {
 pub struct Request {
     pub from: End,
     pub to: End,
-    /// Which of the obstacles this link has to go around: everything that is
-    /// neither of its ends nor around one of them.
-    pub avoid: Vec<usize>,
+    /// Which of the obstacles this link may cross: its own ends and what is
+    /// around one of them, which it has to cross to get out. It goes around
+    /// every other one.
+    pub crosses: Vec<usize>,
 }
 
 /// One of four headings: +x, -x, +y, -y.
@@ -184,8 +185,8 @@ fn index_of(lines: &[f32], value: f32) -> usize {
 struct Scratch {
     /// The current search, which no entry is stamped with until it writes.
     search: u32,
-    /// Per obstacle: when it was found to be one the route goes around.
-    avoided: Vec<u32>,
+    /// Per obstacle: when it was found to be one the route may cross.
+    crossed: Vec<u32>,
     /// Per point: when the step after it in x, and in y, was found to pass
     /// through a block.
     blocked: Vec<[u32; 2]>,
@@ -207,8 +208,9 @@ struct Visit {
 const NOWHERE: u32 = u32::MAX;
 
 impl Scratch {
-    /// Start a search among `obstacles`, going around the ones in `avoid`.
-    fn begin(&mut self, obstacles: usize, avoid: &[usize]) {
+    /// Start a search among `obstacles`, going around all but the ones in
+    /// `crosses`.
+    fn begin(&mut self, obstacles: usize, crosses: &[usize]) {
         self.search = self.search.wrapping_add(1);
         if self.search == 0 {
             // Every stamp has been used: start again from nothing.
@@ -217,11 +219,11 @@ impl Scratch {
                 ..Scratch::default()
             };
         }
-        if self.avoided.len() < obstacles {
-            self.avoided.resize(obstacles, 0);
+        if self.crossed.len() < obstacles {
+            self.crossed.resize(obstacles, 0);
         }
-        for &index in avoid {
-            self.avoided[index] = self.search;
+        for &index in crosses {
+            self.crossed[index] = self.search;
         }
     }
 
@@ -229,7 +231,7 @@ impl Scratch {
     fn kept<'a>(&'a self, lines: &'a [(f32, usize)]) -> impl Iterator<Item = f32> + 'a {
         lines
             .iter()
-            .filter(|&&(_, obstacle)| self.avoided[obstacle] == self.search)
+            .filter(|&&(_, obstacle)| self.crossed[obstacle] != self.search)
             .map(|&(value, _)| value)
     }
 
@@ -305,10 +307,11 @@ fn route_with(
     obstacles: &[Rect],
     request: &Request,
 ) -> Option<Vec<Vec2>> {
-    let mut blocks: Vec<Rect> = request
-        .avoid
+    let mut blocks: Vec<Rect> = obstacles
         .iter()
-        .map(|&index| obstacles[index].inflate(CLEARANCE))
+        .enumerate()
+        .filter(|(index, _)| !request.crosses.contains(index))
+        .map(|(_, obstacle)| obstacle.inflate(CLEARANCE))
         .collect();
     // Its own ends it may come right up to, but not cross.
     blocks.push(request.from.bounds);
@@ -316,7 +319,7 @@ fn route_with(
 
     // Lines alongside everything it goes around and its own ends, and through
     // its ports.
-    scratch.begin(obstacles.len(), &request.avoid);
+    scratch.begin(obstacles.len(), &request.crosses);
     let mut xs = Vec::new();
     let mut ys = Vec::new();
     for rect in [&request.from.bounds, &request.to.bounds] {
@@ -685,7 +688,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(300.0, 0.0)),
-            avoid: vec![],
+            crosses: vec![],
         };
         assert_eq!(
             route(&[], &request),
@@ -699,7 +702,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(300.0, 0.0)),
-            avoid: vec![0],
+            crosses: vec![],
         };
         let points = route(&[wall], &request).unwrap();
         assert!(straight(&points), "{points:?}");
@@ -720,7 +723,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(0.0, 400.0)),
-            avoid: vec![],
+            crosses: vec![],
         };
         let points = route(&[], &request).unwrap();
         assert!(straight(&points), "{points:?}");
@@ -734,7 +737,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(600.0, 300.0)),
-            avoid: vec![],
+            crosses: vec![],
         };
         let points = route(&[], &request).unwrap();
         assert!(straight(&points), "{points:?}");
@@ -831,7 +834,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(1000.0, 0.0)),
-            avoid: vec![0, 1, 2, 3],
+            crosses: vec![],
         };
         assert_eq!(route(&walls, &request), None);
     }
@@ -844,7 +847,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(1000.0, 0.0)),
-            avoid: vec![0],
+            crosses: vec![],
         };
         let mut scratch = Scratch::default();
         let lines = ObstacleLines::new(&[over]);
@@ -864,7 +867,7 @@ mod test_estate_route {
         let request = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(300.0, 0.0)),
-            avoid: vec![],
+            crosses: vec![],
         };
         let routes = route_all(&[], &[request.clone(), request]);
         let (a, b) = (routes[0].clone().unwrap(), routes[1].clone().unwrap());
@@ -886,10 +889,10 @@ mod test_estate_route {
         let around = Request {
             from: node(Vec2::ZERO),
             to: node(Vec2::new(300.0, 0.0)),
-            avoid: vec![0, 1, 2],
+            crosses: vec![],
         };
         let through = Request {
-            avoid: vec![1, 2],
+            crosses: vec![0],
             ..around.clone()
         };
         let routes = route_all(&obstacles, &[around.clone(), through.clone()]);
@@ -911,12 +914,12 @@ mod test_estate_route {
             Request {
                 from: node(Vec2::ZERO),
                 to: node(Vec2::new(400.0, 0.0)),
-                avoid: vec![0, 1],
+                crosses: vec![],
             },
             Request {
                 from: node(Vec2::new(0.0, 300.0)),
                 to: node(Vec2::new(400.0, 0.0)),
-                avoid: vec![0, 1],
+                crosses: vec![],
             },
         ];
         let first = route_all(&obstacles, &requests);
