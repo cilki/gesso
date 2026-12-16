@@ -1185,10 +1185,9 @@ pub fn place_links(
     // With nothing moved, every route, label and transform is already where
     // this would put it. Working that out again is most of an idle frame:
     // each link's obstacles alone are every link against every end.
-    let unchanged = cache.scale == scale
-        && cache.links == seen_links
-        && cache.ends.len() == present.len()
-        && cache
+    let moved = cache.links != seen_links
+        || cache.ends.len() != present.len()
+        || !cache
             .ends
             .iter()
             .zip(&present)
@@ -1198,20 +1197,22 @@ pub fn place_links(
                     && seen.terrain == *terrain
                     && seen.shape == end.shape()
             });
-    if unchanged {
+    if !moved && cache.scale == scale {
         return;
     }
     cache.scale = scale;
-    cache.links = seen_links;
-    cache.ends = present
-        .iter()
-        .map(|(id, path, terrain, end)| SeenEnd {
-            id: *id,
-            path: path.to_string(),
-            terrain: *terrain,
-            shape: end.shape(),
-        })
-        .collect();
+    if moved {
+        cache.links = seen_links;
+        cache.ends = present
+            .iter()
+            .map(|(id, path, terrain, end)| SeenEnd {
+                id: *id,
+                path: path.to_string(),
+                terrain: *terrain,
+                shape: end.shape(),
+            })
+            .collect();
+    }
 
     let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
     let mut obstacles = Vec::new();
@@ -1228,6 +1229,12 @@ pub fn place_links(
         else {
             continue;
         };
+        shown.push((entity, link, from, to));
+        // Routes don't depend on the camera, so when only the zoom changed
+        // the ones worked out last are still right.
+        if !moved {
+            continue;
+        }
         // Everything but its own ends and what they are inside, which it has
         // to cross to get out.
         let avoid = obstacles
@@ -1240,7 +1247,6 @@ pub fn place_links(
             })
             .map(|(index, _)| index)
             .collect();
-        shown.push((entity, link, from, to));
         requests.push(Request {
             from: from.routed(true),
             to: to.routed(false),
@@ -1253,7 +1259,7 @@ pub fn place_links(
         .map(|(rect, ..)| *rect)
         .collect();
     let obstacles: Vec<Rect> = obstacles.into_iter().map(|(rect, ..)| rect).collect();
-    if cache.obstacles != obstacles || cache.requests != requests {
+    if moved && (cache.obstacles != obstacles || cache.requests != requests) {
         cache.routes = route_all(&obstacles, &requests);
         cache.obstacles = obstacles;
         cache.requests = requests;
@@ -2486,6 +2492,40 @@ mod test_estate {
             app.update();
             let after = app.world().resource::<LinkRoutes>().0.clone();
             assert_ne!(after[0].points, before[0].points);
+        }
+
+        #[test]
+        fn zooming_scales_a_link_label_and_keeps_its_route() {
+            let mut app = app(r#"Estate([
+                Host(id: "web"),
+                Bucket(id: "assets"),
+                Link(from: "web", to: "assets", label: "reads"),
+            ])"#);
+            view(&mut app, Vec2::ZERO, 1.0);
+            settle(&mut app);
+            let before = app.world().resource::<LinkRoutes>().0.clone();
+
+            let world = app.world_mut();
+            let mut views = world.query_filtered::<&mut Projection, With<WorldView>>();
+            let Projection::Orthographic(ortho) = &mut *views.single_mut(world).unwrap() else {
+                unreachable!()
+            };
+            ortho.scale = 1.5;
+            app.update();
+
+            let after = app.world().resource::<LinkRoutes>().0.clone();
+            assert_eq!(after[0].points, before[0].points);
+            let (was, is) = (before[0].label.unwrap(), after[0].label.unwrap());
+            assert!(
+                (is.width() - 1.5 * was.width()).abs() < 1e-3,
+                "{was:?} to {is:?}"
+            );
+            let world = app.world_mut();
+            let (_, label) = world
+                .query::<(&EstateLink, &Transform)>()
+                .single(world)
+                .unwrap();
+            assert_eq!(label.scale, Vec3::splat(1.5));
         }
 
         #[test]
