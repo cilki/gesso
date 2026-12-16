@@ -2,8 +2,8 @@
 //!
 //! Used for node panels (and, later, anything else that floats next to a graph
 //! node).
-//! The node's [`Node::left`]/[`Node::top`] follow the target's projected screen
-//! position each frame; the node is hidden when the target is off-screen.
+//! The node's [`UiTransform`] follows the target's projected screen position
+//! each frame; the node is hidden when the target is off-screen.
 
 use crate::node::{NodeHitbox, WorldView};
 use crate::ui::theme::{Role, Theme, ThemedBg, ThemedBorder};
@@ -13,7 +13,11 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 /// Anchor a UI node to a world entity's on-screen position, plus a screen-space
-/// offset. The node should use `position_type: Absolute`.
+/// offset.
+///
+/// The node should use `position_type: Absolute` and leave `left` and `top`
+/// alone: it is laid out in the window's top left corner and moved from there
+/// by its [`UiTransform`], which this takes over.
 #[derive(Component)]
 pub struct WorldAnchored {
     /// The world entity to follow.
@@ -107,7 +111,7 @@ pub fn update_world_anchored(
     mut anchored: Query<(
         &WorldAnchored,
         Has<ClearsTarget>,
-        &mut Node,
+        &mut UiTransform,
         &mut Visibility,
         &ComputedNode,
     )>,
@@ -120,10 +124,11 @@ pub fn update_world_anchored(
         .ok()
         .map(|window| Vec2::new(window.width(), window.height()));
 
-    // Nothing is written for a node that is already where it belongs: `bevy_ui`
-    // lays a tree out again whenever its `Node` changes, and a panel under a
-    // node that isn't moving would otherwise be laid out every frame.
-    for (anchor, clears_target, mut node, mut visibility, computed) in &mut anchored {
+    // A node is moved by its transform rather than by its `left` and `top`:
+    // `bevy_ui` lays a tree out again whenever its `Node` changes, and where a
+    // card is makes no difference to what is in it. Every card moves in every
+    // frame of a pan or a zoom.
+    for (anchor, clears_target, mut transform, mut visibility, computed) in &mut anchored {
         let Ok((target, hitbox)) = targets.get(anchor.target) else {
             visibility.set_if_neq(Visibility::Hidden);
             continue;
@@ -170,10 +175,13 @@ pub fn update_world_anchored(
                     visibility.set_if_neq(Visibility::Hidden);
                     continue;
                 }
-                let (left, top) = (Val::Px(position.x), Val::Px(position.y));
-                if node.left != left || node.top != top {
-                    node.left = left;
-                    node.top = top;
+                // On a whole pixel, the one the layout would have rounded
+                // `left` and `top` to: text set between two is blurred.
+                let pixel = computed.inverse_scale_factor();
+                let position = (position / pixel + 0.5).floor() * pixel;
+                let translation = Val2::px(position.x, position.y);
+                if transform.translation != translation {
+                    transform.translation = translation;
                 }
                 visibility.set_if_neq(Visibility::Inherited);
             }
@@ -193,10 +201,21 @@ mod test_anchored {
     #[derive(Resource, Default)]
     struct Moved(usize);
 
-    type Written = Or<(Changed<Node>, Changed<Visibility>)>;
+    /// How many anchored nodes the last frame left for `bevy_ui` to lay out
+    /// again, which is every one whose `Node` changed.
+    #[derive(Resource, Default)]
+    struct LaidOut(usize);
 
-    fn count_moved(mut moved: ResMut<Moved>, anchored: Query<(), (With<WorldAnchored>, Written)>) {
-        moved.0 = anchored.iter().count();
+    type Written = Or<(Changed<UiTransform>, Changed<Visibility>)>;
+
+    fn count_moved(
+        mut moved: ResMut<Moved>,
+        mut laid_out: ResMut<LaidOut>,
+        written: Query<(), (With<WorldAnchored>, Written)>,
+        styled: Query<(), (With<WorldAnchored>, Changed<Node>)>,
+    ) {
+        moved.0 = written.iter().count();
+        laid_out.0 = styled.iter().count();
     }
 
     /// A world view camera looking at the origin through a 1280x720 window,
@@ -209,6 +228,7 @@ mod test_anchored {
     fn app_at(scale: f32) -> App {
         let mut app = App::new();
         app.init_resource::<Moved>()
+            .init_resource::<LaidOut>()
             .add_systems(Update, (update_world_anchored, count_moved).chain());
 
         let mut projection = OrthographicProjection::default_2d();
@@ -254,9 +274,9 @@ mod test_anchored {
     }
 
     fn place(app: &App, card: Entity) -> (Val, Val, Visibility) {
-        let node = app.world().get::<Node>(card).unwrap();
+        let at = app.world().get::<UiTransform>(card).unwrap().translation;
         let visibility = app.world().get::<Visibility>(card).unwrap();
-        (node.left, node.top, *visibility)
+        (at.x, at.y, *visibility)
     }
 
     #[test]
@@ -283,6 +303,33 @@ mod test_anchored {
         assert_eq!(
             place(&app, card),
             (Val::Px(440.0), Val::Px(365.0), Visibility::Inherited)
+        );
+        // Moving it is no reason to lay it out again: every card moves in
+        // every frame of a pan.
+        assert_eq!(app.world().resource::<LaidOut>().0, 0);
+    }
+
+    #[test]
+    fn a_card_starts_on_a_whole_pixel() {
+        // The target is 740.3 pixels across the window and the card 364.8
+        // down it, at one pixel to the logical pixel and then at two.
+        let at = |inverse_scale_factor: f32| {
+            let mut app = app();
+            let (_, card) = spawn_card(&mut app, 100.3, 50.2);
+            app.world_mut().entity_mut(card).insert(ComputedNode {
+                inverse_scale_factor,
+                ..default()
+            });
+            app.update();
+            place(&app, card)
+        };
+        assert_eq!(
+            at(1.0),
+            (Val::Px(740.0), Val::Px(365.0), Visibility::Inherited)
+        );
+        assert_eq!(
+            at(0.5),
+            (Val::Px(740.5), Val::Px(365.0), Visibility::Inherited)
         );
     }
 
