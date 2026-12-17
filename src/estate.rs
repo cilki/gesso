@@ -1349,12 +1349,29 @@ pub fn draw_links(
 fn link_lines(routes: &[LinkRoute], scale: f32) -> Vec<(Vec2, Vec2, Color)> {
     // Every label is left clear, so one sitting in its link's gap isn't
     // crossed out by a link in the next lane, or by one passing across it.
-    let labels: Vec<Rect> = routes.iter().filter_map(|route| route.label).collect();
+    // A stretch is only cut by the labels its own box touches. Sorted by
+    // their left edge, those are among the few starting no further left than
+    // the widest label's width before the stretch, and no further right than
+    // where it ends, so each stretch looks at its neighbourhood rather than at
+    // every label on screen.
+    let mut labels: Vec<Rect> = routes.iter().filter_map(|route| route.label).collect();
+    labels.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let widest = labels.iter().map(Rect::width).fold(0.0, f32::max);
+    let mut near = Vec::new();
     let mut lines = Vec::new();
     for route in routes {
         let color = route.color;
         for pair in route.points.windows(2) {
-            for (start, end) in uncovered(pair[0], pair[1], &labels) {
+            let reach = Rect::from_corners(pair[0], pair[1]);
+            let first = labels.partition_point(|label| label.min.x < reach.min.x - widest);
+            let last = labels.partition_point(|label| label.min.x <= reach.max.x);
+            near.clear();
+            near.extend(labels[first..last].iter().filter(|label| {
+                label.max.x >= reach.min.x
+                    && label.max.y >= reach.min.y
+                    && label.min.y <= reach.max.y
+            }));
+            for (start, end) in uncovered(pair[0], pair[1], &near) {
                 lines.push((start, end, color));
             }
         }
@@ -2098,6 +2115,63 @@ mod test_estate {
         let beside = label_box(at, chars, 1.0).unwrap();
         assert_eq!(uncovered(start, short_end, &[beside]), [(start, short_end)]);
         assert_eq!(label_box(at, 0, 1.0), None);
+    }
+
+    #[test]
+    fn links_are_cut_by_the_labels_near_them_as_by_every_label() {
+        // A lattice of links across and up and down, some bent, with labels
+        // of every length on some of them: wide labels next to narrow ones,
+        // stretches running along label edges and ending inside labels.
+        let mut routes = Vec::new();
+        for i in 0..12 {
+            for j in 0..12 {
+                let (x, y) = (i as f32 * 70.0, j as f32 * 45.0);
+                let points = match (i + j) % 3 {
+                    0 => vec![Vec2::new(x, y), Vec2::new(x + 140.0, y)],
+                    1 => vec![
+                        Vec2::new(x, y),
+                        Vec2::new(x, y + 90.0),
+                        Vec2::new(x + 70.0, y + 90.0),
+                    ],
+                    _ => vec![Vec2::new(x + 35.0, y), Vec2::new(x + 35.0, y - 45.0)],
+                };
+                let chars = (i * 5 + j * 3) % 17;
+                let middle = points[0].lerp(points[1], 0.5);
+                routes.push(LinkRoute {
+                    points,
+                    color: LINK_COLOR,
+                    label: label_box(middle, chars, 1.0 + (j % 3) as f32 * 0.5),
+                });
+            }
+        }
+        let labels: Vec<Rect> = routes.iter().filter_map(|route| route.label).collect();
+        let (mut every, mut split) = (Vec::new(), 0);
+        for route in &routes {
+            for pair in route.points.windows(2) {
+                let pieces = uncovered(pair[0], pair[1], &labels);
+                split += usize::from(pieces.len() > 1);
+                every.extend(pieces);
+            }
+        }
+        let near: Vec<(Vec2, Vec2)> = link_lines(&routes, 1.0)
+            .into_iter()
+            .map(|(start, end, _)| (start, end))
+            .collect();
+        // The arrowheads come after each route's stretches; leave them out.
+        let mut drawn = Vec::new();
+        let mut at = 0;
+        for route in &routes {
+            let pieces: usize = route
+                .points
+                .windows(2)
+                .map(|pair| uncovered(pair[0], pair[1], &labels).len())
+                .sum();
+            drawn.extend_from_slice(&near[at..at + pieces]);
+            at += pieces + 2;
+        }
+        assert_eq!(at, near.len());
+        assert_eq!(drawn, every);
+        assert!(split > 20, "only {split} stretches are cut");
     }
 
     #[test]
