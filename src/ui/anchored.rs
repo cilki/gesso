@@ -157,6 +157,19 @@ pub fn update_world_anchored(
                     let limit = (viewport - size - margin).max(margin);
                     position = position.clamp(margin, limit);
                 }
+                // bevy_ui draws every visible node, on the window or not, and
+                // a zoomed-in estate keeps most of its cards off it. One that
+                // is wholly outside is hidden, and left where it was: it is
+                // moved again when it comes back.
+                if let Some(view) = camera.logical_viewport_size()
+                    && (position.x >= view.x
+                        || position.y >= view.y
+                        || position.x + size.x <= 0.0
+                        || position.y + size.y <= 0.0)
+                {
+                    visibility.set_if_neq(Visibility::Hidden);
+                    continue;
+                }
                 let (left, top) = (Val::Px(position.x), Val::Px(position.y));
                 if node.left != left || node.top != top {
                     node.left = left;
@@ -334,6 +347,45 @@ mod test_anchored {
         app.world_mut().entity_mut(card).insert(ClearsTarget);
         app.update();
         assert!((top(&app, card) - 315.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn a_card_off_the_window_is_hidden_until_it_comes_back() {
+        let mut app = app();
+        let (target, card) = spawn_card(&mut app, 100.0, 50.0);
+        app.update();
+        let move_to = |app: &mut App, x: f32, y: f32| {
+            *app.world_mut().get_mut::<GlobalTransform>(target).unwrap() =
+                GlobalTransform::from_xyz(x, y, 0.0);
+            app.update();
+        };
+
+        // Past the right edge: hidden, and left where it was.
+        move_to(&mut app, 700.0, 50.0);
+        assert_eq!(
+            place(&app, card),
+            (Val::Px(740.0), Val::Px(365.0), Visibility::Hidden)
+        );
+        // Further out, nothing is written at all.
+        move_to(&mut app, 900.0, 50.0);
+        assert_eq!(app.world().resource::<Moved>().0, 0);
+
+        // A card with any of it on the window is drawn: one 100 pixels wide
+        // whose node is just past the left edge reaches 40 pixels in.
+        app.world_mut().get_mut::<ComputedNode>(card).unwrap().size = Vec2::new(100.0, 20.0);
+        move_to(&mut app, -650.0, 50.0);
+        assert_eq!(
+            place(&app, card),
+            (Val::Px(-60.0), Val::Px(365.0), Visibility::Inherited)
+        );
+        // Below the bottom edge, by the 55 pixels it hangs under its node.
+        move_to(&mut app, 0.0, -310.0);
+        assert_eq!(place(&app, card).2, Visibility::Hidden);
+        move_to(&mut app, 0.0, -300.0);
+        assert_eq!(
+            place(&app, card),
+            (Val::Px(590.0), Val::Px(715.0), Visibility::Inherited)
+        );
     }
 
     #[test]
