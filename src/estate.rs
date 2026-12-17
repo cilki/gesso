@@ -1323,24 +1323,48 @@ pub fn place_links(
 /// The arrowhead is scaled against the camera when the view is pulled out, so
 /// which way a link points can still be made out.
 ///
-/// Gizmos are drawn afresh every frame, but the lines only change with the
-/// routes or the camera's scale, so they are worked out again only then.
-/// Cutting every stretch of every link around every label is most of the
-/// work, and in nearly every frame neither has changed.
+/// The lines only change with the routes or the camera's scale, and in nearly
+/// every frame neither has. So they are kept in a retained [`Gizmo`], which
+/// the renderer uploads only when it changes, rather than handed to
+/// [`Gizmos`] afresh each frame, which turns every line's colour to linear
+/// and uploads them all again every frame. The gizmo takes its line settings
+/// from the default gizmo group, as the immediate gizmos did.
 pub fn draw_links(
-    mut gizmos: Gizmos,
+    mut commands: Commands,
+    mut assets: ResMut<Assets<GizmoAsset>>,
+    config: Res<GizmoConfigStore>,
     routes: Res<LinkRoutes>,
     view: Query<&Projection, With<WorldView>>,
-    mut drawn: Local<(f32, Vec<(Vec2, Vec2, Color)>)>,
+    mut drawn: Local<Option<(Entity, Handle<GizmoAsset>, f32)>>,
 ) {
     let scale = view_scale(&view).max(1.0);
-    let (drawn_scale, lines) = &mut *drawn;
-    if routes.is_changed() || *drawn_scale != scale {
-        *drawn_scale = scale;
-        *lines = link_lines(&routes.0, scale);
+    let (settings, _) = config.config::<DefaultGizmoConfigGroup>();
+    let first = drawn.is_none();
+    let (entity, handle, drawn_scale) = drawn.get_or_insert_with(|| {
+        let entity = commands.spawn(Name::new("Estate links")).id();
+        (entity, assets.add(GizmoAsset::new()), scale)
+    });
+    if first || config.is_changed() {
+        commands.entity(*entity).try_insert((
+            Gizmo {
+                handle: handle.clone(),
+                line_config: settings.line.clone(),
+                depth_bias: settings.depth_bias,
+            },
+            settings.render_layers.clone(),
+        ));
     }
-    for &(start, end, color) in lines.iter() {
-        gizmos.line_2d(start, end, color);
+    if first || config.is_changed() || routes.is_changed() || *drawn_scale != scale {
+        *drawn_scale = scale;
+        let Some(mut gizmo) = assets.get_mut(&*handle) else {
+            return;
+        };
+        gizmo.clear();
+        if settings.enabled {
+            for (start, end, color) in link_lines(&routes.0, scale) {
+                gizmo.line_2d(start, end, color);
+            }
+        }
     }
 }
 
