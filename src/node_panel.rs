@@ -1,7 +1,7 @@
 //! Node panel host.
 //!
-//! Every visible node in the world view carries one panel, anchored beneath it.
-//! The panel is *collapsed* by default — the node's identity plus whatever
+//! Every visible node in the world view carries one panel, anchored beneath it,
+//! while it is on the window or near it. The panel is *collapsed* by default — the node's identity plus whatever
 //! summary the active [`NodePanel`] wants, at a depth that follows the camera's
 //! zoom — and *expands* in place to the full detail view when its node is the
 //! only selected node, or while it is pinned.
@@ -68,6 +68,16 @@ pub fn verbosity_for_zoom(scale: f32) -> Verbosity {
         Verbosity::Minimal
     }
 }
+
+/// How far outside the window, in logical pixels, a node may be and still be
+/// given a card. Enough for a card hung under a node just past an edge to
+/// reach in.
+const CARD_BUILD_MARGIN: f32 = 400.0;
+
+/// How far outside the window a node's card is kept before it is despawned.
+/// Further out than [`CARD_BUILD_MARGIN`], so a node going back and forth
+/// across that line doesn't have its card built in every other frame.
+const CARD_RETIRE_MARGIN: f32 = 800.0;
 
 /// Whether node panels are shown at all (toggled with `P`). Pinned panels ignore
 /// this — the toggle is for clearing ambient clutter, not for closing something
@@ -245,17 +255,39 @@ pub fn manage_node_panels(
     verbosity: Res<PanelVerbosity>,
     selected: Query<Entity, With<Selected>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    camera: Query<(&Camera, &GlobalTransform), With<WorldView>>,
+    positions: Query<&GlobalTransform>,
     mut images: ResMut<Assets<Image>>,
     mut icon_cache: ResMut<IconCache>,
     nodes: PanelNodes,
     panels: Query<(Entity, &NodePanelUi)>,
 ) {
     let solo_selected = selected.single().ok();
+    let camera = camera.single().ok();
+
+    // bevy_ui lays out every UI node in every frame, hidden or not, so a card
+    // for each node of a large estate costs a frame whether it is on the
+    // window or miles off it. A node far enough outside the window has no
+    // card; an expanded panel is kept on the window, so it is always built.
+    let near_window = |node: Entity, margin: f32| {
+        let Some((camera, camera_transform)) = camera else {
+            return true;
+        };
+        let (Some(view), Ok(position)) = (camera.logical_viewport_size(), positions.get(node))
+        else {
+            return true;
+        };
+        camera
+            .world_to_viewport(camera_transform, position.translation())
+            .is_ok_and(|screen| {
+                screen.cmpge(Vec2::splat(-margin)).all() && screen.cmple(view + margin).all()
+            })
+    };
 
     // A panel tracks its node's projected screen position without ever
     // consulting the node's visibility, so a hidden node has to be told apart
     // here or its panel floats over whatever replaced it.
-    let desired = |node: Entity, visibility: Option<&Visibility>, pinned: bool| {
+    let desired = |node: Entity, visibility: Option<&Visibility>, pinned: bool, margin: f32| {
         panel_state(
             solo_selected == Some(node),
             pinned,
@@ -263,6 +295,7 @@ pub fn manage_node_panels(
             panels_visible.0,
             verbosity.0,
         )
+        .filter(|state| *state == PanelState::Expanded || near_window(node, margin))
     };
 
     // Retire every panel that isn't the one its node should have now: the node
@@ -274,7 +307,9 @@ pub fn manage_node_panels(
         let want = nodes
             .get(panel.node)
             .ok()
-            .and_then(|(node, .., visibility, pinned)| desired(node, visibility, pinned));
+            .and_then(|(node, .., visibility, pinned)| {
+                desired(node, visibility, pinned, CARD_RETIRE_MARGIN)
+            });
         if want == Some(panel.state) && panel.key == active.key {
             kept.insert(panel.node);
             continue;
@@ -298,7 +333,7 @@ pub fn manage_node_panels(
         if kept.contains(&node) {
             continue;
         }
-        let Some(state) = desired(node, visibility, pinned) else {
+        let Some(state) = desired(node, visibility, pinned, CARD_BUILD_MARGIN) else {
             continue;
         };
 
@@ -860,6 +895,77 @@ mod test_node_panel {
         assert_eq!(detailed.len(), 1, "{detailed:?}");
         assert_eq!(detailed[0].2, PanelState::Collapsed(Verbosity::Detailed));
         assert_eq!(panel.counts(), [3, 1, 1]);
+    }
+
+    #[test]
+    fn a_node_far_off_the_window_has_no_card() {
+        use bevy::camera::{CameraProjection, ComputedCameraValues, RenderTargetInfo};
+
+        let (mut app, panel) = app();
+        // A world view through a 1280x720 window, looking at the origin: the
+        // right edge is 640 world units out.
+        let mut projection = OrthographicProjection::default_2d();
+        projection.update(1280.0, 720.0);
+        app.world_mut().spawn((
+            Camera {
+                computed: ComputedCameraValues {
+                    clip_from_view: projection.get_clip_from_view(),
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::new(1280, 720),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+            GlobalTransform::IDENTITY,
+            WorldView,
+        ));
+        let node_at = |app: &mut App, x: f32| {
+            let node = spawn_node(app);
+            app.world_mut()
+                .entity_mut(node)
+                .insert(GlobalTransform::from_xyz(x, 0.0, 0.0));
+            node
+        };
+        let move_to = |app: &mut App, node: Entity, x: f32| {
+            *app.world_mut().get_mut::<GlobalTransform>(node).unwrap() =
+                GlobalTransform::from_xyz(x, 0.0, 0.0);
+            app.update();
+        };
+        let on = node_at(&mut app, 0.0);
+        let near = node_at(&mut app, 640.0 + CARD_BUILD_MARGIN - 10.0);
+        let far = node_at(&mut app, 640.0 + CARD_BUILD_MARGIN + 10.0);
+        let pinned = node_at(&mut app, 5000.0);
+        app.world_mut().entity_mut(pinned).insert(PanelPinned);
+        app.update();
+
+        // Cards for what is on the window or close to it, and the pinned
+        // panel wherever its node is: it is kept on the window.
+        let mut built: Vec<_> = panels(&mut app).iter().map(|p| (p.1, p.2)).collect();
+        built.sort_by_key(|p| p.0);
+        let mut want = vec![
+            (on, PanelState::Collapsed(Verbosity::Normal)),
+            (near, PanelState::Collapsed(Verbosity::Normal)),
+            (pinned, PanelState::Expanded),
+        ];
+        want.sort_by_key(|p| p.0);
+        assert_eq!(built, want);
+        assert_eq!(panel.counts(), [2, 1, 0]);
+
+        // Coming close, the far node is given its card.
+        move_to(&mut app, far, 640.0 + CARD_BUILD_MARGIN - 10.0);
+        assert!(panels(&mut app).iter().any(|p| p.1 == far));
+        assert_eq!(panel.counts(), [3, 1, 0]);
+
+        // Going back out past where it was built, it keeps it, so a node on
+        // the line isn't given a new card every other frame...
+        move_to(&mut app, far, 640.0 + CARD_RETIRE_MARGIN - 10.0);
+        assert!(panels(&mut app).iter().any(|p| p.1 == far));
+        // ...until it is further out still.
+        move_to(&mut app, far, 640.0 + CARD_RETIRE_MARGIN + 10.0);
+        assert!(panels(&mut app).iter().all(|p| p.1 != far));
+        assert_eq!(panel.counts(), [3, 1, 0]);
     }
 
     #[test]
