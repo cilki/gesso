@@ -2553,6 +2553,65 @@ mod test_estate {
         }
 
         #[test]
+        fn links_are_drawn_into_a_gizmo_rewritten_only_when_they_change() {
+            let mut app = unstarted(
+                r#"Estate([
+                Host(id: "web"),
+                Bucket(id: "assets"),
+                Link(from: "web", to: "assets"),
+            ])"#,
+            );
+            // What `draw_links` needs of bevy's gizmos, without a renderer.
+            let mut config = GizmoConfigStore::default();
+            config.insert(GizmoConfig::default(), DefaultGizmoConfigGroup);
+            app.init_asset::<GizmoAsset>().insert_resource(config);
+            app.update();
+            view(&mut app, Vec2::ZERO, 1.0);
+            settle(&mut app);
+
+            // The lines drawn, and whether the asset holding them was changed
+            // (so uploaded again) since `seen`. An asset's change is reported
+            // a frame after it, so this lets two frames go by first.
+            fn drawn(
+                app: &mut App,
+                seen: &mut bevy::ecs::message::MessageCursor<AssetEvent<GizmoAsset>>,
+            ) -> (Vec<Vec3>, bool) {
+                app.update();
+                app.update();
+                let world = app.world_mut();
+                let gizmo = world.query::<&Gizmo>().single(world).unwrap();
+                let id = gizmo.handle.id();
+                let assets = world.resource::<Assets<GizmoAsset>>();
+                let lines = assets.get(id).unwrap().buffer().list_positions.clone();
+                let messages = world.resource::<Messages<AssetEvent<GizmoAsset>>>();
+                let rewritten = seen.read(messages).any(|event| event.is_modified(id));
+                (lines, rewritten)
+            }
+
+            // One stretch and the two strokes of its arrowhead.
+            let mut seen = bevy::ecs::message::MessageCursor::default();
+            let (before, _) = drawn(&mut app, &mut seen);
+            assert_eq!(before.len(), 2 * 3);
+
+            // Nothing moved: the gizmo is left as it is, and isn't uploaded.
+            let (after, rewritten) = drawn(&mut app, &mut seen);
+            assert_eq!(after, before);
+            assert!(!rewritten);
+
+            // Pulled out, the arrowhead is drawn larger.
+            let world = app.world_mut();
+            let mut views = world.query_filtered::<&mut Projection, With<WorldView>>();
+            let Projection::Orthographic(ortho) = &mut *views.single_mut(world).unwrap() else {
+                unreachable!()
+            };
+            ortho.scale = 1.5;
+            let (after, rewritten) = drawn(&mut app, &mut seen);
+            assert!(rewritten);
+            assert_eq!(after[..2], before[..2]);
+            assert!(after[3].distance(after[2]) > before[3].distance(before[2]));
+        }
+
+        #[test]
         fn two_links_between_the_same_pair_each_have_their_label() {
             let mut app = app(r#"Estate([
                 Host(id: "web"),
