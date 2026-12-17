@@ -1,12 +1,16 @@
 //! Minimap: a small bottom-right overview of the node graph with a rectangle
 //! showing the current camera viewport.
 //!
-//! The minimap is a `bevy_ui` panel node, each world node is drawn as a small
-//! absolutely-positioned dot child, and the viewport rectangle is a bordered
-//! child node. Each frame the dots and the rectangle are moved to where they
-//! belong, and nothing is written for one that is already there: `bevy_ui`
-//! lays a tree out again whenever a `Node` in it changes, and the minimap of
-//! a world that has come to rest shouldn't be laid out every frame.
+//! The minimap is a `bevy_ui` panel node. The world's nodes are drawn into a
+//! picture that fills it, a dot each, and the viewport rectangle is a bordered
+//! child node over the picture. A dot is not a node of its own: `bevy_ui` lays
+//! out, clips, batches and sorts every node it has on every frame, whether it
+//! moved or not, and a dot per node was a fifth of each frame of a thousand
+//! node estate. The picture is drawn again each frame and handed to the
+//! renderer only when it comes out different, and the rectangle is written
+//! only when it moves: `bevy_ui` lays a tree out again whenever a `Node` in it
+//! changes, and the minimap of a world that has come to rest shouldn't be laid
+//! out every frame.
 //!
 //! The panel is sized for the window, so that a narrow one (a phone) isn't
 //! half covered by it: `update_responsive_ui` picks the size, `fit_minimap`
@@ -15,7 +19,10 @@
 use crate::node::{NodeId, WorldView};
 use crate::ui::gating::BlocksWorldInput;
 use crate::ui::z;
+use bevy::asset::RenderAssetUsages;
+use bevy::image::ImageSampler;
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 /// Half-extent of the square around the world's origin that the minimap is
 /// scaled to show, in world units. A panel that isn't square shows more than
@@ -36,9 +43,13 @@ const DOTS_ACROSS: f32 = 25.0;
 #[derive(Component)]
 pub struct Minimap;
 
-/// Marker for a node dot inside the minimap.
+/// Marker for the picture inside the minimap that the nodes are drawn into,
+/// a dot each.
 #[derive(Component)]
-pub struct MinimapDot;
+pub struct MinimapDots;
+
+/// The color of a node's dot, as straight-alpha sRGB.
+const DOT_COLOR: [u8; 4] = [100, 150, 255, 255];
 
 /// Marker for the camera-viewport rectangle inside the minimap.
 #[derive(Component)]
@@ -103,7 +114,8 @@ impl Default for MinimapViewport {
     }
 }
 
-/// Spawn the minimap panel and its (initially empty) viewport rectangle.
+/// Spawn the minimap panel, the picture its dots are drawn into and its
+/// (initially empty) viewport rectangle.
 pub fn spawn_minimap(mut commands: Commands, viewport: Res<MinimapViewport>) {
     let [right, bottom, width, height] = viewport.frame();
     commands.spawn((
@@ -122,42 +134,94 @@ pub fn spawn_minimap(mut commands: Commands, viewport: Res<MinimapViewport>) {
         },
         BackgroundColor(Color::srgb_u8(20, 20, 20).with_alpha(0.78)),
         BorderColor::all(Color::srgb_u8(60, 60, 60)),
-        children![(
-            MinimapViewportRect,
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Px(0.0),
-                height: Val::Px(0.0),
-                border: UiRect::all(Val::Px(1.0)),
-                ..default()
-            },
-            BorderColor::all(Color::srgb_u8(255, 200, 0)),
-        )],
+        // The picture first, so that the rectangle is drawn over it. It is
+        // given its image on the first frame `update_minimap` draws one.
+        children![
+            (
+                MinimapDots,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                ImageNode::default(),
+            ),
+            (
+                MinimapViewportRect,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    top: Val::Px(0.0),
+                    width: Val::Px(0.0),
+                    height: Val::Px(0.0),
+                    border: UiRect::all(Val::Px(1.0)),
+                    ..default()
+                },
+                BorderColor::all(Color::srgb_u8(255, 200, 0)),
+            )
+        ],
     ));
 }
 
-/// Every dot, to move it. The `Without` is what keeps this `Node` access apart
-/// from the viewport rectangle's.
-type Dots<'w, 's> =
-    Query<'w, 's, (Entity, &'static mut Node), (With<MinimapDot>, Without<MinimapViewportRect>)>;
+/// How big the picture of the dots is, in pixels: what is inside the panel's
+/// border, one pixel to a logical pixel.
+fn picture_size(viewport: &MinimapViewport) -> UVec2 {
+    (Vec2::new(viewport.width, viewport.height) - 2.0 * BORDER)
+        .round()
+        .max(Vec2::ONE)
+        .as_uvec2()
+}
 
-/// Keep a dot on every visible node and the viewport rectangle on the camera.
-///
-/// Dots are all alike, so they are handed out to the nodes in whatever order
-/// both come: one is spawned only when there are more nodes than dots, and
-/// despawned only when there are fewer.
+/// Fill the pixels of `rgba`, a picture `size` across, whose middles are in
+/// the square `dot` pixels across with its top left corner at `at`. Whatever
+/// of it is off the picture is left out.
+fn draw_dot(rgba: &mut [u8], size: UVec2, at: Vec2, dot: f32) {
+    // The first pixel whose middle is at or past `edge`, on the picture.
+    let first = |edge: f32, limit: u32| (edge - 0.5).ceil().clamp(0.0, limit as f32) as usize;
+    let (left, right) = (first(at.x, size.x), first(at.x + dot, size.x));
+    let (top, bottom) = (first(at.y, size.y), first(at.y + dot, size.y));
+    for y in top..bottom {
+        let row = y * size.x as usize;
+        rgba[(row + left) * 4..(row + right) * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .fill(DOT_COLOR);
+    }
+}
+
+/// A picture of the dots, `size` across, for an [`ImageNode`].
+fn dots_image(size: UVec2, rgba: Vec<u8>) -> Image {
+    let mut image = Image::new(
+        Extent3d {
+            width: size.x,
+            height: size.y,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        rgba,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    // A window with more than one pixel to a logical one shows each of the
+    // picture's pixels as a block, and the dots keep their edges.
+    image.sampler = ImageSampler::nearest();
+    image
+}
+
+/// Draw a dot on every visible node and keep the viewport rectangle on the
+/// camera.
 pub fn update_minimap(
-    mut commands: Commands,
     viewport: Res<MinimapViewport>,
-    panel_query: Query<Entity, With<Minimap>>,
-    mut dots_query: Dots,
+    mut images: ResMut<Assets<Image>>,
+    mut picture_query: Query<&mut ImageNode, With<MinimapDots>>,
     nodes_query: Query<(&Transform, Option<&Visibility>), With<NodeId>>,
     camera_query: Query<(&Transform, &Projection), With<WorldView>>,
-    mut rect_query: Query<&mut Node, (With<MinimapViewportRect>, Without<MinimapDot>)>,
+    mut rect_query: Query<&mut Node, With<MinimapViewportRect>>,
 ) {
-    let Ok(panel) = panel_query.single() else {
+    let Ok(mut picture) = picture_query.single_mut() else {
         return;
     };
 
@@ -180,7 +244,8 @@ pub fn update_minimap(
         |wx: f32, wy: f32| -> (f32, f32) { (center.x + wx * scale, center.y - wy * scale) };
 
     let dot = viewport.width.min(viewport.height) / DOTS_ACROSS;
-    let mut dots = dots_query.iter_mut();
+    let size = picture_size(&viewport);
+    let mut rgba = vec![0; size.x as usize * size.y as usize * 4];
     for (transform, visibility) in nodes_query.iter() {
         // Hidden nodes get no dot either.
         if visibility == Some(&Visibility::Hidden) {
@@ -188,40 +253,19 @@ pub fn update_minimap(
         }
         let pos = transform.translation;
         let (lx, ly) = to_local(pos.x, pos.y);
-        let wanted = [
-            Val::Px(lx - dot / 2.0),
-            Val::Px(ly - dot / 2.0),
-            Val::Px(dot),
-            Val::Px(dot),
-        ];
-        match dots.next() {
-            Some((_, mut node)) => {
-                if [node.left, node.top, node.width, node.height] != wanted {
-                    [node.left, node.top, node.width, node.height] = wanted;
-                }
-            }
-            None => {
-                let [left, top, width, height] = wanted;
-                commands.entity(panel).with_children(|parent| {
-                    parent.spawn((
-                        MinimapDot,
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left,
-                            top,
-                            width,
-                            height,
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgb_u8(100, 150, 255)),
-                    ));
-                });
+        draw_dot(&mut rgba, size, Vec2::new(lx, ly) - dot / 2.0, dot);
+    }
+    // Handing the renderer a picture is a copy to the GPU, so the one it has
+    // is kept if this one came out the same.
+    match images.get(&picture.image) {
+        Some(image) if image.data.as_ref() == Some(&rgba) => {}
+        Some(image) if image.size() == size => {
+            if let Some(mut image) = images.get_mut(&picture.image) {
+                image.data = Some(rgba);
             }
         }
-    }
-    // More dots than there are nodes to put them on.
-    for (dot, _) in dots {
-        commands.entity(dot).despawn();
+        // The first picture, or the panel changed size.
+        _ => picture.image = images.add(dots_image(size, rgba)),
     }
 
     // Reposition the camera viewport rectangle.
@@ -301,21 +345,38 @@ mod test_minimap {
     use super::*;
     use bevy::window::WindowResolution;
 
-    /// How many dots had their `Node` written by the last `update_minimap`.
+    /// How many times the picture of the dots was made or redrawn in the last
+    /// frame.
     #[derive(Resource, Default)]
-    struct Moved(usize);
+    struct Drawn(usize);
 
-    fn count_moved(mut moved: ResMut<Moved>, dots: Query<(), (With<MinimapDot>, Changed<Node>)>) {
-        moved.0 = dots.iter().count();
+    fn count_drawn(mut drawn: ResMut<Drawn>, mut events: MessageReader<AssetEvent<Image>>) {
+        drawn.0 = events
+            .read()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AssetEvent::Added { .. } | AssetEvent::Modified { .. }
+                )
+            })
+            .count();
+    }
+
+    /// What every app here needs for the minimap to have a picture to draw.
+    fn with_assets(app: &mut App) -> &mut App {
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<Drawn>()
+            .add_systems(Last, count_drawn)
     }
 
     /// A minimap panel in a world with nothing else in it.
     fn app() -> App {
         let mut app = App::new();
-        app.init_resource::<MinimapViewport>()
-            .init_resource::<Moved>()
-            .add_systems(Update, (update_minimap, count_moved).chain());
-        app.world_mut().spawn((Minimap, Node::default()));
+        with_assets(&mut app)
+            .init_resource::<MinimapViewport>()
+            .add_systems(Startup, spawn_minimap)
+            .add_systems(Update, update_minimap);
         app
     }
 
@@ -329,27 +390,88 @@ mod test_minimap {
             .id()
     }
 
-    /// Every dot and where it is, sorted so the order dots come in doesn't
-    /// matter.
-    fn dots(app: &mut App) -> Vec<(Entity, [f32; 2])> {
+    /// The middle of every dot in the picture and how big the dot is, from
+    /// left to right. The dots have to be apart to be told apart.
+    fn dot_boxes(app: &mut App) -> Vec<(Vec2, Vec2)> {
         let world = app.world_mut();
-        let panel = world
-            .query_filtered::<Entity, With<Minimap>>()
+        let handle = world
+            .query_filtered::<&ImageNode, With<MinimapDots>>()
             .single(world)
-            .unwrap();
-        let mut dots: Vec<(Entity, [f32; 2])> = world
-            .query_filtered::<(Entity, &Node, &ChildOf), With<MinimapDot>>()
-            .iter(world)
-            .map(|(entity, node, parent)| {
-                assert_eq!(parent.parent(), panel, "a dot is outside the minimap");
-                let (Val::Px(left), Val::Px(top)) = (node.left, node.top) else {
-                    panic!("a dot isn't placed in pixels: {node:?}");
-                };
-                (entity, [left, top])
+            .unwrap()
+            .image
+            .clone();
+        let image = world.resource::<Assets<Image>>().get(&handle).unwrap();
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let data = image.data.as_ref().unwrap();
+        let lit: Vec<bool> = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| match *pixel {
+                [0, 0, 0, 0] => false,
+                pixel if pixel == DOT_COLOR => true,
+                other => panic!("a pixel is neither empty nor a dot: {other:?}"),
             })
             .collect();
-        dots.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
-        dots
+
+        // Each run of lit pixels joined side by side or above and below is a
+        // dot, and its box is from its first pixel to past its last.
+        let mut seen = vec![false; lit.len()];
+        let mut boxes = Vec::new();
+        for start in 0..lit.len() {
+            if !lit[start] || seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            let (mut from, mut to) = (UVec2::MAX, UVec2::ZERO);
+            let mut stack = vec![start];
+            while let Some(at) = stack.pop() {
+                let (x, y) = (at % width, at / width);
+                from = from.min(UVec2::new(x as u32, y as u32));
+                to = to.max(UVec2::new(x as u32 + 1, y as u32 + 1));
+                let mut next = Vec::new();
+                if x > 0 {
+                    next.push(at - 1);
+                }
+                if x + 1 < width {
+                    next.push(at + 1);
+                }
+                if y > 0 {
+                    next.push(at - width);
+                }
+                if y + 1 < height {
+                    next.push(at + width);
+                }
+                for near in next {
+                    if lit[near] && !seen[near] {
+                        seen[near] = true;
+                        stack.push(near);
+                    }
+                }
+            }
+            let (from, to) = (from.as_vec2(), to.as_vec2());
+            boxes.push(((from + to) / 2.0, to - from));
+        }
+        boxes.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        boxes
+    }
+
+    /// Just where the dots are, from left to right.
+    fn dots(app: &mut App) -> Vec<Vec2> {
+        dot_boxes(app)
+            .into_iter()
+            .map(|(middle, _)| middle)
+            .collect()
+    }
+
+    /// Whether the dots are where `wanted` says, to the pixel they are drawn
+    /// to.
+    fn dots_at(dots: &[Vec2], wanted: &[[f32; 2]]) -> bool {
+        dots.len() == wanted.len()
+            && dots
+                .iter()
+                .zip(wanted)
+                .all(|(dot, &wanted)| dot.distance(Vec2::from(wanted)) <= 0.75)
     }
 
     /// Where the world's `(x, y)` is in the default viewport.
@@ -360,11 +482,6 @@ mod test_minimap {
             viewport.width / 2.0 - BORDER + x * scale,
             viewport.height / 2.0 - BORDER - y * scale,
         ]
-    }
-
-    /// Where the dot for a node at `(x, y)` goes in the default viewport.
-    fn dot_at(x: f32, y: f32) -> [f32; 2] {
-        local(x, y).map(|px| px - 3.0)
     }
 
     #[test]
@@ -378,28 +495,35 @@ mod test_minimap {
             .insert(Visibility::Hidden);
         app.update();
 
-        let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
-        assert_eq!(places, [dot_at(-1000.0, 0.0), dot_at(0.0, 500.0)]);
+        let boxes = dot_boxes(&mut app);
+        let places: Vec<Vec2> = boxes.iter().map(|(middle, _)| *middle).collect();
+        assert!(
+            dots_at(&places, &[local(-1000.0, 0.0), local(0.0, 500.0)]),
+            "{places:?}"
+        );
+        // Six pixels across in the default panel.
+        for (_, size) in boxes {
+            assert_eq!(size, Vec2::splat(6.0));
+        }
     }
 
     #[test]
-    fn a_world_at_rest_leaves_its_dots_alone() {
+    fn a_world_at_rest_leaves_its_picture_alone() {
         let mut app = app();
         let node = spawn_node(&mut app, 1, -1000.0, 0.0);
         spawn_node(&mut app, 2, 0.0, 500.0);
-        // One frame to spawn the dots, one for their spawning to stop counting
-        // as a change.
         app.update();
-        app.update();
+        assert_eq!(app.world().resource::<Drawn>().0, 1);
         let before = dots(&mut app);
 
+        // Nothing moved, so the renderer isn't handed the same picture again.
         app.update();
-        // The same entities, and not one of them written to: a `Node` that
-        // changes has its whole tree laid out again.
+        app.update();
+        assert_eq!(app.world().resource::<Drawn>().0, 0);
         assert_eq!(dots(&mut app), before);
-        assert_eq!(app.world().resource::<Moved>().0, 0);
 
-        // A node that moves takes its dot with it, and only its own.
+        // A node that moves takes its dot with it, and only its own, in the
+        // picture there already was.
         app.world_mut()
             .entity_mut(node)
             .get_mut::<Transform>()
@@ -407,10 +531,12 @@ mod test_minimap {
             .translation
             .x = -500.0;
         app.update();
-        assert_eq!(app.world().resource::<Moved>().0, 1);
+        assert_eq!(app.world().resource::<Drawn>().0, 1);
         let after = dots(&mut app);
-        assert_eq!(after[0], (before[0].0, dot_at(-500.0, 0.0)));
-        assert_eq!(after[1], before[1]);
+        assert!(
+            dots_at(&after, &[local(-500.0, 0.0), before[1].to_array()]),
+            "{after:?}"
+        );
     }
 
     #[test]
@@ -425,8 +551,7 @@ mod test_minimap {
         // node still showing is.
         app.world_mut().entity_mut(first).insert(Visibility::Hidden);
         app.update();
-        let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
-        assert_eq!(places, [dot_at(0.0, 500.0)]);
+        assert!(dots_at(&dots(&mut app), &[local(0.0, 500.0)]));
 
         app.world_mut().entity_mut(second).despawn();
         app.update();
@@ -438,8 +563,30 @@ mod test_minimap {
             .entity_mut(first)
             .insert(Visibility::Inherited);
         app.update();
-        let places: Vec<[f32; 2]> = dots(&mut app).into_iter().map(|(_, at)| at).collect();
-        assert_eq!(places, [dot_at(-1000.0, 0.0), dot_at(1000.0, -500.0)]);
+        assert!(dots_at(
+            &dots(&mut app),
+            &[local(-1000.0, 0.0), local(1000.0, -500.0)]
+        ));
+    }
+
+    #[test]
+    fn a_dot_off_the_edge_of_the_picture_is_cut_off() {
+        let size = UVec2::new(4, 3);
+        let mut rgba = vec![0; 4 * 3 * 4];
+        // Two pixels across, half of it off the left and a pixel off the top.
+        draw_dot(&mut rgba, size, Vec2::new(-1.0, -1.0), 2.0);
+        // And one wholly off the bottom right.
+        draw_dot(&mut rgba, size, Vec2::new(5.0, 4.0), 2.0);
+        let lit: Vec<bool> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3] != 0)
+            .collect();
+        assert_eq!(
+            lit,
+            [[true, false, false, false], [false; 4], [false; 4],].concat()
+        );
     }
 
     fn sized(width: f32, height: f32, offset: f32) -> MinimapViewport {
@@ -508,7 +655,8 @@ mod test_minimap {
     /// The minimap as the plugin installs it, and a window of that size.
     fn app_in_window(width: u32, height: u32) -> (App, Entity) {
         let mut app = App::new();
-        app.add_plugins(MinimapPlugin)
+        with_assets(&mut app)
+            .add_plugins(MinimapPlugin)
             .init_resource::<Fitted>()
             .add_systems(Update, count_fitted.after(update_minimap));
         let window = app
@@ -589,51 +737,38 @@ mod test_minimap {
         assert_eq!(panel(&mut app), sized(120.0, 90.0, 6.0));
     }
 
-    /// The middle of every dot and how big the dot is, from left to right.
-    fn dot_boxes(app: &mut App) -> Vec<(Vec2, Vec2)> {
-        let world = app.world_mut();
-        let mut boxes: Vec<(Vec2, Vec2)> = world
-            .query_filtered::<&Node, With<MinimapDot>>()
-            .iter(world)
-            .map(|node| {
-                let [left, top, width, height] = [node.left, node.top, node.width, node.height]
-                    .map(|val| match val {
-                        Val::Px(px) => px,
-                        other => panic!("a dot isn't placed in pixels: {other:?}"),
-                    });
-                let size = Vec2::new(width, height);
-                (Vec2::new(left, top) + size / 2.0, size)
-            })
-            .collect();
-        boxes.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
-        boxes
-    }
-
     #[test]
     fn dots_are_scaled_with_the_panel() {
-        // Two nodes as far apart as two dots are wide in the default panel.
-        let apart = 6.0 / (150.0 / (FIXED_WORLD * 2.0) * 0.9);
+        // Two nodes as far apart as two dots are wide in the default panel,
+        // so that there is a dot's width between them.
+        let apart = 12.0 / (150.0 / (FIXED_WORLD * 2.0) * 0.9);
         let (mut app, window) = app_in_window(1280, 720);
         spawn_node(&mut app, 1, 0.0, 0.0);
         spawn_node(&mut app, 2, apart, 0.0);
         app.update();
-        let gap = |app: &mut App, size: f32| {
+        // How far apart the dots are, and how big they are, as many dots
+        // across as `dot` pixels each. A dot is drawn to whole pixels, so one
+        // that isn't a whole number of them across comes out a pixel either
+        // way of it.
+        let gap = |app: &mut App, dot: f32| {
             let boxes = dot_boxes(app);
-            assert_eq!([boxes[0].1, boxes[1].1], [Vec2::splat(size); 2]);
-            (boxes[1].0.x - boxes[0].0.x) / size
+            assert_eq!(boxes.len(), 2, "{boxes:?}");
+            for (_, size) in &boxes {
+                assert!((*size - dot).abs().max_element() <= 0.5, "{size} for {dot}");
+            }
+            (boxes[1].0.x - boxes[0].0.x) / dot
         };
-        assert!((gap(&mut app, 6.0) - 1.0).abs() < 1e-3);
+        assert!((gap(&mut app, 6.0) - 2.0).abs() < 0.2);
 
         // In the smallest panel the dots are as much smaller as the distance
-        // between them is, so they still only touch. These are the dots that
-        // were there before the window changed, made smaller.
+        // between them is, so they are still a dot apart.
         app.world_mut()
             .get_mut::<Window>(window)
             .unwrap()
             .resolution
             .set(400.0, 800.0);
         app.update();
-        assert!((gap(&mut app, 90.0 / DOTS_ACROSS) - 1.0).abs() < 1e-3);
+        assert!((gap(&mut app, 90.0 / DOTS_ACROSS) - 2.0).abs() < 0.35);
     }
 
     #[test]
@@ -650,12 +785,9 @@ mod test_minimap {
             let inside = Vec2::new(panel.width, panel.height) - 2.0 * BORDER;
             // From left to right: the top left corner of the square the
             // minimap is scaled to show, the origin, the bottom right corner.
-            let dots: Vec<Vec2> = dot_boxes(&mut app)
-                .into_iter()
-                .map(|(middle, _)| middle)
-                .collect();
+            let dots = dots(&mut app);
             assert!(
-                dots[1].distance(inside / 2.0) < 1e-3,
+                dots[1].distance(inside / 2.0) <= 0.75,
                 "{} in a {width} by {height} window",
                 dots[1]
             );
@@ -667,7 +799,7 @@ mod test_minimap {
                 "{before} in a {width} by {height} window"
             );
             assert!(
-                before.distance(after) < 1e-3,
+                before.distance(after) <= 1.5,
                 "{before} and {after} in a {width} by {height} window"
             );
         }
@@ -693,19 +825,19 @@ mod test_minimap {
             let inside = Vec2::new(panel.width, panel.height) - 2.0 * BORDER;
             let boxes = dot_boxes(&mut app);
             assert_eq!(boxes.len(), 3);
-            // Every dot is whole inside the panel, and the origin is still in
-            // its middle.
+            // Every dot is whole, not cut off by the edge of the picture, and
+            // the origin is still in its middle.
+            let dot = panel.width.min(panel.height) / DOTS_ACROSS;
             for (middle, size) in &boxes {
-                let (from, to) = (*middle - *size / 2.0, *middle + *size / 2.0);
                 assert!(
-                    from.min_element() >= 0.0 && to.x <= inside.x && to.y <= inside.y,
-                    "a dot from {from} to {to} runs out of {inside} in a {width} by {height} window"
+                    (*size - dot).abs().max_element() <= 0.5,
+                    "a dot of {size} around {middle} is cut off in a {width} by {height} window"
                 );
             }
             assert!(
                 boxes
                     .iter()
-                    .any(|(middle, _)| middle.distance(inside / 2.0) < 1e-3),
+                    .any(|(middle, _)| middle.distance(inside / 2.0) <= 0.75),
                 "no dot in the middle of {inside}: {boxes:?}"
             );
             // Scaled so that what it reaches fills nine tenths of the panel
@@ -714,7 +846,7 @@ mod test_minimap {
             let scale = (panel.width / (reach.x * 2.0)).min(panel.height / (reach.y * 2.0)) * 0.9;
             let left = boxes[0].0.x;
             assert!(
-                (left - (inside.x / 2.0 - reach.x * scale)).abs() < 1e-3,
+                (left - (inside.x / 2.0 - reach.x * scale)).abs() <= 0.75,
                 "{left} in a {width} by {height} window"
             );
         }
@@ -727,8 +859,6 @@ mod test_minimap {
         use bevy::camera::CameraProjection;
 
         let mut app = app();
-        app.world_mut()
-            .spawn((MinimapViewportRect, Node::default()));
         let mut ortho = OrthographicProjection::default_2d();
         ortho.scale = zoom;
         // What Bevy does with the window's size each frame, which is where
