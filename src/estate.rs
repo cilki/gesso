@@ -1166,14 +1166,18 @@ pub fn place_links(
         };
         present.push((*id, node.path.as_str(), false, end));
     }
+    // A terrain is keyed by the paths of everything it is inside and then its
+    // own, so its own path is the last key.
+    let mut by_path: HashMap<&str, &TerrainRegion> = HashMap::new();
+    for region in &regions {
+        if let Some(own) = region.path.last() {
+            by_path.entry(own.as_str()).or_insert(region);
+        }
+    }
     for (id, transform, terrain) in &terrains {
         let end = LinkEnd::Terrain {
             center: transform.translation.truncate(),
-            // A terrain is keyed by the paths of everything it is inside
-            // and then its own, so its own path is the last key.
-            region: regions
-                .iter()
-                .find(|region| region.path.last() == Some(&terrain.path)),
+            region: by_path.get(terrain.path.as_str()).copied(),
         };
         present.push((*id, terrain.path.as_str(), true, end));
     }
