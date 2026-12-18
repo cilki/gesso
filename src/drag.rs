@@ -1,6 +1,8 @@
 use crate::node::{NodeHitbox, Selected, WorldView};
+use crate::node_panel::{NodePanelUi, PanelState};
 use crate::ui::gating::UiPointerState;
 use bevy::prelude::*;
+use bevy::ui::UiGlobalTransform;
 use bevy::window::PrimaryWindow;
 use bevy_rapier2d::prelude::*;
 
@@ -86,6 +88,34 @@ fn clicked_node(world_position: Vec2, nodes: &Clickable) -> Option<Entity> {
     )
 }
 
+/// The node cards on the window, each with the node it is under.
+type Cards<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NodePanelUi,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        &'static InheritedVisibility,
+    ),
+>;
+
+/// The node whose collapsed card is under `cursor`, in physical pixels.
+///
+/// A card is a label rather than a control, and lets the pointer through to
+/// the world, but it names its node: a click on it means the node, not the
+/// empty space behind it.
+fn card_node(cursor: Vec2, cards: &Cards) -> Option<Entity> {
+    cards
+        .iter()
+        .find(|(panel, computed, at, visible)| {
+            matches!(panel.state, PanelState::Collapsed(_))
+                && visible.get()
+                && computed.contains_point(**at, cursor)
+        })
+        .map(|(panel, ..)| panel.node)
+}
+
 /// Where the cursor is in world space, if it's over the window.
 pub fn cursor_world_position(
     windows: &Query<&Window, With<PrimaryWindow>>,
@@ -117,8 +147,8 @@ fn is_drag(origin: Vec2, cursor: Vec2) -> bool {
 /// Grab a node on press, let go of it on release, and select on click
 /// (single-click to select, Ctrl-click to multi-select).
 ///
-/// A press on a node puts [`Dragging`] on it, for [`update_node_drag`] to move
-/// it by; the release takes it off again.
+/// A press on a node, or on its collapsed card, puts [`Dragging`] on it, for
+/// [`update_node_drag`] to move it by; the release takes it off again.
 ///
 /// Selection is decided on *release*, and only when the pointer stayed within
 /// [`CLICK_SLOP`] of where it went down. Deciding on press would mean grabbing a
@@ -135,6 +165,7 @@ pub fn handle_node_press(
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     mut commands: Commands,
     node_query: Clickable,
+    cards: Cards,
     selected: Query<Entity, With<Selected>>,
     dragged: Query<Entity, With<Dragging>>,
     mut pending: Local<Option<PendingPress>>,
@@ -153,8 +184,14 @@ pub fn handle_node_press(
         {
             // Hit-tested now rather than on release: if this turns out to be a
             // drag, the node will have moved out from under the pointer.
+            // A node drawn over a card is the one under the press.
             let world_position = cursor_world_position(&windows, &camera_query);
-            let node = world_position.and_then(|at| clicked_node(at, &node_query));
+            let node = world_position
+                .and_then(|at| clicked_node(at, &node_query))
+                .or_else(|| {
+                    let cursor = windows.single().ok()?.physical_cursor_position()?;
+                    card_node(cursor, &cards).filter(|&node| node_query.contains(node))
+                });
             if let (Some(entity), Some(at)) = (node, world_position)
                 && let Ok((_, transform, _, _)) = node_query.get(entity)
             {
@@ -382,6 +419,108 @@ mod test_drag {
         assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
         left_button(&mut app, false);
         assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
+    }
+
+    /// Hang a card `size` across with its middle `at` a point of the window,
+    /// in pixels from its middle, under `node`.
+    fn card(app: &mut App, node: Entity, at: Vec2, size: Vec2, state: PanelState) -> Entity {
+        use crate::ui::node_panel::PanelTarget;
+        app.world_mut()
+            .spawn((
+                NodePanelUi {
+                    node,
+                    target: PanelTarget {
+                        node: None,
+                        sub: None,
+                    },
+                    state,
+                    key: String::new(),
+                    built_by: None,
+                },
+                ComputedNode { size, ..default() },
+                UiGlobalTransform::from_translation(Vec2::new(400.0, 300.0) + at),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id()
+    }
+
+    fn click(app: &mut App, window: Entity, at: Vec2) {
+        point(app, window, at);
+        left_button(app, true);
+        left_button(app, false);
+    }
+
+    #[test]
+    fn a_click_on_a_nodes_card_is_a_click_on_the_node() {
+        use crate::ui::node_panel::Verbosity;
+
+        let (mut app, window, node) = app();
+        let collapsed = PanelState::Collapsed(Verbosity::Normal);
+        card(
+            &mut app,
+            node,
+            Vec2::new(0.0, 80.0),
+            Vec2::new(90.0, 40.0),
+            collapsed,
+        );
+        // A second node, with its card hung over the first one.
+        let other = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(300.0, 0.0, 0.0),
+                NodeHitbox { radius: 50.0 },
+                Velocity::zero(),
+            ))
+            .id();
+        card(
+            &mut app,
+            other,
+            Vec2::new(0.0, 10.0),
+            Vec2::new(90.0, 40.0),
+            collapsed,
+        );
+
+        // On the card, well clear of the node's hitbox: the node is selected.
+        click(&mut app, window, Vec2::new(30.0, 90.0));
+        assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
+        // Just past its edge is empty space, which clears it.
+        click(&mut app, window, Vec2::new(50.0, 90.0));
+        assert_eq!(state(&app, node), (Vec2::ZERO, false, false));
+
+        // A node drawn under the pointer comes before a card over it.
+        click(&mut app, window, Vec2::new(0.0, 10.0));
+        assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
+        assert_eq!(state(&app, other), (Vec2::new(300.0, 0.0), false, false));
+
+        // Grabbed by its card, the node is dragged.
+        point(&mut app, window, Vec2::new(0.0, 90.0));
+        left_button(&mut app, true);
+        point(&mut app, window, Vec2::new(100.0, 90.0));
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 0.0), true, true));
+        left_button(&mut app, false);
+
+        // A card that isn't drawn, or a panel that is open, isn't a card.
+        let hidden = card(
+            &mut app,
+            node,
+            Vec2::new(-200.0, 200.0),
+            Vec2::splat(40.0),
+            collapsed,
+        );
+        app.world_mut()
+            .entity_mut(hidden)
+            .insert(InheritedVisibility::HIDDEN);
+        click(&mut app, window, Vec2::new(-200.0, 200.0));
+        assert!(!state(&app, node).1);
+        card(
+            &mut app,
+            node,
+            Vec2::new(200.0, 200.0),
+            Vec2::splat(40.0),
+            PanelState::Expanded,
+        );
+        click(&mut app, window, Vec2::new(200.0, 200.0));
+        assert!(!state(&app, node).1);
     }
 
     #[test]

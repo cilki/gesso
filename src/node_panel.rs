@@ -444,8 +444,9 @@ fn spawn_collapsed(
             // The offset clears the node from a scale of 1 outwards. Closer
             // in than that, the node grows past it.
             ClearsTarget,
-            // A collapsed panel is a label, not a control: clicks belong to the
-            // node underneath it.
+            // A collapsed panel is a label, not a control: it blocks nothing,
+            // and a press on it is a press on its node (`drag::card_node`),
+            // unless a node is drawn under it.
             Pickable::IGNORE,
         ))
         .add_children(&[icon, lines])
