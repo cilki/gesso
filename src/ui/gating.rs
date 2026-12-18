@@ -75,24 +75,16 @@ pub fn update_pointer_state(
     modals: Query<(), With<ModalRoot>>,
     mut state: ResMut<UiPointerState>,
 ) {
-    let mut over = false;
-    'outer: for hits in hover_map.0.values() {
-        for &hovered in hits.keys() {
-            // Walk up the hierarchy: a hit on any child of a blocking root blocks.
-            let mut current = hovered;
-            loop {
-                if blocking.contains(current) {
-                    over = true;
-                    break 'outer;
-                }
-                match parents.get(current) {
-                    Ok(child_of) => current = child_of.parent(),
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-    state.over_ui_blocking = over;
+    // A hit on anything inside a blocking root blocks.
+    state.over_ui_blocking = hover_map
+        .0
+        .values()
+        .flat_map(|hits| hits.keys())
+        .any(|&hovered| {
+            std::iter::once(hovered)
+                .chain(parents.iter_ancestors(hovered))
+                .any(|entity| blocking.contains(entity))
+        });
 
     // An open modal claims the keyboard on its own. Relying on focus alone means
     // a click that lands on the dialog but not on a field leaves every keystroke
@@ -102,4 +94,42 @@ pub fn update_pointer_state(
         .map(|entity| keyboard_capturers.contains(entity))
         .unwrap_or(false);
     state.wants_keyboard = focused_capturer || !modals.is_empty();
+}
+
+#[cfg(test)]
+mod test_gating {
+    use super::*;
+    use bevy::picking::backend::HitData;
+    use bevy::picking::pointer::PointerId;
+
+    /// Whether the world is blocked with the pointer over `hovered`.
+    fn blocked(app: &mut App, hovered: Option<Entity>) -> bool {
+        let mut map = HoverMap::default();
+        if let Some(entity) = hovered {
+            let hit = HitData::new(Entity::PLACEHOLDER, 0.0, None, None);
+            map.0
+                .entry(PointerId::Mouse)
+                .or_default()
+                .insert(entity, hit);
+        }
+        app.insert_resource(map);
+        app.update();
+        app.world().resource::<UiPointerState>().over_ui_blocking
+    }
+
+    #[test]
+    fn a_hover_anywhere_inside_a_blocking_root_blocks() {
+        let mut app = App::new();
+        app.add_plugins(GatingPlugin);
+        let world = app.world_mut();
+        let root = world.spawn(BlocksWorldInput).id();
+        let button = world.spawn(ChildOf(root)).id();
+        let label = world.spawn(ChildOf(button)).id();
+        let decoration = world.spawn_empty().id();
+
+        assert!(blocked(&mut app, Some(label)));
+        assert!(blocked(&mut app, Some(root)));
+        assert!(!blocked(&mut app, Some(decoration)));
+        assert!(!blocked(&mut app, None));
+    }
 }

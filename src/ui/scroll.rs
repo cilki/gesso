@@ -42,31 +42,22 @@ fn on_scroll_handler(
     };
     let delta = -Vec2::new(scroll.x, scroll.y) * pixels;
 
-    if node.overflow.x == OverflowAxis::Scroll && delta.x != 0.0 {
-        let at_limit = if delta.x > 0.0 {
-            scroll_position.x >= max_offset.x
+    let scrolls = [node.overflow.x, node.overflow.y].map(|axis| axis == OverflowAxis::Scroll);
+    let mut left = Vec2::new(scroll.x, scroll.y);
+    for axis in 0..2 {
+        let at_limit = if delta[axis] > 0.0 {
+            scroll_position[axis] >= max_offset[axis]
         } else {
-            scroll_position.x <= 0.0
+            scroll_position[axis] <= 0.0
         };
-        if !at_limit {
-            scroll_position.x += delta.x;
-            scroll.x = 0.0;
+        if scrolls[axis] && delta[axis] != 0.0 && !at_limit {
+            scroll_position[axis] += delta[axis];
+            left[axis] = 0.0;
         }
     }
 
-    if node.overflow.y == OverflowAxis::Scroll && delta.y != 0.0 {
-        let at_limit = if delta.y > 0.0 {
-            scroll_position.y >= max_offset.y
-        } else {
-            scroll_position.y <= 0.0
-        };
-        if !at_limit {
-            scroll_position.y += delta.y;
-            scroll.y = 0.0;
-        }
-    }
-
-    if scroll.x == 0.0 && scroll.y == 0.0 {
+    (scroll.x, scroll.y) = (left.x, left.y);
+    if left == Vec2::ZERO {
         scroll.propagate(false);
     }
 }
