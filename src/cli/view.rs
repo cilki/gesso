@@ -47,6 +47,10 @@ const RENDER_SIZE: (u32, u32) = (1600, 1000);
 /// frame after it changes. One frame of each was enough when it was measured,
 /// and the rest is margin.
 const STILL_FRAMES: u32 = 4;
+/// How many times the view may be fitted before the picture. Once for the
+/// estate, once more for the cards built at that zoom, and one to spare for a
+/// card that changed size when the zoom did.
+const MAX_FITS: u32 = 3;
 /// An estate that never comes to rest is drawn anyway after this long.
 const SETTLE_MAX_SECS: f32 = 20.0;
 /// How long the picture may take to come back from the renderer.
@@ -450,8 +454,9 @@ enum Stage {
     /// Waiting for the estate to come to rest, which it has been for `still`
     /// frames.
     Settling { still: u32 },
-    /// The view was fitted `frames` ago; waiting for the panels to follow.
-    Framed { frames: u32 },
+    /// The view was fitted `frames` ago, for the `fitted`th time; waiting for
+    /// the panels to follow.
+    Framed { frames: u32, fitted: u32 },
     /// The picture has been asked for.
     Requested { at: f32 },
 }
@@ -488,25 +493,28 @@ fn capture(
                 return;
             }
 
-            let window = windows
-                .single()
-                .map(|window| Vec2::new(window.width(), window.height()))
-                .unwrap_or(Vec2::new(RENDER_SIZE.0 as f32, RENDER_SIZE.1 as f32));
-            let fitted = extent.fit(window, RENDER_SCALES);
-            if let (Some((center, scale)), Ok((mut transform, mut projection))) =
-                (fitted, cameras.single_mut())
-            {
-                transform.translation.x = center.x;
-                transform.translation.y = center.y;
-                if let Projection::Orthographic(ortho) = projection.as_mut() {
-                    ortho.scale = scale;
-                }
-            }
-            capture.stage = Stage::Framed { frames: 0 };
+            fit(&windows, &mut cameras, &extent);
+            capture.stage = Stage::Framed {
+                frames: 0,
+                fitted: 1,
+            };
         }
-        Stage::Framed { frames } => {
+        Stage::Framed { frames, fitted } => {
             if frames < STILL_FRAMES {
-                capture.stage = Stage::Framed { frames: frames + 1 };
+                capture.stage = Stage::Framed {
+                    frames: frames + 1,
+                    fitted,
+                };
+                return;
+            }
+            // The cards are built for this zoom now, and the view is fitted
+            // again to take them in. Until it was fitted, most nodes were off
+            // the window and had none, and the rest had one for another zoom.
+            if fitted < MAX_FITS && fit(&windows, &mut cameras, &extent) {
+                capture.stage = Stage::Framed {
+                    frames: 0,
+                    fitted: fitted + 1,
+                };
                 return;
             }
             let path = capture.path.clone();
@@ -538,6 +546,32 @@ fn capture(
             }
         }
     }
+}
+
+/// Fit the view to the estate. Whether that moved it by as much as a pixel.
+fn fit(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    cameras: &mut Query<(&mut Transform, &mut Projection), With<WorldView>>,
+    extent: &EstateExtent,
+) -> bool {
+    let window = windows
+        .single()
+        .map(|window| Vec2::new(window.width(), window.height()))
+        .unwrap_or(Vec2::new(RENDER_SIZE.0 as f32, RENDER_SIZE.1 as f32));
+    let (Some((center, scale)), Ok((mut transform, mut projection))) =
+        (extent.fit(window, RENDER_SCALES), cameras.single_mut())
+    else {
+        return false;
+    };
+    let Projection::Orthographic(ortho) = projection.as_mut() else {
+        return false;
+    };
+    let moved = transform.translation.truncate().distance(center) >= ortho.scale
+        || (scale - ortho.scale).abs() * window.max_element() >= ortho.scale;
+    transform.translation.x = center.x;
+    transform.translation.y = center.y;
+    ortho.scale = scale;
+    moved
 }
 
 #[cfg(test)]

@@ -46,12 +46,13 @@ use crate::model::generic::DEFAULT_ICON;
 use crate::node::{
     NodeHitbox, NodeId, NodeIdentity, Selected, WorldView, scale_node_svgs, spawn_node,
 };
-use crate::node_panel::ActiveNodePanel;
+use crate::node_panel::{ActiveNodePanel, NodePanelUi, PanelState};
 use crate::terrain::{
     RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
     rim_bounds, update_terrain_bounds,
 };
 use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
+use crate::ui::anchored::WorldAnchored;
 use crate::ui::gating::UiPointerState;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use crate::ui::theme::Role;
@@ -85,6 +86,10 @@ const FIT_MARGIN: f32 = 260.0;
 /// is given, which has a card under it and links around it: nothing of a
 /// terrain is drawn past its rim and its name.
 const FIT_TERRAIN_MARGIN: f32 = 40.0;
+
+/// Room left around a node's card when the view is fitted to it, in logical
+/// pixels, so the card doesn't sit against the edge of the window.
+const FIT_CARD_MARGIN: f32 = 12.0;
 
 /// How far short of a node's edge its links stop.
 const LINK_NODE_GAP: f32 = 8.0;
@@ -346,20 +351,76 @@ impl GoTo {
     }
 }
 
+/// Something a view is fitted to: a box in the world, grown by `pixels`, which
+/// are logical pixels on screen (y up, like the world) and so take more of the
+/// world the further out the view is. A node's card is a point in the world,
+/// its node's center, grown by the card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FitBox {
+    pub world: Rect,
+    pub pixels: Rect,
+}
+
+impl FitBox {
+    /// A box that is all world.
+    pub fn world(world: Rect) -> Self {
+        Self {
+            world,
+            pixels: Rect::default(),
+        }
+    }
+
+    /// Where it reaches in the world at `scale` world units to the pixel.
+    fn at(&self, scale: f32) -> Rect {
+        Rect {
+            min: self.world.min + self.pixels.min * scale,
+            max: self.world.max + self.pixels.max * scale,
+        }
+    }
+}
+
 /// The view that takes in all of `boxes`: where to center, and the scale that
 /// fits them in a window of `window` logical pixels, held within `scale_range`.
+///
+/// The smallest such scale: pulling out shrinks the world on screen and leaves
+/// the pixels as they are, so whatever fits keeps fitting further out (unless
+/// one box's pixels are wider than the window, which nothing fits).
 pub fn fit_view(
-    boxes: impl Iterator<Item = Rect>,
+    boxes: impl Iterator<Item = FitBox>,
     window: Vec2,
     scale_range: std::ops::Range<f32>,
 ) -> Option<(Vec2, f32)> {
-    let bounds = boxes.reduce(|all, next| all.union(next))?;
-    let size = bounds.size();
-    let scale = (size.x / window.x.max(1.0)).max(size.y / window.y.max(1.0));
-    Some((
-        bounds.center(),
-        scale.clamp(scale_range.start, scale_range.end),
-    ))
+    let boxes: Vec<FitBox> = boxes.collect();
+    let bounds = |scale: f32| {
+        boxes
+            .iter()
+            .map(|fit| fit.at(scale))
+            .reduce(|all, next| all.union(next))
+    };
+    let window = window.max(Vec2::ONE);
+    let fits = |scale: f32| {
+        bounds(scale).is_some_and(|bounds| (bounds.size() - window * scale).max_element() <= 0.0)
+    };
+
+    let (mut near, mut far) = (scale_range.start, scale_range.end);
+    let scale = if fits(near) {
+        near
+    } else if !fits(far) {
+        far
+    } else {
+        // `far` fits and `near` doesn't, and halving the gap between them
+        // twenty-four times is closer than a pixel of a window.
+        for _ in 0..24 {
+            let middle = (near + far) / 2.0;
+            if fits(middle) {
+                far = middle;
+            } else {
+                near = middle;
+            }
+        }
+        far
+    };
+    Some((bounds(scale)?.center(), scale))
 }
 
 /// The box around a terrain as it is drawn: its rim, and its name above it.
@@ -374,10 +435,23 @@ fn terrain_box(region: &TerrainRegion) -> Rect {
 /// inside it, so it reaches well past the outermost of them wherever the group
 /// has a corner, and an outer terrain is padded further again for every level
 /// inside it. A view fitted to the nodes alone cuts such a terrain off.
+///
+/// And a node's card is drawn in pixels, so the room left around a node in the
+/// world holds it only while the view is close enough. Further out, the cards
+/// that have been built are taken in as they are.
 #[derive(SystemParam)]
 pub struct EstateExtent<'w, 's> {
     nodes: Query<'w, 's, &'static Transform, (With<EstateNode>, Without<WorldView>)>,
     regions: Query<'w, 's, (&'static TerrainRegion, &'static Visibility)>,
+    cards: Query<
+        'w,
+        's,
+        (
+            &'static NodePanelUi,
+            &'static WorldAnchored,
+            &'static ComputedNode,
+        ),
+    >,
 }
 
 impl EstateExtent<'_, '_> {
@@ -385,16 +459,46 @@ impl EstateExtent<'_, '_> {
     /// is nothing on screen.
     pub fn fit(&self, window: Vec2, scale_range: std::ops::Range<f32>) -> Option<(Vec2, f32)> {
         let nodes = self.nodes.iter().map(|transform| {
-            Rect::from_center_half_size(transform.translation.truncate(), Vec2::splat(FIT_MARGIN))
+            FitBox::world(Rect::from_center_half_size(
+                transform.translation.truncate(),
+                Vec2::splat(FIT_MARGIN),
+            ))
         });
         let terrains = self
             .regions
             .iter()
             // A terrain with nothing on screen inside it isn't drawn.
             .filter(|(_, visibility)| **visibility != Visibility::Hidden)
-            .map(|(region, _)| terrain_box(region).inflate(FIT_TERRAIN_MARGIN));
-        fit_view(nodes.chain(terrains), window, scale_range)
+            .map(|(region, _)| FitBox::world(terrain_box(region).inflate(FIT_TERRAIN_MARGIN)));
+        let cards = self.cards.iter().filter_map(|(panel, anchored, computed)| {
+            // An expanded panel is kept on the window wherever its node is.
+            if panel.state == PanelState::Expanded {
+                return None;
+            }
+            let center = self.nodes.get(panel.node).ok()?.translation.truncate();
+            Some(FitBox {
+                world: Rect::from_center_size(center, Vec2::ZERO),
+                pixels: card_pixels(
+                    anchored.offset,
+                    computed.size() * computed.inverse_scale_factor(),
+                )
+                .inflate(FIT_CARD_MARGIN),
+            })
+        });
+        fit_view(nodes.chain(terrains).chain(cards), window, scale_range)
     }
+}
+
+/// Where a card of `size` logical pixels, hung `offset` under its node as
+/// [`update_world_anchored`](crate::ui::anchored::update_world_anchored) hangs
+/// it, is drawn from the node's center, in pixels with y up.
+fn card_pixels(offset: Vec2, size: Vec2) -> Rect {
+    Rect::new(
+        offset.x - size.x / 2.0,
+        -offset.y - size.y,
+        offset.x + size.x / 2.0,
+        -offset.y,
+    )
 }
 
 /// Installs the estate view. Add after [`GessoPlugins`](crate::GessoPlugins),
@@ -2117,7 +2221,8 @@ mod test_estate {
         let boxes = [
             Rect::new(-700.0, -50.0, -300.0, 50.0),
             Rect::new(400.0, 0.0, 900.0, 150.0),
-        ];
+        ]
+        .map(FitBox::world);
 
         let (center, scale) = fit_view(boxes.into_iter(), window, 0.5..4.0).unwrap();
         assert_eq!(center, Vec2::new(100.0, 50.0));
@@ -2127,7 +2232,45 @@ mod test_estate {
         // Never closer or further than the range allows.
         let (_, scale) = fit_view(boxes.into_iter(), window, 0.5..1.0).unwrap();
         assert_eq!(scale, 1.0);
+        let (_, scale) = fit_view(boxes.into_iter(), window, 2.0..4.0).unwrap();
+        assert_eq!(scale, 2.0);
         assert_eq!(fit_view(std::iter::empty(), window, 0.5..2.0), None);
+    }
+
+    #[test]
+    fn the_view_fits_the_cards_under_the_nodes_however_far_out_it_is() {
+        let window = Vec2::new(1600.0, 1000.0);
+        // A wide row of nodes, given room in the world, each with a card 300
+        // pixels wide and 30 tall hung 40 under it.
+        let centers = [-6000.0, -2000.0, 2000.0, 6000.0].map(|x| Vec2::new(x, 0.0));
+        let card = card_pixels(Vec2::new(0.0, 40.0), Vec2::new(300.0, 30.0));
+        assert_eq!(card, Rect::new(-150.0, -70.0, 150.0, -40.0));
+        let boxes: Vec<FitBox> = centers
+            .iter()
+            .flat_map(|&center| {
+                [
+                    FitBox::world(Rect::from_center_half_size(center, Vec2::splat(260.0))),
+                    FitBox {
+                        world: Rect::from_center_size(center, Vec2::ZERO),
+                        pixels: card,
+                    },
+                ]
+            })
+            .collect();
+
+        let (center, scale) = fit_view(boxes.iter().copied(), window, 0.5..20.0).unwrap();
+        let inside = |scale: f32| {
+            let view = Rect::from_center_size(center, window * scale).inflate(0.01);
+            boxes.iter().all(|fit| {
+                let drawn = fit.at(scale);
+                view.contains(drawn.min) && view.contains(drawn.max)
+            })
+        };
+        assert!(inside(scale), "{scale}");
+        // Twelve thousand across with 150 pixels at each end, where the world
+        // room alone would have settled for 12520 / 1600.
+        assert!((scale - 12000.0 / 1300.0).abs() < 1e-3, "{scale}");
+        assert!(!inside(scale * 0.99), "{scale}");
     }
 
     #[test]
