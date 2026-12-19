@@ -56,6 +56,11 @@ depth.
   `estate::GoTo` opens what a node is inside, flies to it and selects it.
   `find::FindPlugin` is the box that puts the two together (`/` or Ctrl+F);
   the `gesso` viewer adds it, `render` doesn't.
+- The keyboard moves the selection the way vim moves its cursor (`motion`):
+  `hjkl` to the nearest node that way, `w`/`b` through the selection's
+  siblings, Enter into a composite, `-` back out of it. `motion::step` is a
+  pure function of the graph, what is on screen and what is selected;
+  `move_on_key`, part of `EstatePlugin`, reads the keys and carries it out.
 - A link is drawn whenever both ends are on screen. An open composite keeps an
   invisible stand-in (`EstateTerrain`) carrying its `NodeId`, so links to it
   still have an end.

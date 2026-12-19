@@ -17,6 +17,9 @@
 //! - scrolling out when the view is already as far as zoom goes, or pressing
 //!   Backspace, to close the one opened last.
 //!
+//! The keyboard moves the selection the way vim moves its cursor, and opens
+//! and closes on the way: see [`crate::motion`].
+//!
 //! An application takes the view to any node, however deep, with [`GoTo`]:
 //! what the node is inside is opened, and the camera flies to it and selects
 //! it. [`Graph::find`] is the other half of a search box.
@@ -446,6 +449,7 @@ impl Plugin for EstatePlugin {
                         open_on_double_click,
                         close_on_key,
                         fit_on_key,
+                        crate::motion::move_on_key.before(go_to),
                         go_to,
                     ),
                     fly_camera,
@@ -2962,6 +2966,61 @@ mod test_estate {
                 .press(KeyCode::Backspace);
             app.update();
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
+        }
+
+        /// Press `key` for one frame, and let go of it.
+        fn key(app: &mut App, key: KeyCode) {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+            app.update();
+            let mut keyboard = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keyboard.release(key);
+            keyboard.clear();
+        }
+
+        #[test]
+        fn the_keys_go_in_and_out_and_across() {
+            let mut app = app(SHOP);
+            go(&mut app, "shop");
+            settle(&mut app);
+            assert_eq!(selected(&mut app), ["shop"]);
+
+            // In: the first thing inside is selected.
+            key(&mut app, KeyCode::Enter);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
+            assert_eq!(selected(&mut app), ["shop/api"]);
+
+            // Across, to what is beside it inside the same thing.
+            key(&mut app, KeyCode::KeyW);
+            app.update();
+            assert_eq!(selected(&mut app), ["shop/worker"]);
+
+            // Out: what it was inside is closed and selected.
+            key(&mut app, KeyCode::Minus);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(app.world().resource::<Opened>().paths().is_empty());
+            assert_eq!(selected(&mut app), ["shop"]);
+        }
+
+        #[test]
+        fn the_keys_are_left_to_a_text_field_that_has_them() {
+            let mut app = app(SHOP);
+            go(&mut app, "shop");
+            app.world_mut()
+                .resource_mut::<UiPointerState>()
+                .wants_keyboard = true;
+            key(&mut app, KeyCode::Enter);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(app.world().resource::<Opened>().paths().is_empty());
+            assert_eq!(selected(&mut app), ["shop"]);
         }
 
         fn go(app: &mut App, path: &str) {

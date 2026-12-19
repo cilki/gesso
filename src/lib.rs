@@ -35,6 +35,7 @@ pub mod layout;
 pub mod link;
 pub mod minimap;
 pub mod model;
+pub mod motion;
 pub mod node;
 pub mod node_effects;
 pub mod node_panel;
