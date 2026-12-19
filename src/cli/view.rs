@@ -415,7 +415,7 @@ fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
         children![(
             text(
                 &theme,
-                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view   |   / finds",
+                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view   |   / finds   |   hjkl, w and b move, Enter goes in, - comes out",
                 theme.metrics.font_sm,
                 Role::TextMuted,
             ),
