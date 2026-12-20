@@ -16,10 +16,11 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::hash::FixedHasher;
 use bevy::prelude::*;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Number of rim vertices used to approximate each terrain blob.
 pub const RIM: usize = 48;
@@ -236,28 +237,40 @@ fn blob_mesh(radii: &[f32; RIM]) -> Mesh {
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
     );
     write_blob_mesh(&mut mesh, radii);
-    mesh
-}
 
-/// Rewrite `mesh` as a centroid-fan blob from the given rim radii (local space,
-/// centered on the entity's transform).
-fn write_blob_mesh(mesh: &mut Mesh, radii: &[f32; RIM]) {
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(RIM + 1);
-    positions.push([0.0, 0.0, 0.0]);
-    for (i, &r) in radii.iter().enumerate() {
-        let theta = i as f32 / RIM as f32 * std::f32::consts::TAU;
-        positions.push([r * theta.cos(), r * theta.sin(), 0.0]);
-    }
-
+    // The fan's triangles are the same whatever the radii, so they are given
+    // once here and `write_blob_mesh` only moves the vertices.
     let mut indices: Vec<u32> = Vec::with_capacity(RIM * 3);
     for i in 0..RIM {
         let a = (i + 1) as u32;
         let b = ((i + 1) % RIM + 1) as u32;
         indices.extend_from_slice(&[0, a, b]);
     }
-
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+/// The unit vector along each rim bucket's bearing, worked out once rather
+/// than with a sine and a cosine per bucket each time a rim is drawn.
+fn rim_directions() -> &'static [Vec2; RIM] {
+    static DIRECTIONS: std::sync::OnceLock<[Vec2; RIM]> = std::sync::OnceLock::new();
+    DIRECTIONS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let theta = i as f32 / RIM as f32 * std::f32::consts::TAU;
+            Vec2::new(theta.cos(), theta.sin())
+        })
+    })
+}
+
+/// Move the vertices of a centroid-fan blob made by [`blob_mesh`] to the given
+/// rim radii (local space, centered on the entity's transform).
+fn write_blob_mesh(mesh: &mut Mesh, radii: &[f32; RIM]) {
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(RIM + 1);
+    positions.push([0.0, 0.0, 0.0]);
+    for (&r, direction) in radii.iter().zip(rim_directions()) {
+        positions.push([r * direction.x, r * direction.y, 0.0]);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
 }
 
 /// Spawn/despawn terrain regions (and their labels) to match the current
@@ -276,7 +289,7 @@ pub fn rebuild_terrains(
     // matter, and nothing is copied or sorted in the frames (nearly all of
     // them) where nothing changed.
     let signature = members.iter().fold(0u64, |signature, (member, _)| {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FixedHasher.build_hasher();
         for (key, _) in &member.segments {
             key.hash(&mut hasher);
         }
@@ -378,14 +391,17 @@ pub fn enclosing_rim(members: &[Vec2], padding: f32) -> (Vec2, [f32; RIM]) {
 
     // Round the target with several passes of a [1,2,1] smoothing kernel. The
     // generous padding keeps every node enclosed despite the peak flattening.
+    // The two ends wrap around and are done on their own, so that the buckets
+    // between them are a plain run over neighboring windows the compiler can
+    // vectorize, rather than an index wrapped for every bucket of every pass.
     let mut smoothed = target;
     for _ in 0..SMOOTH_PASSES {
         let previous = smoothed;
-        for i in 0..RIM {
-            let prev = previous[(i + RIM - 1) % RIM];
-            let next = previous[(i + 1) % RIM];
-            smoothed[i] = (prev + 2.0 * previous[i] + next) / 4.0;
+        smoothed[0] = (previous[RIM - 1] + 2.0 * previous[0] + previous[1]) / 4.0;
+        for (bucket, window) in smoothed[1..RIM - 1].iter_mut().zip(previous.windows(3)) {
+            *bucket = (window[0] + 2.0 * window[1] + window[2]) / 4.0;
         }
+        smoothed[RIM - 1] = (previous[RIM - 2] + 2.0 * previous[RIM - 1] + previous[0]) / 4.0;
     }
 
     (centroid, smoothed)
@@ -474,16 +490,17 @@ pub fn update_terrain_bounds(
     // ones it is a prefix of, in query order. Hidden members are left out so a
     // region whose members are all filtered away stops tracking them. Looking
     // a region up by the hash of its path touches only its own members rather
-    // than every member for every region.
+    // than every member for every region. The hashes never outlive the frame,
+    // so they are bevy's fixed foldhash rather than the much slower SipHash.
     let visible: Vec<(Vec2, &TerrainMember)> = members
         .iter()
         .filter(|(_, _, visibility)| visibility.as_deref() != Some(&Visibility::Hidden))
         .map(|(member, transform, _)| (transform.translation.truncate(), member.into_inner()))
         .collect();
-    let mut by_prefix: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut by_prefix: bevy::platform::collections::HashMap<u64, Vec<usize>> = default();
     for (index, (_, member)) in visible.iter().enumerate() {
         // The empty prefix too: a region with no path holds every member.
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FixedHasher.build_hasher();
         by_prefix.entry(hasher.finish()).or_default().push(index);
         for (key, _) in &member.segments {
             key.hash(&mut hasher);
@@ -495,7 +512,7 @@ pub fn update_terrain_bounds(
     for (mut region, mesh_handle, mut transform, mut visibility, children) in regions.iter_mut() {
         // Descendant member positions: those whose path starts with this terrain.
         // The hash only narrows them down; the keys are still compared.
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FixedHasher.build_hasher();
         for key in &region.path {
             key.hash(&mut hasher);
         }
