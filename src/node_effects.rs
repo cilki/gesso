@@ -18,7 +18,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::ecs::system::SystemParam;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// How far the shading disc extends past the node's hitbox.
 const RING_MARGIN: f32 = 5.0;
@@ -58,7 +59,7 @@ const CREDENTIAL_RING_INNER: f32 = 2.0;
 const CREDENTIAL_RING_OUTER: f32 = 6.0;
 
 /// How a selected node is drawn.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SelectionStyle {
     /// Single selection: an animated dashed ring.
     Ring,
@@ -67,29 +68,50 @@ pub enum SelectionStyle {
 }
 
 /// Marks a selected node's ring or shading disc.
-#[derive(Component, Clone, Copy, PartialEq)]
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SelectionRing {
     pub style: SelectionStyle,
 }
 
 /// Marks the dimming scrim drawn over an offline node.
-#[derive(Component, Clone, Copy, PartialEq)]
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OfflineScrim;
 
 /// Marks the warning ring drawn around a node missing credentials.
-#[derive(Component, Clone, Copy, PartialEq)]
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CredentialWarning;
 
 /// What it takes to put an effect on a node, whichever effect it is.
 #[derive(SystemParam)]
-pub struct EffectPainter<'w, 's> {
+pub struct EffectPainter<'w, 's, E: Component + Eq + Hash + Copy> {
     commands: Commands<'w, 's>,
     theme: Res<'w, Theme>,
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<ColorMaterial>>,
+    shared: Local<'s, Shared<E>>,
 }
 
-impl EffectPainter<'_, '_> {
+/// The assets every effect of one kind is drawn with, made once and shared.
+///
+/// Every node drawing an effect uses the same material, and every node of the
+/// same size the same mesh, so the renderer draws them all in one batch rather
+/// than one draw (and one material and mesh to prepare and keep) per node.
+pub struct Shared<E> {
+    material: Option<Handle<ColorMaterial>>,
+    /// By the effect and the bits of the hitbox radius it was made for.
+    meshes: HashMap<(E, u32), Handle<Mesh>>,
+}
+
+impl<E> Default for Shared<E> {
+    fn default() -> Self {
+        Shared {
+            material: None,
+            meshes: HashMap::new(),
+        }
+    }
+}
+
+impl<E: Component + Eq + Hash + Copy> EffectPainter<'_, '_, E> {
     /// Draw `effect` on every node in `nodes` and on nothing else: effects whose
     /// node stopped asking for them (or asks for a different one now) are
     /// despawned, and the ones that are missing are spawned.
@@ -98,40 +120,57 @@ impl EffectPainter<'_, '_> {
     /// matched back to that node. `mesh` is given the node's own hitbox radius,
     /// so a small node doesn't get the visual drawn for a full-size one, and `z`
     /// is relative to the node.
-    fn sync<M: Component, E: Component + PartialEq + Copy>(
+    fn sync<M: Component>(
         &mut self,
         nodes: &Query<(Entity, &NodeHitbox), With<M>>,
-        drawn: &Query<(Entity, &E, &ChildOf, &MeshMaterial2d<ColorMaterial>)>,
+        drawn: &Query<(Entity, &E, &ChildOf)>,
         effect: E,
         color: Color,
         z: f32,
         mesh: impl Fn(f32) -> Mesh,
     ) {
         // `ColorMaterial` is outside the `ThemedBg` recolor machinery (which only
-        // covers `bevy_ui`), so a theme swap has to repaint these by hand.
-        let repaint = self.theme.is_changed();
+        // covers `bevy_ui`), so a theme swap has to repaint it by hand.
+        let material = match &self.shared.material {
+            Some(material) => {
+                if self.theme.is_changed()
+                    && let Some(mut painted) = self.materials.get_mut(material)
+                {
+                    painted.color = color;
+                }
+                material.clone()
+            }
+            None => {
+                let material = self.materials.add(color);
+                self.shared.material = Some(material.clone());
+                material
+            }
+        };
 
         let mut decorated = HashSet::new();
-        for (entity, existing, child_of, material) in drawn {
+        for (entity, existing, child_of) in drawn {
             let node = child_of.parent();
             if *existing != effect || !nodes.contains(node) {
                 self.commands.entity(entity).despawn();
                 continue;
             }
             decorated.insert(node);
-            if repaint && let Some(mut material) = self.materials.get_mut(&material.0) {
-                material.color = color;
-            }
         }
 
         for (node, hitbox) in nodes {
             if decorated.contains(&node) {
                 continue;
             }
+            let shape = self
+                .shared
+                .meshes
+                .entry((effect, hitbox.radius.to_bits()))
+                .or_insert_with(|| self.meshes.add(mesh(hitbox.radius)))
+                .clone();
             self.commands.entity(node).with_child((
                 effect,
-                Mesh2d(self.meshes.add(mesh(hitbox.radius))),
-                MeshMaterial2d(self.materials.add(color)),
+                Mesh2d(shape),
+                MeshMaterial2d(material.clone()),
                 Transform::from_xyz(0.0, 0.0, z),
             ));
         }
@@ -184,14 +223,9 @@ fn dashed_ring_mesh(inner: f32, outer: f32) -> Mesh {
 
 /// Spawn / despawn selection visuals to match the [`Selected`] markers.
 pub fn update_selection_visuals(
-    mut painter: EffectPainter,
+    mut painter: EffectPainter<SelectionRing>,
     selected: Query<(Entity, &NodeHitbox), With<Selected>>,
-    rings: Query<(
-        Entity,
-        &SelectionRing,
-        &ChildOf,
-        &MeshMaterial2d<ColorMaterial>,
-    )>,
+    rings: Query<(Entity, &SelectionRing, &ChildOf)>,
 ) {
     // A batch of nodes reads better shaded than ringed, so the style depends on
     // how many are selected.
@@ -234,14 +268,9 @@ pub fn spin_selection_rings(time: Res<Time>, mut rings: Query<(&SelectionRing, &
 
 /// Spawn / despawn the dimming scrim to match the [`Offline`] markers.
 pub fn update_offline_visuals(
-    mut painter: EffectPainter,
+    mut painter: EffectPainter<OfflineScrim>,
     offline: Query<(Entity, &NodeHitbox), With<Offline>>,
-    scrims: Query<(
-        Entity,
-        &OfflineScrim,
-        &ChildOf,
-        &MeshMaterial2d<ColorMaterial>,
-    )>,
+    scrims: Query<(Entity, &OfflineScrim, &ChildOf)>,
 ) {
     // Fading toward the app background rather than toward black, which would read
     // as a highlight under a light theme.
@@ -263,14 +292,9 @@ pub fn update_offline_visuals(
 /// (and of the offline scrim) so a node that still needs credentials reads
 /// distinctly from the accent selection ring and the background offline scrim.
 pub fn update_credential_visuals(
-    mut painter: EffectPainter,
+    mut painter: EffectPainter<CredentialWarning>,
     flagged: Query<(Entity, &NodeHitbox), With<NeedsCredentials>>,
-    rings: Query<(
-        Entity,
-        &CredentialWarning,
-        &ChildOf,
-        &MeshMaterial2d<ColorMaterial>,
-    )>,
+    rings: Query<(Entity, &CredentialWarning, &ChildOf)>,
 ) {
     let color = painter.theme.color(Role::Warn).with_alpha(CREDENTIAL_ALPHA);
 
@@ -422,6 +446,33 @@ mod test_node_effects {
             .remove::<NeedsCredentials>();
         app.update();
         assert!(drawn_on::<CredentialWarning>(&mut app).is_empty());
+    }
+
+    #[test]
+    fn nodes_of_one_size_share_their_effect_assets() {
+        let mut app = app();
+        let nodes = [spawn_node(&mut app), spawn_node(&mut app)];
+        let small = app
+            .world_mut()
+            .spawn((NodeHitbox { radius: 20.0 }, Transform::default()))
+            .id();
+        for node in nodes.into_iter().chain([small]) {
+            app.world_mut().entity_mut(node).insert(Offline);
+        }
+        app.update();
+
+        let world = app.world_mut();
+        let drawn: Vec<(Entity, AssetId<Mesh>, AssetId<ColorMaterial>)> = world
+            .query_filtered::<(&ChildOf, &Mesh2d, &MeshMaterial2d<ColorMaterial>), With<OfflineScrim>>()
+            .iter(world)
+            .map(|(child_of, mesh, material)| (child_of.parent(), mesh.id(), material.id()))
+            .collect();
+        let mesh_of = |node: Entity| drawn.iter().find(|d| d.0 == node).unwrap().1;
+        assert_eq!(drawn.len(), 3);
+        assert!(drawn.iter().all(|d| d.2 == drawn[0].2), "one material");
+        assert_eq!(mesh_of(nodes[0]), mesh_of(nodes[1]));
+        assert_ne!(mesh_of(nodes[0]), mesh_of(small));
+        assert_eq!(world.resource::<Assets<Mesh>>().len(), 2);
     }
 
     #[test]
