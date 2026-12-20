@@ -137,22 +137,14 @@ pub struct TerrainMember {
     pub segments: Vec<(String, String)>,
 }
 
-impl TerrainMember {
-    /// Just the keys, which is what region paths are matched against.
-    pub fn keys(&self) -> Vec<String> {
-        self.segments.iter().map(|(key, _)| key.clone()).collect()
-    }
-}
-
 /// A rendered terrain region. Owns its smoothed bounds; the mesh/material live on
 /// the same entity via [`Mesh2d`]/[`MeshMaterial2d`].
 #[derive(Component)]
 pub struct TerrainRegion {
     /// Group-key path identifying this terrain (its ancestors are prefixes).
+    /// Its length is the nesting depth (1 = top level): deeper terrains get
+    /// less padding and a higher Z so they paint over their parents.
     pub path: Vec<String>,
-    /// Nesting depth (1 = top level). Deeper terrains get less padding and a
-    /// higher Z so they paint over their parents.
-    pub depth: usize,
     /// Smoothed center of the blob in world space.
     pub centroid: Vec2,
     /// Smoothed rim radii, one per angular bucket.
@@ -163,16 +155,6 @@ impl TerrainRegion {
     /// This region's parent path; empty for a top-level region.
     pub fn parent_path(&self) -> &[String] {
         self.path.split_last().map_or(&[], |(_, rest)| rest)
-    }
-
-    /// Whether two regions are siblings: same depth, same parent. Top-level
-    /// regions are all siblings of each other.
-    ///
-    /// Nested regions are excluded for free — a prefix path is necessarily
-    /// shorter — so callers that only act on siblings never need a separate
-    /// nesting check.
-    pub fn is_sibling_of(&self, other: &TerrainRegion) -> bool {
-        self.path.len() == other.path.len() && self.parent_path() == other.parent_path()
     }
 
     /// Whether `member` is in this region or in one inside it.
@@ -340,7 +322,6 @@ pub fn rebuild_terrains(
         commands.spawn((
             TerrainRegion {
                 path,
-                depth,
                 centroid,
                 radii,
             },
@@ -541,7 +522,8 @@ pub fn update_terrain_bounds(
             *settled = false;
         }
 
-        let padding = BASE_PADDING + (levels.0.saturating_sub(region.depth)) as f32 * LEVEL_PADDING;
+        let padding =
+            BASE_PADDING + (levels.0.saturating_sub(region.path.len())) as f32 * LEVEL_PADDING;
         let (target_centroid, smoothed) = enclosing_rim(&positions, padding);
 
         // Ease current bounds toward the (rounded) target.
@@ -621,7 +603,6 @@ mod test {
     fn region(path: &[&str], radii: [f32; RIM]) -> TerrainRegion {
         TerrainRegion {
             path: path.iter().map(|key| key.to_string()).collect(),
-            depth: path.len(),
             centroid: Vec2::ZERO,
             radii,
         }
@@ -927,26 +908,6 @@ mod test {
             assert_eq!(after, [before[0].0], "{levels}");
             assert_eq!(labels(&mut app), ["a"], "{levels}");
         }
-    }
-
-    #[test]
-    fn top_level_regions_are_siblings() {
-        let a = region(&["a"], [100.0; RIM]);
-        let b = region(&["b"], [100.0; RIM]);
-        assert!(a.is_sibling_of(&b));
-        assert!(a.parent_path().is_empty());
-    }
-
-    #[test]
-    fn nested_regions_are_not_siblings() {
-        let parent = region(&["a"], [100.0; RIM]);
-        let child = region(&["a", "b"], [100.0; RIM]);
-        assert!(!parent.is_sibling_of(&child));
-        assert!(!child.is_sibling_of(&parent));
-        // ...but cousins under different parents are also not siblings; only
-        // same-parent, same-depth pairs are.
-        let cousin = region(&["c", "d"], [100.0; RIM]);
-        assert!(!child.is_sibling_of(&cousin));
     }
 
     #[test]

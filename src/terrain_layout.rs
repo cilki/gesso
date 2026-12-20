@@ -276,7 +276,6 @@ mod test {
     fn region(path: &[&str], centroid: Vec2, radius: f32) -> TerrainRegion {
         TerrainRegion {
             path: path.iter().map(|key| key.to_string()).collect(),
-            depth: path.len(),
             centroid,
             radii: [radius; RIM],
         }

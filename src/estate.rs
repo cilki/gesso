@@ -933,10 +933,6 @@ pub struct LinkRoute {
 }
 
 impl LinkRoute {
-    pub fn start(&self) -> Vec2 {
-        self.points[0]
-    }
-
     /// The end the arrowhead is on.
     pub fn end(&self) -> Vec2 {
         self.points[self.points.len() - 1]
@@ -1975,7 +1971,6 @@ mod test_estate {
     fn a_link_to_an_open_composite_stops_at_its_terrain() {
         let region = TerrainRegion {
             path: vec!["shop".to_string()],
-            depth: 1,
             centroid: Vec2::new(1000.0, 0.0),
             radii: [400.0; RIM],
         };
@@ -2202,7 +2197,6 @@ mod test_estate {
         radii[RIM / 2] = 250.0;
         let region = TerrainRegion {
             path: vec!["shop".to_string()],
-            depth: 1,
             centroid: Vec2::new(1000.0, 500.0),
             radii,
         };
@@ -2897,7 +2891,13 @@ mod test_estate {
             assert_eq!(app.world().resource::<TerrainLevels>().0, 2);
             let auth = node(&mut app, "shop/api/auth");
             assert_eq!(
-                app.world().get::<TerrainMember>(auth).unwrap().keys(),
+                app.world()
+                    .get::<TerrainMember>(auth)
+                    .unwrap()
+                    .segments
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>(),
                 ["shop", "shop/api"]
             );
         }
@@ -3391,7 +3391,6 @@ mod test_estate {
                 .spawn((
                     TerrainRegion {
                         path: vec!["shop".to_string()],
-                        depth: 1,
                         centroid: Vec2::new(5000.0, 0.0),
                         radii: [400.0; RIM],
                     },
