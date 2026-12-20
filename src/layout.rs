@@ -51,39 +51,59 @@ pub fn apply_repulsion_forces(
         return;
     }
 
-    let positions: Vec<Vec3> = nodes
-        .iter()
-        .map(|(transform, _)| transform.translation)
-        .collect();
-    let mut pushes = vec![Vec3::ZERO; positions.len()];
+    // Each coordinate in a column of its own, and no branch in the loop over
+    // the pairs, so that the compiler works out several pairs at once.
+    let (mut xs, mut ys, mut zs) = (Vec::new(), Vec::new(), Vec::new());
+    for (transform, _) in &nodes {
+        let Vec3 { x, y, z } = transform.translation;
+        xs.push(x);
+        ys.push(y);
+        zs.push(z);
+    }
+    let mut push_x = vec![0.0f32; xs.len()];
+    let mut push_y = vec![0.0f32; xs.len()];
     let (strength, max_force) = (config.repulsion_strength, config.max_force);
 
-    for (a, &pos_a) in positions.iter().enumerate() {
-        let (done, rest) = pushes.split_at_mut(a + 1);
-        let push_a = &mut done[a];
-        for (&pos_b, push_b) in positions[a + 1..].iter().zip(rest) {
-            let delta = pos_a - pos_b;
-            let length_squared = delta.length_squared();
+    for a in 0..xs.len() {
+        let (ax, ay, az) = (xs[a], ys[a], zs[a]);
+        let (mut sum_x, mut sum_y) = (0.0f32, 0.0f32);
+        let rest = a + 1..;
+        for (((&bx, &by), &bz), (out_x, out_y)) in xs[rest.clone()]
+            .iter()
+            .zip(&ys[rest.clone()])
+            .zip(&zs[rest.clone()])
+            .zip(push_x[rest.clone()].iter_mut().zip(&mut push_y[rest]))
+        {
+            let (dx, dy, dz) = (ax - bx, ay - by, az - bz);
+            let length_squared = dx * dx + dy * dy + dz * dz;
             // Coulomb's law: F = k / r², with r at least 1 so that it is never
             // divided by zero.
             let distance_squared = length_squared.max(1.0);
             // The push is `delta / length * min(k / r², max_force)`, which
             // takes this one division.
             let scale = (distance_squared * length_squared.sqrt()).recip();
+            let factor = (strength * scale).min(max_force * distance_squared * scale);
             // What `normalize_or_zero` rules out: no direction to push in.
-            if !(scale.is_finite() && scale > 0.0) {
-                continue;
-            }
-            let push = delta * (strength * scale).min(max_force * distance_squared * scale);
-            *push_a += push;
-            *push_b -= push;
+            let factor = if scale > 0.0 && scale < f32::INFINITY {
+                factor
+            } else {
+                0.0
+            };
+            let (px, py) = (dx * factor, dy * factor);
+            sum_x += px;
+            sum_y += py;
+            *out_x -= px;
+            *out_y -= py;
         }
+        push_x[a] += sum_x;
+        push_y[a] += sum_y;
     }
+    let pushes = push_x.into_iter().zip(push_y).map(|(x, y)| Vec2::new(x, y));
 
     // The same query in the same frame visits the nodes in the same order.
     for ((_, mut force), push) in nodes.iter_mut().zip(pushes) {
-        if push != Vec3::ZERO {
-            force.force += push.truncate();
+        if push != Vec2::ZERO {
+            force.force += push;
         }
     }
 }
