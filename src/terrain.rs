@@ -352,7 +352,12 @@ pub fn rebuild_terrains(
 /// A pure function of where the members are, so a layout can ask how much room
 /// a terrain will take before anything is drawn.
 pub fn enclosing_rim(members: &[Vec2], padding: f32) -> (Vec2, [f32; RIM]) {
-    let centroid = members.iter().copied().sum::<Vec2>() / members.len() as f32;
+    // Summed in an order of the positions' own: the same members handed over
+    // in another order (a query's, after one of them gained a marker) would
+    // otherwise add up to another last bit, and the terrain would have moved.
+    let mut sorted = members.to_vec();
+    sorted.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let centroid = sorted.iter().copied().sum::<Vec2>() / members.len() as f32;
 
     // Target rim radii: for each member, require the buckets around its
     // bearing to reach it (plus padding). Spreading the influence over a wide
@@ -721,6 +726,18 @@ mod test {
             app.update();
         }
         assert!(app.world().resource::<Rewrites>().0 > growing);
+    }
+
+    #[test]
+    fn a_terrain_is_the_same_whatever_order_its_members_come_in() {
+        // Far enough out that adding them up in another order lands on
+        // another float.
+        let members = [3.0e7, 1.0, -3.0e7, 1.0].map(|x| Vec2::new(x, 0.0));
+        let reordered = [members[1], members[3], members[2], members[0]];
+        assert_eq!(
+            enclosing_rim(&members, BASE_PADDING),
+            enclosing_rim(&reordered, BASE_PADDING)
+        );
     }
 
     #[test]
