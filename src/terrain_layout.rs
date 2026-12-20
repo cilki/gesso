@@ -156,29 +156,52 @@ pub fn relax_terrain_overlap(
         .map(|region| dragged.iter().any(|member| region.holds(member)))
         .collect();
 
+    // Only siblings are pushed apart, so pairs are only made within each
+    // family rather than out of every two regions on screen. Each family keeps
+    // the sorted order, and families share no region, so every push is summed
+    // in the same order as over all the pairs.
+    let mut families: HashMap<&[String], Vec<usize>> = HashMap::new();
+    for (index, region) in visible.iter().enumerate() {
+        families
+            .entry(region.parent_path())
+            .or_default()
+            .push(index);
+    }
     // How far each region is pushed, which is how far each of its members is.
-    // Summing per region keeps the pair loop O(regions²) rather than
-    // O(regions² * members).
+    // Summing per region keeps the pair loop from growing with the members.
     let dt = time.delta_secs();
     let mut pushes = vec![Vec2::ZERO; visible.len()];
-    for i in 0..visible.len() {
-        for j in (i + 1)..visible.len() {
-            if !visible[i].is_sibling_of(visible[j]) || holds_dragged[i] || holds_dragged[j] {
-                continue;
-            }
-            if let Some(step) = separation_step(visible[i], visible[j], dt) {
-                pushes[i] -= step;
-                pushes[j] += step;
+    for family in families.values() {
+        for (n, &i) in family.iter().enumerate() {
+            for &j in &family[n + 1..] {
+                if holds_dragged[i] || holds_dragged[j] {
+                    continue;
+                }
+                if let Some(step) = separation_step(visible[i], visible[j], dt) {
+                    pushes[i] -= step;
+                    pushes[j] += step;
+                }
             }
         }
+    }
+
+    // Only the regions that are pushed can move a member. Once the terrains
+    // clear each other that is none of them, and checking every member against
+    // every region to add nothing grows with members * regions.
+    let pushed: Vec<(&TerrainRegion, Vec2)> = visible
+        .into_iter()
+        .zip(pushes)
+        .filter(|(_, push)| *push != Vec2::ZERO)
+        .collect();
+    if pushed.is_empty() {
+        return;
     }
 
     let limit = MAX_RELAX_SPEED * dt;
     for (member, mut transform) in members.iter_mut() {
         // A member goes with its own terrain and with every one around that.
-        let offset: Vec2 = visible
+        let offset: Vec2 = pushed
             .iter()
-            .zip(&pushes)
             .filter(|(region, _)| region.holds(member))
             .map(|(_, push)| *push)
             .sum();
@@ -205,21 +228,28 @@ pub fn apply_terrain_cohesion(
         return;
     }
 
-    let centroids: HashMap<&[String], Vec2> = regions
+    // Keyed by borrowed keys, so a member's can be looked up from one buffer
+    // rather than by cloning every one of its keys every frame.
+    let centroids: HashMap<Vec<&str>, Vec2> = regions
         .iter()
         .filter(|(_, visibility)| **visibility != Visibility::Hidden)
-        .map(|(region, _)| (region.path.as_slice(), region.centroid))
+        .map(|(region, _)| {
+            let path = region.path.iter().map(String::as_str).collect();
+            (path, region.centroid)
+        })
         .collect();
     if centroids.is_empty() {
         return;
     }
 
     let limit = MAX_COHESION_SPEED * time.delta_secs();
+    let mut keys: Vec<&str> = Vec::new();
     for (member, mut transform) in members.iter_mut() {
-        let keys = member.keys();
-        if keys.is_empty() {
+        if member.segments.is_empty() {
             continue;
         }
+        keys.clear();
+        keys.extend(member.segments.iter().map(|(key, _)| key.as_str()));
         // Absent for the frame between a membership change and the next
         // `rebuild_terrains`.
         let Some(centroid) = centroids.get(keys.as_slice()) else {
@@ -353,6 +383,35 @@ mod test {
         assert!(position(&app, left).x < -1.0);
         assert!(position(&app, right).x > 151.0);
         assert!(position(&app, left).y.abs() < 1e-3);
+    }
+
+    #[test]
+    fn only_terrains_inside_the_same_one_push_each_other() {
+        let mut app = app();
+        // Three clear parents. Inside `a` and `b`, two cousins on top of each
+        // other; inside `c`, two siblings.
+        for (parent, x) in [("a", -4000.0), ("b", 0.0), ("c", 4000.0)] {
+            spawn_region(&mut app, &[parent], Vec2::new(x, 2000.0), 100.0);
+        }
+        spawn_region(&mut app, &["a", "x"], Vec2::ZERO, 100.0);
+        spawn_region(&mut app, &["b", "y"], Vec2::new(50.0, 0.0), 100.0);
+        spawn_region(&mut app, &["c", "p"], Vec2::new(0.0, -1000.0), 100.0);
+        spawn_region(&mut app, &["c", "q"], Vec2::new(50.0, -1000.0), 100.0);
+        let cousins = [
+            spawn_member(&mut app, &["a", "x"], Vec2::ZERO),
+            spawn_member(&mut app, &["b", "y"], Vec2::new(50.0, 0.0)),
+        ];
+        let left = spawn_member(&mut app, &["c", "p"], Vec2::new(0.0, -1000.0));
+        let right = spawn_member(&mut app, &["c", "q"], Vec2::new(50.0, -1000.0));
+
+        for _ in 0..10 {
+            app.update();
+        }
+
+        assert_eq!(position(&app, cousins[0]), Vec2::ZERO);
+        assert_eq!(position(&app, cousins[1]), Vec2::new(50.0, 0.0));
+        assert!(position(&app, left).x < -1.0);
+        assert!(position(&app, right).x > 51.0);
     }
 
     #[test]
