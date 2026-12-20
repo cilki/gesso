@@ -764,15 +764,27 @@ pub fn sync_estate(
 /// Keep each open composite's stand-in in the middle of what is inside it.
 pub fn follow_open_composites(
     mut terrains: Query<(&EstateTerrain, &mut Transform), Without<EstateNode>>,
-    nodes: Query<(&EstateNode, &Transform)>,
+    nodes: Query<(&NodeId, &EstateNode, &Transform)>,
 ) {
+    if terrains.is_empty() {
+        return;
+    }
+    // Summed in an order of their own: floats added in another order add up
+    // to another last bit, and the query's order changes whenever a node
+    // gains or loses a marker (`Selected`, `Offline`), which would nudge the
+    // stand-in and have `place_links` route every link again.
+    let mut sorted: Vec<(NodeId, &str, Vec2)> = nodes
+        .iter()
+        .map(|(id, node, transform)| (*id, node.path.as_str(), transform.translation.truncate()))
+        .collect();
+    sorted.sort_unstable_by_key(|&(id, ..)| id);
     for (terrain, mut transform) in &mut terrains {
         let inside = format!("{}/", terrain.path);
-        let (sum, count) = nodes
+        let (sum, count) = sorted
             .iter()
-            .filter(|(node, _)| node.path.starts_with(&inside))
-            .fold((Vec2::ZERO, 0), |(sum, count), (_, transform)| {
-                (sum + transform.translation.truncate(), count + 1)
+            .filter(|(_, path, _)| path.starts_with(&inside))
+            .fold((Vec2::ZERO, 0), |(sum, count), (_, _, at)| {
+                (sum + *at, count + 1)
             });
         if count > 0 {
             let middle = sum / count as f32;
@@ -1185,6 +1197,11 @@ pub fn place_links(
         };
         present.push((*id, terrain.path.as_str(), true, end));
     }
+    // In an order of their own rather than the queries': a marker put on a
+    // node (`Selected`, `Offline`, `Dragging`) moves it to another archetype,
+    // and so to another place in the query, which would read below as
+    // everything having moved and route every link again for a click.
+    present.sort_unstable_by_key(|&(id, _, terrain, _)| (id, terrain));
     let seen_links: Vec<SeenLink> = links
         .iter()
         .map(|(entity, link, ..)| (entity, link.from, link.to, link.color, link.chars))
@@ -1772,6 +1789,42 @@ mod test_estate {
         let (graph, problems) = Graph::build(&estate);
         assert!(problems.is_empty(), "{problems:?}");
         graph
+    }
+
+    #[test]
+    fn a_stand_in_stays_put_when_its_nodes_come_in_another_order() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let stand_in = world
+            .spawn((EstateTerrain { path: "a".into() }, Transform::default()))
+            .id();
+        // Far enough out that adding them up in another order lands on
+        // another float.
+        let mut nodes = Vec::new();
+        for (index, x) in [3.0e7, 1.0, -3.0e7, 1.0].into_iter().enumerate() {
+            let path = format!("a/{index}");
+            nodes.push(
+                world
+                    .spawn((
+                        node_id(&path),
+                        EstateNode {
+                            path,
+                            icon: String::new(),
+                            children: 0,
+                        },
+                        Transform::from_xyz(x, 0.0, 0.0),
+                    ))
+                    .id(),
+            );
+        }
+        let middle = |world: &mut World| {
+            world.run_system_once(follow_open_composites).unwrap();
+            world.get::<Transform>(stand_in).unwrap().translation
+        };
+
+        let before = middle(&mut world);
+        world.entity_mut(nodes[0]).insert(Selected);
+        assert_eq!(middle(&mut world), before);
     }
 
     fn shown(graph: &Graph, opened: &Opened) -> Vec<(String, Presence)> {
@@ -2500,6 +2553,25 @@ mod test_estate {
             app.update();
             let after = app.world().resource::<LinkRoutes>().0.clone();
             assert_ne!(after[0].points, before[0].points);
+        }
+
+        #[test]
+        fn selecting_a_node_places_no_link_again() {
+            let mut app = app(SHOP);
+            settle(&mut app);
+            let placed = app.world().resource_ref::<LinkRoutes>().last_changed();
+
+            // A marker moves the node to another archetype, and so the nodes
+            // into another order, without moving any of them.
+            let web = node(&mut app, "web");
+            app.world_mut().entity_mut(web).insert(Selected);
+            app.update();
+            app.update();
+
+            assert_eq!(
+                app.world().resource_ref::<LinkRoutes>().last_changed(),
+                placed
+            );
         }
 
         #[test]
