@@ -44,10 +44,6 @@ pub struct FloatingPanel;
 #[derive(Component)]
 struct PanelTitlebar(Entity);
 
-/// Marks a panel's body node; controller content is spawned as its children.
-#[derive(Component)]
-pub struct PanelBody;
-
 /// Fired (targeted at the panel root) when the panel's close button is clicked.
 #[derive(EntityEvent)]
 pub struct PanelClosed {
@@ -133,17 +129,14 @@ pub fn spawn_floating_panel(
     });
 
     let body = commands
-        .spawn((
-            PanelBody,
-            Node {
-                flex_direction: FlexDirection::Column,
-                flex_grow: 1.0,
-                padding: UiRect::all(Val::Px(theme.metrics.space_md)),
-                row_gap: Val::Px(theme.metrics.space_sm),
-                overflow: Overflow::clip(),
-                ..default()
-            },
-        ))
+        .spawn(Node {
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            padding: UiRect::all(Val::Px(theme.metrics.space_md)),
+            row_gap: Val::Px(theme.metrics.space_sm),
+            overflow: Overflow::clip(),
+            ..default()
+        })
         .id();
 
     commands.entity(root).add_children(&[titlebar, body]);

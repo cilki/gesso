@@ -27,10 +27,10 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// How often a chart's projection is re-evaluated by default.
+/// How often a chart's projection is re-evaluated.
 const REFRESH: Duration = Duration::from_secs(1);
 
-/// How much trailing history a chart shows by default.
+/// How much trailing history a chart shows, ending at "now".
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// Adjacent samples further apart than this are not connected: the source
@@ -76,10 +76,6 @@ impl ChartSeries {
     }
 }
 
-/// Marks a chart root.
-#[derive(Component)]
-pub struct Chart;
-
 /// Marks the image node the plot is rasterized into.
 #[derive(Component)]
 pub struct ChartPlot;
@@ -92,13 +88,6 @@ pub struct ChartCaption;
 #[derive(Component)]
 pub struct BindChart {
     project: Arc<dyn Fn() -> ChartSeries + Send + Sync>,
-    refresh: Duration,
-    /// Trailing time window the plot covers, ending at "now".
-    window: Duration,
-    /// Role the line is painted in. Deliberately not escalated to Warn/Error
-    /// with the value the way a gauge is: the adjacent gauge already conveys
-    /// pressure, and a line changing color mid-history would misread.
-    role: Role,
     /// Last projected series; the plot is redrawn only when this changes.
     last: Option<ChartSeries>,
     next_refresh: Option<Instant>,
@@ -108,29 +97,9 @@ pub struct BindChart {
 pub fn bind_chart(project: impl Fn() -> ChartSeries + Send + Sync + 'static) -> BindChart {
     BindChart {
         project: Arc::new(project),
-        refresh: REFRESH,
-        window: WINDOW,
-        role: Role::Accent,
         last: None,
         // Unset so the first frame populates immediately.
         next_refresh: None,
-    }
-}
-
-impl BindChart {
-    pub fn with_refresh(mut self, refresh: Duration) -> Self {
-        self.refresh = refresh;
-        self
-    }
-
-    pub fn with_window(mut self, window: Duration) -> Self {
-        self.window = window;
-        self
-    }
-
-    pub fn with_role(mut self, role: Role) -> Self {
-        self.role = role;
-        self
     }
 }
 
@@ -139,27 +108,24 @@ impl BindChart {
 /// Pair it with [`bind_chart`] on the same entity to fill and update it:
 /// `parent.spawn((chart(theme, "Usage"), bind_chart(..)))`.
 pub fn chart(theme: &Theme, label: impl Into<String>) -> impl Bundle {
-    (
-        Chart,
-        captioned_box(
-            theme,
-            label,
-            ChartCaption,
-            "",
-            PLOT_HEIGHT,
-            // The texture handle is allocated lazily by the driver, since spawn
-            // sites don't have `Assets<Image>` access.
-            (
-                ChartPlot,
-                Node {
-                    width: Val::Percent(100.0),
-                    height: Val::Percent(100.0),
-                    ..default()
-                },
-                // Stretched, or the plot keeps the texture's aspect ratio and
-                // covers only the middle of a wider chart.
-                ImageNode::default().with_mode(NodeImageMode::Stretch),
-            ),
+    captioned_box(
+        theme,
+        label,
+        ChartCaption,
+        "",
+        PLOT_HEIGHT,
+        // The texture handle is allocated lazily by the driver, since spawn
+        // sites don't have `Assets<Image>` access.
+        (
+            ChartPlot,
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            // Stretched, or the plot keeps the texture's aspect ratio and
+            // covers only the middle of a wider chart.
+            ImageNode::default().with_mode(NodeImageMode::Stretch),
         ),
     )
 }
@@ -183,7 +149,7 @@ pub fn drive_bind_chart(
         }
 
         if due {
-            bind.next_refresh = Some(now + bind.refresh);
+            bind.next_refresh = Some(now + REFRESH);
             let series = (bind.project)();
             if bind.last.as_ref() == Some(&series) && !retheme {
                 continue;
@@ -194,7 +160,10 @@ pub fn drive_bind_chart(
             continue;
         };
 
-        let buffer = rasterize(series, bind.window, theme.color(bind.role));
+        // Deliberately not escalated to Warn/Error with the value the way a
+        // gauge is: the adjacent gauge already conveys pressure, and a line
+        // changing color mid-history would misread.
+        let buffer = rasterize(series, theme.color(Role::Accent));
 
         for part in children.iter_descendants(chart) {
             if let Ok(mut plot) = plots.get_mut(part) {
@@ -229,9 +198,9 @@ fn plot_image(rgba: Vec<u8>) -> Image {
     )
 }
 
-/// Draw `series` over its trailing `window` as a straight-alpha RGBA buffer:
+/// Draw `series` over the trailing [`WINDOW`] as a straight-alpha RGBA buffer:
 /// transparent background, a line in `color` with a faint area fill below it.
-fn rasterize(series: &ChartSeries, window: Duration, color: Color) -> Vec<u8> {
+fn rasterize(series: &ChartSeries, color: Color) -> Vec<u8> {
     let mut buffer = vec![0u8; TEX_WIDTH * TEX_HEIGHT * 4];
 
     let line = color.to_srgba();
@@ -241,7 +210,7 @@ fn rasterize(series: &ChartSeries, window: Duration, color: Color) -> Vec<u8> {
         (line.blue * 255.0) as u8,
     );
 
-    let columns = sample_columns(&series.points, window);
+    let columns = sample_columns(&series.points);
     let y_of = |value: f32| (1.0 - value.clamp(0.0, 1.0)) * (TEX_HEIGHT - 1) as f32;
     let mut put = |x: usize, y: usize, alpha: u8| {
         let index = (y * TEX_WIDTH + x) * 4;
@@ -283,18 +252,18 @@ fn rasterize(series: &ChartSeries, window: Duration, color: Color) -> Vec<u8> {
 /// window isn't covered: before the first sample, after a stale last sample,
 /// or across a reporting gap (see [`MAX_GAP`]). A fresh last sample is held
 /// flat to the right edge so a live chart reaches "now".
-fn sample_columns(points: &[(SystemTime, f32)], window: Duration) -> Vec<Option<f32>> {
+fn sample_columns(points: &[(SystemTime, f32)]) -> Vec<Option<f32>> {
     let mut columns = vec![None; TEX_WIDTH];
     if points.is_empty() {
         return columns;
     }
-    let Some(start) = SystemTime::now().checked_sub(window) else {
+    let Some(start) = SystemTime::now().checked_sub(WINDOW) else {
         return columns;
     };
 
     let mut i = 0;
     for (x, column) in columns.iter_mut().enumerate() {
-        let t = start + window.mul_f64(x as f64 / (TEX_WIDTH - 1) as f64);
+        let t = start + WINDOW.mul_f64(x as f64 / (TEX_WIDTH - 1) as f64);
         while i + 1 < points.len() && points[i + 1].0 <= t {
             i += 1;
         }
@@ -377,13 +346,13 @@ mod tests {
 
     #[test]
     fn empty_series_is_all_gaps() {
-        let columns = sample_columns(&[], WINDOW);
+        let columns = sample_columns(&[]);
         assert!(columns.iter().all(|c| c.is_none()));
     }
 
     #[test]
     fn fresh_sample_holds_flat_to_the_right_edge() {
-        let columns = sample_columns(&[(ago(10), 0.5)], WINDOW);
+        let columns = sample_columns(&[(ago(10), 0.5)]);
         assert_eq!(columns[TEX_WIDTH - 1], Some(0.5));
         // The window starts long before the sample, so the left is empty.
         assert_eq!(columns[0], None);
@@ -391,7 +360,7 @@ mod tests {
 
     #[test]
     fn stale_sample_does_not_reach_the_right_edge() {
-        let columns = sample_columns(&[(ago(WINDOW.as_secs() / 2), 0.5)], WINDOW);
+        let columns = sample_columns(&[(ago(WINDOW.as_secs() / 2), 0.5)]);
         assert_eq!(columns[TEX_WIDTH - 1], None);
         // But it is held flat for MAX_GAP after its own time.
         let x = |secs_ago: u64| {
@@ -406,7 +375,7 @@ mod tests {
 
     #[test]
     fn adjacent_samples_interpolate() {
-        let columns = sample_columns(&[(ago(60), 0.0), (ago(10), 1.0)], WINDOW);
+        let columns = sample_columns(&[(ago(60), 0.0), (ago(10), 1.0)]);
         let values: Vec<f32> = columns.iter().flatten().copied().collect();
         assert!(!values.is_empty());
         // Monotonic climb from 0 toward 1 across the covered columns.
@@ -419,7 +388,7 @@ mod tests {
     #[test]
     fn reporting_gaps_are_not_bridged() {
         let far = WINDOW.as_secs() - 60;
-        let columns = sample_columns(&[(ago(far), 0.2), (ago(10), 0.8)], WINDOW);
+        let columns = sample_columns(&[(ago(far), 0.2), (ago(10), 0.8)]);
         // Somewhere between the two distant samples the line must break.
         let middle = &columns[TEX_WIDTH / 4..TEX_WIDTH / 2];
         assert!(middle.iter().any(|c| c.is_none()));

@@ -140,62 +140,42 @@ pub fn column(gap: f32) -> Node {
     }
 }
 
+/// What every themed button is made of, laid out by `node`: bordered, with its
+/// content centered. The caller adds the content.
+pub(crate) fn button_frame(theme: &Theme, node: Node) -> impl Bundle {
+    (
+        Button,
+        ThemedButton,
+        Hovered::default(),
+        Node {
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            border: UiRect::all(Val::Px(1.0)),
+            ..node
+        },
+        BackgroundColor(theme.color(Role::Surface)),
+        BorderColor::all(theme.color(Role::Border)),
+        ThemedBorder(Role::Border),
+    )
+}
+
 /// A themed button with a centered text label.
 ///
 /// Emits [`bevy_ui_widgets::Activate`] on click; attach an observer on the spawned
 /// entity for the action, e.g. `.observe(|_: On<Activate>, ...| { ... })`.
 pub fn button(theme: &Theme, label: impl Into<String>) -> impl Bundle {
+    let padding = UiRect::axes(
+        Val::Px(theme.metrics.space_md),
+        Val::Px(theme.metrics.space_sm),
+    );
     (
-        Button,
-        ThemedButton,
-        Hovered::default(),
-        Node {
-            padding: UiRect::axes(
-                Val::Px(theme.metrics.space_md),
-                Val::Px(theme.metrics.space_sm),
-            ),
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            border: UiRect::all(Val::Px(1.0)),
-            ..default()
-        },
-        BackgroundColor(theme.color(Role::Surface)),
-        BorderColor::all(theme.color(Role::Border)),
-        ThemedBorder(Role::Border),
-        children![text(theme, label, theme.metrics.font_md, Role::Text)],
-    )
-}
-
-/// A themed, square icon-only button.
-///
-/// The caller rasterizes the SVG (via `IconCache`) and passes the resulting
-/// [`Handle<Image>`]. Emits [`bevy_ui_widgets::Activate`] on click. Pair it with a
-/// [`super::tooltip::Tooltip`] to surface the action's full label on hover.
-pub fn icon_button(theme: &Theme, icon: Handle<Image>) -> impl Bundle {
-    const BUTTON_PX: f32 = 30.0;
-    const ICON_PX: f32 = 20.0;
-    (
-        Button,
-        ThemedButton,
-        Hovered::default(),
-        Node {
-            width: Val::Px(BUTTON_PX),
-            height: Val::Px(BUTTON_PX),
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            border: UiRect::all(Val::Px(1.0)),
-            ..default()
-        },
-        BackgroundColor(theme.color(Role::Surface)),
-        BorderColor::all(theme.color(Role::Border)),
-        ThemedBorder(Role::Border),
-        children![(
-            ImageNode::new(icon),
+        button_frame(
+            theme,
             Node {
-                width: Val::Px(ICON_PX),
-                height: Val::Px(ICON_PX),
+                padding,
                 ..default()
             },
-        )],
+        ),
+        children![text(theme, label, theme.metrics.font_md, Role::Text)],
     )
 }

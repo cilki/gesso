@@ -4,9 +4,9 @@
 //! declaratively, and [`Commands::spawn_scene`] spawns it. This module
 //! establishes the conventions for using it alongside the codebase's existing
 //! retained-mode theming, and provides the shared scene-returning widget helpers
-//! ([`text_line`], [`bound_text`], [`button`], [`text_input`],
-//! [`modal_scrim_scene`] — scene counterparts of the `impl Bundle` helpers in
-//! [`super::widgets`], which cannot be spliced into `bsn!`).
+//! ([`text_line`], [`button`], [`modal_scrim_scene`] — scene counterparts of the
+//! `impl Bundle` helpers in [`super::widgets`], which cannot be spliced into
+//! `bsn!`).
 //!
 //! # Pattern
 //!
@@ -20,7 +20,8 @@
 //!   `commands.entity(body).apply_scene(bsn! { Children [ .. ] })`.
 //! - **Theme colors** are captured into locals and embedded with `{...}`:
 //!   `let panel = theme.color(Role::Panel); bsn! { BackgroundColor({panel}) }`.
-//!   Always also attach the matching `Themed*` marker ([`ThemedBg`],
+//!   Always also attach the matching `Themed*` marker
+//!   ([`ThemedBg`](super::theme::ThemedBg),
 //!   [`ThemedText`], [`ThemedBorder`]) so the recolor systems in
 //!   [`super::theme`] repaint the node when the theme changes.
 //! - **Runtime component values** (anything built by a call, e.g.
@@ -48,16 +49,13 @@
 //! content into the returned `body` entity — don't fit the `spawn_scene` model
 //! cleanly and are intentionally left imperative.
 
-use super::bind::bind_text;
-use super::gating::WantsKeyboard;
-use super::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedText};
+use super::theme::{Role, Theme, ThemedBorder, ThemedText};
 use super::z;
 use bevy::ecs::system::IntoObserverSystem;
-use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
+use bevy::input_focus::tab_navigation::TabGroup;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::text::{EditableText, TextCursorStyle};
-use bevy_ui_widgets::{Activate, Button, TextInput};
+use bevy_ui_widgets::{Activate, Button};
 
 /// A single themed text line.
 pub fn text_line(theme: &Theme, content: impl Into<String>, role: Role, size: f32) -> impl Scene {
@@ -72,21 +70,6 @@ pub fn text_line(theme: &Theme, content: impl Into<String>, role: Role, size: f3
         TextFont { font_size: {size} }
         TextColor({color})
         ThemedText({role})
-    }
-}
-
-/// A themed text line whose content is kept in sync by a [`super::bind::BindText`]
-/// projection.
-pub fn bound_text(
-    theme: &Theme,
-    role: Role,
-    size: f32,
-    project: impl Fn() -> String + Send + Sync + 'static,
-) -> impl Scene {
-    let bound = bind_text(project);
-    bsn! {
-        @{text_line(theme, "", role, size)}
-        bound
     }
 }
 
@@ -117,44 +100,6 @@ pub fn button<M: 'static>(
         ThemedBorder({Role::Border})
         on(observer)
         Children [ @label ]
-    }
-}
-
-/// A themed single-line [`EditableText`] field; scene counterpart of
-/// [`super::text_input::text_input`]. Attach the caller's query marker on the
-/// same entity, e.g. `( MyInput {scene::text_input(&theme)} )`.
-pub fn text_input(theme: &Theme) -> impl Scene {
-    let font_size = theme.metrics.font_md;
-    let text_color = theme.color(Role::Text);
-    let surface = theme.color(Role::Surface);
-    let border = theme.color(Role::Border);
-    let cursor = TextCursorStyle {
-        color: theme.color(Role::Text),
-        selection_color: theme.color(Role::Accent),
-        ..default()
-    };
-    bsn! {
-        WantsKeyboard
-        TextInput
-        EditableText { allow_newlines: false }
-        TextLayout::no_wrap()
-        cursor
-        TextFont { font_size: {font_size} }
-        TextColor({text_color})
-        ThemedText({Role::Text})
-        TabIndex(0)
-        Node {
-            min_width: {Val::Px(220.0)},
-            padding: {UiRect::axes(Val::Px(8.0), Val::Px(5.0))},
-            border: {UiRect::all(Val::Px(1.0))},
-            align_items: AlignItems::Center,
-            overflow: {Overflow::clip()},
-            flex_shrink: 0.0,
-        }
-        BackgroundColor({surface})
-        ThemedBg({Role::Surface})
-        BorderColor::all(border)
-        ThemedBorder({Role::Border})
     }
 }
 

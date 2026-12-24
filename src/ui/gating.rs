@@ -45,16 +45,6 @@ pub struct ModalRoot;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UiGatingSet;
 
-/// Run condition: the pointer is over blocking UI.
-pub fn pointer_over_ui(state: Res<UiPointerState>) -> bool {
-    state.over_ui_blocking
-}
-
-/// Run condition: the UI wants keyboard input.
-pub fn ui_wants_keyboard(state: Res<UiPointerState>) -> bool {
-    state.wants_keyboard
-}
-
 /// Installs the gating resource and update system.
 pub struct GatingPlugin;
 

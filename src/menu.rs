@@ -25,14 +25,12 @@ use crate::node::{Selected, WorldView};
 use crate::node_panel::{SheetHeldBack, manage_node_panels};
 use crate::ui::Activate;
 use crate::ui::gating::{BlocksWorldInput, UiGatingSet, UiPointerState};
-use crate::ui::theme::{Role, Theme, ThemedBorder, ThemedButton};
-use crate::ui::widgets::{panel, text};
+use crate::ui::theme::{Role, Theme};
+use crate::ui::widgets::{button_frame, panel, text};
 use crate::ui::z;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use bevy_ui_widgets::Button;
 
 /// How long a finger has to be held still to open the menu.
 const HOLD_SECS: f32 = 0.5;
@@ -240,19 +238,13 @@ fn show_menu(
 
     for (label, motion) in BUTTONS {
         let mut button = commands.spawn((
-            Button,
-            ThemedButton,
-            Hovered::default(),
-            Node {
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                ..default()
-            },
-            BackgroundColor(theme.color(Role::Surface)),
-            BorderColor::all(theme.color(Role::Border)),
-            ThemedBorder(Role::Border),
+            button_frame(
+                &theme,
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+            ),
             ChildOf(root),
         ));
         button.with_child(text(&theme, label, theme.metrics.font_md, Role::Text));

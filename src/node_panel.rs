@@ -22,15 +22,13 @@ use crate::ui::anchored::{ClearsTarget, WorldAnchored, anchored_card, card_icon}
 use crate::ui::gating::{BlocksWorldInput, ModalRoot, UiPointerState};
 use crate::ui::icon::IconCache;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget, Verbosity};
-use crate::ui::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedButton};
-use crate::ui::widgets::{column, row, text};
+use crate::ui::theme::{Role, Theme, ThemedBg, ThemedBorder};
+use crate::ui::widgets::{button_frame, column, row, text};
 use crate::ui::z;
 use bevy::image::Image;
 use bevy::picking::Pickable;
-use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use bevy_ui_widgets::Button;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -665,29 +663,19 @@ pub fn update_pin_buttons(
 
 /// A compact text button for the expanded panel's header.
 fn header_button(theme: &Theme, label: &str) -> impl Bundle {
+    let padding = UiRect::axes(
+        Val::Px(theme.metrics.space_sm),
+        Val::Px(theme.metrics.space_xs),
+    );
     (
-        Button,
-        ThemedButton,
-        Hovered::default(),
-        Node {
-            padding: UiRect::axes(
-                Val::Px(theme.metrics.space_sm),
-                Val::Px(theme.metrics.space_xs),
-            ),
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            border: UiRect::all(Val::Px(1.0)),
-            ..default()
-        },
-        BackgroundColor(theme.color(Role::Surface)),
-        BorderColor::all(theme.color(Role::Border)),
-        ThemedBorder(Role::Border),
-        children![text(
+        button_frame(
             theme,
-            label.to_string(),
-            theme.metrics.font_sm,
-            Role::Text
-        )],
+            Node {
+                padding,
+                ..default()
+            },
+        ),
+        children![text(theme, label, theme.metrics.font_sm, Role::Text)],
     )
 }
 

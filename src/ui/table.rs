@@ -8,8 +8,8 @@
 //! Like the rest of the retained UI, a table is spawned once. [`bind_table`]
 //! attaches a projection in the same shape as [`super::bind::bind_text`], but
 //! since projecting a table means querying a whole row set, the projection is
-//! re-evaluated on a refresh interval (default 1s) rather than every frame, and
-//! the cells are respawned only when the projected data actually changes.
+//! re-evaluated once a second rather than every frame, and the cells are
+//! respawned only when the projected data actually changes.
 //!
 //! Rows are respawned wholesale on change rather than diffed per row; with the
 //! refresh throttle and list sizes in the tens-to-hundreds this is fine.
@@ -21,7 +21,7 @@ use bevy::prelude::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How often a table's projection is re-evaluated by default.
+/// How often a table's projection is re-evaluated.
 const REFRESH: Duration = Duration::from_secs(1);
 
 /// One cell: text plus an optional role tint (`None` reads as [`Role::Text`]).
@@ -100,17 +100,6 @@ impl TableData {
         }
     }
 
-    /// A headerless two-column table of key/value pairs.
-    pub fn key_value(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self {
-            rows: pairs
-                .into_iter()
-                .map(|(k, v)| TableRow::new([k, v]))
-                .collect(),
-            ..default()
-        }
-    }
-
     pub fn push_row(&mut self, row: TableRow) {
         self.rows.push(row);
     }
@@ -144,7 +133,6 @@ pub struct TableGrid;
 #[derive(Component)]
 pub struct BindTable {
     project: Arc<dyn Fn() -> TableData + Send + Sync>,
-    refresh: Duration,
     /// Last projected data; cells are respawned only when this changes.
     last: Option<TableData>,
     next_refresh: Option<Instant>,
@@ -154,17 +142,9 @@ pub struct BindTable {
 pub fn bind_table(project: impl Fn() -> TableData + Send + Sync + 'static) -> BindTable {
     BindTable {
         project: Arc::new(project),
-        refresh: REFRESH,
         last: None,
         // Unset so the first frame populates immediately.
         next_refresh: None,
-    }
-}
-
-impl BindTable {
-    pub fn with_refresh(mut self, refresh: Duration) -> Self {
-        self.refresh = refresh;
-        self
     }
 }
 
@@ -215,7 +195,7 @@ pub fn drive_bind_table(
         if bind.next_refresh.is_some_and(|at| now < at) {
             continue;
         }
-        bind.next_refresh = Some(now + bind.refresh);
+        bind.next_refresh = Some(now + REFRESH);
 
         let data = (bind.project)();
         if bind.last.as_ref() == Some(&data) {
@@ -367,10 +347,9 @@ mod tests {
 
     #[test]
     fn a_headerless_table_has_no_header_row() {
-        let mut app = app_showing(TableData::key_value([(
-            "Kernel".to_string(),
-            "6.12".to_string(),
-        )]));
+        let mut data = TableData::default();
+        data.push_row(TableRow::new(["Kernel", "6.12"]));
+        let mut app = app_showing(data);
         assert_eq!(
             cells(&mut app),
             [("Kernel".to_string(), false), ("6.12".to_string(), false)]

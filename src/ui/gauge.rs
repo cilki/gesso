@@ -75,10 +75,6 @@ impl GaugeValue {
     }
 }
 
-/// Marks a gauge root.
-#[derive(Component)]
-pub struct Gauge;
-
 /// Marks the filled portion of a gauge's track.
 #[derive(Component)]
 pub struct GaugeFill;
@@ -103,26 +99,23 @@ pub fn bind_gauge(project: impl Fn() -> GaugeValue + Send + Sync + 'static) -> B
 pub fn gauge(theme: &Theme, label: impl Into<String>, value: GaugeValue) -> impl Bundle {
     let role = value.role();
     let fraction = value.fraction.clamp(0.0, 1.0);
-    (
-        Gauge,
-        captioned_box(
-            theme,
-            label,
-            GaugeCaption,
-            value.caption,
-            TRACK_HEIGHT,
-            (
-                GaugeFill,
-                Node {
-                    width: Val::Percent(fraction * 100.0),
-                    height: Val::Percent(100.0),
-                    ..default()
-                },
-                BackgroundColor(theme.color(role)),
-                // The fill's role tracks the value, so the driver below moves
-                // it between Accent/Warn/Error as the gauge fills.
-                ThemedBg(role),
-            ),
+    captioned_box(
+        theme,
+        label,
+        GaugeCaption,
+        value.caption,
+        TRACK_HEIGHT,
+        (
+            GaugeFill,
+            Node {
+                width: Val::Percent(fraction * 100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            BackgroundColor(theme.color(role)),
+            // The fill's role tracks the value, so the driver below moves
+            // it between Accent/Warn/Error as the gauge fills.
+            ThemedBg(role),
         ),
     )
 }
