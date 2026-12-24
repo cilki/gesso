@@ -1,5 +1,4 @@
-//! Moving the selection around the estate from the keyboard, the way vim moves
-//! its cursor.
+//! Moving the selection around the estate, the way vim moves its cursor.
 //!
 //! | Key | Motion |
 //! | --- | --- |
@@ -13,11 +12,14 @@
 //! it. A key held with Ctrl, Alt, Super or Shift is left alone, and so is
 //! everything while a text field has the keyboard.
 //!
-//! What a key does is worked out by [`step`], a pure function of the graph,
-//! what is on screen and what is selected; [`move_on_key`] reads the keys and
-//! carries the step out. Moving across what is on screen keeps the zoom where
-//! it is. Going in and out goes through [`GoTo`], as finding does, and flies in
-//! as close as opening by double-click does.
+//! Anything else that offers the motions asks for one with [`MotionRequest`], as
+//! [`crate::menu`] does for a touch screen.
+//!
+//! What a motion does is worked out by [`step`], a pure function of the graph,
+//! what is on screen and what is selected; [`move_selection`] reads the keys and
+//! the request, and carries the step out. Moving across what is on screen keeps
+//! the zoom where it is. Going in and out goes through [`GoTo`], as finding
+//! does, and flies in as close as opening by double-click does.
 
 use crate::drag::{is_visible, select_only};
 use crate::estate::{CameraFlight, EstateGraph, EstateNode, GoTo, Opened};
@@ -60,6 +62,20 @@ impl Motion {
         })
     }
 
+    /// What the key for the motion is called.
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::Left => "h",
+            Self::Down => "j",
+            Self::Up => "k",
+            Self::Right => "l",
+            Self::Next => "w",
+            Self::Previous => "b",
+            Self::In => "Enter",
+            Self::Out => "-",
+        }
+    }
+
     /// Which way across the world a motion goes, for the four that do.
     fn direction(self) -> Option<Vec2> {
         match self {
@@ -71,6 +87,11 @@ impl Motion {
         }
     }
 }
+
+/// A motion asked for by something other than a key. [`move_selection`] makes
+/// it on its next run, and clears this again.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionRequest(pub Option<Motion>);
 
 /// What a motion comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,10 +186,12 @@ fn nearest<'a>(to: Vec2, candidates: impl Iterator<Item = (&'a str, Vec2)>) -> O
         .map(|(path, _)| path)
 }
 
-/// Move the selection with the keys in the table at the top of this module.
+/// Move the selection by the [`MotionRequest`], or with the keys in the table at
+/// the top of this module.
 #[allow(clippy::too_many_arguments)]
-pub fn move_on_key(
+pub fn move_selection(
     mut commands: Commands,
+    mut request: ResMut<MotionRequest>,
     ui_pointer: Res<UiPointerState>,
     keyboard: Res<ButtonInput<KeyCode>>,
     graph: Res<EstateGraph>,
@@ -179,7 +202,7 @@ pub fn move_on_key(
     selected: Query<Entity, With<Selected>>,
     nodes: Query<(Entity, &EstateNode, &Slot, Option<&Visibility>)>,
 ) {
-    if ui_pointer.wants_keyboard
+    let keys_are_taken = ui_pointer.wants_keyboard
         || keyboard.any_pressed([
             KeyCode::ControlLeft,
             KeyCode::ControlRight,
@@ -189,14 +212,13 @@ pub fn move_on_key(
             KeyCode::SuperRight,
             KeyCode::ShiftLeft,
             KeyCode::ShiftRight,
-        ])
-    {
-        return;
-    }
-    let Some(motion) = keyboard
-        .get_just_pressed()
-        .find_map(|key| Motion::of_key(*key))
-    else {
+        ]);
+    let Some(motion) = request.0.take().or_else(|| {
+        keyboard
+            .get_just_pressed()
+            .filter(|_| !keys_are_taken)
+            .find_map(|key| Motion::of_key(*key))
+    }) else {
         return;
     };
 

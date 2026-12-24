@@ -39,7 +39,8 @@ the window, logging and the asset source) and extends the view through data:
 The world view has no notion of what a node _is_. Anything in it that Sandpolis
 relies on has to keep behaving the way it does: new behavior goes behind a
 resource whose default is the old behavior (`terrain_layout::TerrainLayoutConfig`,
-`terrain::TerrainLabelPlacement`, `terrain::TerrainEasing`).
+`terrain::TerrainLabelPlacement`, `terrain::TerrainEasing`,
+`node_panel::SheetHeldBack`).
 
 **The estate view** (`graph`, `estate`, `estate_layout`) decides what is in the
 world. `EstatePlugin` is opt-in, and Sandpolis doesn't use it. It draws a
@@ -60,7 +61,14 @@ depth.
   `hjkl` to the nearest node that way, `w`/`b` through the selection's
   siblings, Enter into a composite, `-` back out of it. `motion::step` is a
   pure function of the graph, what is on screen and what is selected;
-  `move_on_key`, part of `EstatePlugin`, reads the keys and carries it out.
+  `move_selection`, part of `EstatePlugin`, reads the keys and carries it out.
+  Anything else asks for a motion through `motion::MotionRequest`.
+- `menu::MotionMenuPlugin` is the same motions as buttons, for a touch screen: a
+  finger held still opens it (or a right-click), selecting the node under it.
+  The buttons name their keys while `menu::KeyboardPresent`, which is a guess:
+  bevy can't say whether there is a keyboard. While it is open on a narrow
+  window, a selected node's full-screen panel is held back. Like the find box, the `gesso`
+  viewer adds it and `render` doesn't.
 - A link is drawn whenever both ends are on screen. An open composite keeps an
   invisible stand-in (`EstateTerrain`) carrying its `NodeId`, so links to it
   still have an end.
@@ -186,8 +194,9 @@ nix-shell shell.nix --run 'cargo run --example basic'
   written as a link from the component's repository. That is by design, but it
   is the first thing a codebase model runs into.
 - **`render` needs a display.** It captures a real window.
-- **Touch.** Opening and closing are driven by the mouse wheel, double-click and
-  Backspace; on Android nothing opens a composite yet.
+- **Touch.** A tap doesn't select a node, and a finger can't drag one. Holding a
+  finger on a node selects it, and the menu that opens is the only way to open
+  and close composites by touch.
 - **World-space text doesn't scale.** Terrain names and the `+N` badges are
   sized in world units, so they are small when the view is pulled far out. Link
   labels are scaled against the camera and stay readable.

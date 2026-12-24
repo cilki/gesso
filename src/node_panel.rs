@@ -91,6 +91,14 @@ impl Default for PanelsVisible {
     }
 }
 
+/// Keeps a selected node's panel from taking over a narrow window, which it
+/// does by default: while this is set the node keeps its card there, so the
+/// world stays in view. For something that moves the selection around, like
+/// [`crate::menu`]. A pinned panel, or one on a window with room for it beside
+/// its node, is expanded all the same.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SheetHeldBack(pub bool);
+
 /// The verbosity every collapsed panel is currently built at, derived from
 /// the world view's zoom. Held as a resource so panels rebuild once per band
 /// change rather than once per frame of a scroll.
@@ -150,6 +158,7 @@ impl Plugin for NodePanelPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PanelsVisible>()
             .init_resource::<PanelVerbosity>()
+            .init_resource::<SheetHeldBack>()
             .init_resource::<ActiveNodePanel>()
             .add_systems(
                 Update,
@@ -253,6 +262,7 @@ pub fn manage_node_panels(
     active: Res<ActiveNodePanel>,
     panels_visible: Res<PanelsVisible>,
     verbosity: Res<PanelVerbosity>,
+    held_back: Res<SheetHeldBack>,
     selected: Query<Entity, With<Selected>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<WorldView>>,
@@ -262,7 +272,14 @@ pub fn manage_node_panels(
     nodes: PanelNodes,
     panels: Query<(Entity, &NodePanelUi)>,
 ) {
-    let solo_selected = selected.single().ok();
+    let window_size = windows
+        .single()
+        .map(|w| Vec2::new(w.width(), w.height()))
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    let solo_selected = selected
+        .single()
+        .ok()
+        .filter(|_| !(held_back.0 && window_size.x < MOBILE_WIDTH));
     let camera = camera.single().ok();
 
     // bevy_ui lays out every UI node in every frame, hidden or not, so a card
@@ -321,11 +338,6 @@ pub fn manage_node_panels(
         }
         commands.entity(panel_entity).despawn();
     }
-
-    let window_size = windows
-        .single()
-        .map(|w| Vec2::new(w.width(), w.height()))
-        .unwrap_or(Vec2::new(1280.0, 720.0));
 
     // And build one for every node left without, in the frame that retired the
     // old one.
@@ -790,6 +802,7 @@ mod test_node_panel {
         app.init_resource::<Theme>()
             .init_resource::<PanelsVisible>()
             .init_resource::<PanelVerbosity>()
+            .init_resource::<SheetHeldBack>()
             .init_resource::<Assets<Image>>()
             .init_resource::<IconCache>()
             .insert_resource(ActiveNodePanel {
@@ -896,6 +909,35 @@ mod test_node_panel {
         assert_eq!(detailed.len(), 1, "{detailed:?}");
         assert_eq!(detailed[0].2, PanelState::Collapsed(Verbosity::Detailed));
         assert_eq!(panel.counts(), [3, 1, 1]);
+    }
+
+    #[test]
+    fn a_sheet_held_back_leaves_the_card_until_it_is_let_go() {
+        use bevy::window::WindowResolution;
+
+        for (width, held) in [
+            (400, PanelState::Collapsed(Verbosity::Normal)),
+            // With room beside the node there is no sheet to hold back.
+            (1280, PanelState::Expanded),
+        ] {
+            let (mut app, _) = app();
+            app.world_mut().spawn((
+                Window {
+                    resolution: WindowResolution::new(width, 800),
+                    ..default()
+                },
+                PrimaryWindow,
+            ));
+            app.insert_resource(SheetHeldBack(true));
+            let node = spawn_node(&mut app);
+            app.world_mut().entity_mut(node).insert(Selected);
+            app.update();
+            assert_eq!(panels(&mut app)[0].2, held, "{width}");
+
+            app.insert_resource(SheetHeldBack(false));
+            app.update();
+            assert_eq!(panels(&mut app)[0].2, PanelState::Expanded, "{width}");
+        }
     }
 
     #[test]

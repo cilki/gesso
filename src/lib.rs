@@ -33,6 +33,7 @@ pub mod graph;
 pub mod input;
 pub mod layout;
 pub mod link;
+pub mod menu;
 pub mod minimap;
 pub mod model;
 pub mod motion;

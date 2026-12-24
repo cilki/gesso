@@ -18,7 +18,8 @@
 //!   Backspace, to close the one opened last.
 //!
 //! The keyboard moves the selection the way vim moves its cursor, and opens
-//! and closes on the way: see [`crate::motion`].
+//! and closes on the way: see [`crate::motion`]. [`crate::menu`] offers the same
+//! motions to a finger.
 //!
 //! An application takes the view to any node, however deep, with [`GoTo`]:
 //! what the node is inside is opened, and the camera flies to it and selects
@@ -46,6 +47,7 @@ use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
 use crate::layout::LayoutConfig;
 use crate::model::generic::DEFAULT_ICON;
+use crate::motion::{MotionRequest, move_selection};
 use crate::node::{
     NodeHitbox, NodeId, NodeIdentity, Selected, WorldView, scale_node_svgs, spawn_node,
 };
@@ -413,6 +415,7 @@ impl Plugin for EstatePlugin {
             .init_resource::<Opened>()
             .init_resource::<CameraFlight>()
             .init_resource::<GoTo>()
+            .init_resource::<MotionRequest>()
             .init_resource::<LinkRoutes>()
             .init_resource::<Moved>()
             // The estate layout gives every node this plugin spawns its place.
@@ -449,7 +452,7 @@ impl Plugin for EstatePlugin {
                         open_on_double_click,
                         close_on_key,
                         fit_on_key,
-                        crate::motion::move_on_key.before(go_to),
+                        move_selection.before(go_to),
                         go_to,
                     ),
                     fly_camera,
@@ -3085,6 +3088,24 @@ mod test_estate {
             }
             assert!(app.world().resource::<Opened>().paths().is_empty());
             assert_eq!(selected(&mut app), ["shop"]);
+        }
+
+        #[test]
+        fn a_requested_motion_is_made_once_whoever_has_the_keyboard() {
+            use crate::motion::Motion;
+
+            let mut app = app(SHOP);
+            go(&mut app, "shop/api");
+            app.world_mut()
+                .resource_mut::<UiPointerState>()
+                .wants_keyboard = true;
+            app.world_mut().resource_mut::<MotionRequest>().0 = Some(Motion::Next);
+            // Made again on the second frame, it would be back where it was.
+            for _ in 0..2 {
+                app.update();
+            }
+            assert_eq!(selected(&mut app), ["shop/worker"]);
+            assert_eq!(app.world().resource::<MotionRequest>().0, None);
         }
 
         #[test]

@@ -16,6 +16,7 @@ use gesso::estate::{EstateExtent, EstateGraph, EstateNode, EstatePlugin, Opened}
 use gesso::estate_layout::Slot;
 use gesso::find::FindPlugin;
 use gesso::graph::Graph;
+use gesso::menu::MotionMenuPlugin;
 use gesso::minimap::MinimapPlugin;
 use gesso::node::{NeedsScaling, WorldView};
 use gesso::terrain::{TerrainEasing, TerrainRegion};
@@ -90,7 +91,7 @@ pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
         .insert_resource(Status(loaded.problems))
         .insert_resource(watch(&path)?)
         .insert_resource(Source { path })
-        .add_plugins(FindPlugin)
+        .add_plugins((FindPlugin, MotionMenuPlugin))
         .add_systems(Startup, spawn_hint)
         .add_systems(Update, (reload_on_change, show_status));
 
@@ -415,7 +416,7 @@ fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
         children![(
             text(
                 &theme,
-                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view   |   / finds   |   hjkl, w and b move, Enter goes in, - comes out",
+                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view   |   / finds   |   hjkl move   |   Right-click or hold a finger for every motion",
                 theme.metrics.font_sm,
                 Role::TextMuted,
             ),

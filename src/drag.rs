@@ -62,7 +62,7 @@ pub fn is_visible(visibility: Option<&Visibility>) -> bool {
 }
 
 /// Everything in the world a click can land on.
-type Clickable<'w, 's> = Query<
+pub(crate) type Clickable<'w, 's> = Query<
     'w,
     's,
     (
@@ -89,7 +89,7 @@ fn clicked_node(world_position: Vec2, nodes: &Clickable) -> Option<Entity> {
 }
 
 /// The node cards on the window, each with the node it is under.
-type Cards<'w, 's> = Query<
+pub(crate) type Cards<'w, 's> = Query<
     'w,
     's,
     (
@@ -114,6 +114,25 @@ fn card_node(cursor: Vec2, cards: &Cards) -> Option<Entity> {
                 && computed.contains_point(**at, cursor)
         })
         .map(|(panel, ..)| panel.node)
+}
+
+/// The node drawn at `at`, in logical pixels of `window`, or whose collapsed
+/// card is. A node drawn over a card is the one that is there.
+pub(crate) fn node_under(
+    at: Vec2,
+    window: &Window,
+    cameras: &Query<(&Camera, &GlobalTransform), With<WorldView>>,
+    nodes: &Clickable,
+    cards: &Cards,
+) -> Option<Entity> {
+    let (camera, camera_transform) = cameras.single().ok()?;
+    camera
+        .viewport_to_world_2d(camera_transform, at)
+        .ok()
+        .and_then(|at| clicked_node(at, nodes))
+        .or_else(|| {
+            card_node(at * window.scale_factor(), cards).filter(|&node| nodes.contains(node))
+        })
 }
 
 /// Where the cursor is in world space, if it's over the window.
@@ -184,14 +203,11 @@ pub fn handle_node_press(
         {
             // Hit-tested now rather than on release: if this turns out to be a
             // drag, the node will have moved out from under the pointer.
-            // A node drawn over a card is the one under the press.
             let world_position = cursor_world_position(&windows, &camera_query);
-            let node = world_position
-                .and_then(|at| clicked_node(at, &node_query))
-                .or_else(|| {
-                    let cursor = windows.single().ok()?.physical_cursor_position()?;
-                    card_node(cursor, &cards).filter(|&node| node_query.contains(node))
-                });
+            let node = windows
+                .single()
+                .ok()
+                .and_then(|window| node_under(origin, window, &camera_query, &node_query, &cards));
             if let (Some(entity), Some(at)) = (node, world_position)
                 && let Ok((_, transform, _, _)) = node_query.get(entity)
             {
@@ -294,20 +310,14 @@ pub fn disable_forces_while_dragging(mut nodes: Query<&mut ExternalForce, With<D
 }
 
 #[cfg(test)]
-mod test_drag {
+pub(crate) mod test_drag {
     use super::*;
     use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
     use bevy::window::WindowResolution;
 
-    /// Selection and dragging alone, an 800×600 window, a camera on the
-    /// origin at a scale of 1, and a node there with a hitbox 50 across.
-    fn app() -> (App, Entity, Entity) {
-        let mut app = App::new();
-        app.init_resource::<UiPointerState>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .add_systems(Update, (handle_node_press, update_node_drag).chain());
-        let world = app.world_mut();
+    /// Spawn an 800×600 window, and a camera on the origin at a scale of 1.
+    /// Returns the window.
+    pub(crate) fn spawn_view(world: &mut World) -> Entity {
         let window = world
             .spawn((
                 Window {
@@ -338,6 +348,19 @@ mod test_drag {
             },
             GlobalTransform::IDENTITY,
         ));
+        window
+    }
+
+    /// Selection and dragging alone, in the view of [`spawn_view`], and a node
+    /// on the origin with a hitbox 50 across.
+    fn app() -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.init_resource::<UiPointerState>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, (handle_node_press, update_node_drag).chain());
+        let world = app.world_mut();
+        let window = spawn_view(world);
         let node = world
             .spawn((
                 Transform::default(),
