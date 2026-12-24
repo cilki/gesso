@@ -45,37 +45,47 @@ pub fn check(file: &str, text: &str) -> Loaded {
         }
     };
 
-    // Where each element is, to say where a problem with one is.
-    let lines = element_lines(text);
-
     let (graph, problems) = Graph::build(&estate);
-    let mut problems: Vec<String> = problems
+    // Each with the element it is in, by its place in the file.
+    let mut problems: Vec<(Option<usize>, String)> = problems
         .into_iter()
-        .map(|problem| {
-            let line = problem.element.and_then(|element| lines.get(element));
-            match line {
-                Some(line) => format!("{file}:{line}: {problem}"),
-                None => format!("{file}: {problem}"),
-            }
-        })
+        .map(|problem| (problem.element, problem.message))
         .collect();
 
     // The viewer only serves the icons built into gesso, so one that isn't
     // among them would draw nothing.
-    for icon in graph.icons() {
-        if gesso::assets::dir().get_file(icon).is_none() {
-            let users: Vec<&str> = graph
-                .nodes
-                .iter()
-                .filter(|node| node.icon == icon)
-                .map(|node| node.path.as_str())
-                .collect();
-            problems.push(format!(
-                "{file}: there is no icon \"{icon}\" (used by \"{}\")",
-                users.join("\", \"")
+    for (index, node) in graph.nodes.iter().enumerate() {
+        if gesso::assets::dir().get_file(&node.icon).is_none() {
+            let outermost = &graph.nodes[graph.ancestor_at(index, 0)].path;
+            // Of two elements with one id the graph keeps the first.
+            let element = estate.0.iter().position(|element| {
+                element
+                    .entity()
+                    .is_some_and(|entity| entity.id() == outermost)
+            });
+            problems.push((
+                element,
+                format!(
+                    "there is no icon \"{}\" (used by \"{}\")",
+                    node.icon, node.path
+                ),
             ));
         }
     }
+    // In the order they are in the file.
+    problems.sort_by_key(|(element, _)| *element);
+
+    // Where each element is, to say where a problem with one is.
+    let lines = element_lines(text);
+    let problems = problems
+        .into_iter()
+        .map(
+            |(element, message)| match element.and_then(|element| lines.get(element)) {
+                Some(line) => format!("{file}:{line}: {message}"),
+                None => format!("{file}: {message}"),
+            },
+        )
+        .collect();
 
     Loaded {
         graph: Some(graph),
@@ -148,20 +158,28 @@ mod test_load {
     }
 
     #[test]
-    fn an_unknown_icon_is_reported_with_who_uses_it() {
+    fn an_unknown_icon_is_reported_on_the_line_of_what_uses_it() {
         let (path, loaded) = load_text(
             "icon.ron",
-            r#"Estate([Generic(id: "a", icon: "nope.svg"), Generic(id: "b", icon: "nope.svg")])"#,
+            "Estate([\n    Generic(id: \"a\", icon: \"nope.svg\"),\n    \
+             Generic(id: \"b\", children: [Generic(id: \"c\", icon: \"nope.svg\")]),\n    \
+             Link(from: \"a\", to: \"z\"),\n    Generic(id: \"d\", icon: \"gone.svg\"),\n])",
         );
+        let file = path.display();
+        // Among the other problems, in the order of the file.
         assert_eq!(
             loaded.problems,
-            [format!(
-                "{}: there is no icon \"nope.svg\" (used by \"a\", \"b\")",
-                path.display()
-            )]
+            [
+                format!("{file}:2: there is no icon \"nope.svg\" (used by \"a\")"),
+                format!("{file}:3: there is no icon \"nope.svg\" (used by \"b/c\")"),
+                format!(
+                    "{file}:4: the link from \"a\" to \"z\" ends at \"z\", which doesn't exist"
+                ),
+                format!("{file}:5: there is no icon \"gone.svg\" (used by \"d\")"),
+            ]
         );
-        // Still drawn, just without the icon.
-        assert_eq!(loaded.graph.unwrap().nodes.len(), 2);
+        // Still drawn, just without the icons.
+        assert_eq!(loaded.graph.unwrap().nodes.len(), 4);
     }
 
     /// The `ron` code blocks of a Markdown document.

@@ -358,14 +358,6 @@ impl Graph {
         found.sort_by_key(|(rank, _)| *rank);
         found.into_iter().map(|(_, index)| index).collect()
     }
-
-    /// The icons the graph uses, each once.
-    pub fn icons(&self) -> Vec<&str> {
-        let mut icons: Vec<&str> = self.nodes.iter().map(|node| node.icon.as_str()).collect();
-        icons.sort_unstable();
-        icons.dedup();
-        icons
-    }
 }
 
 #[cfg(test)]
