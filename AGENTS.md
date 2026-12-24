@@ -142,6 +142,7 @@ gesso estate.ron                                  # the viewer; redraws when the
 gesso check estate.ron                            # what is wrong with it, without a window
 gesso render estate.ron --screenshot estate.png   # one picture, then exit
 gesso lsp                                         # language server on stdio
+gesso skill                                       # SKILL.md on stdout, to install into an agent
 ```
 
 `--open PATH` and `--open-all` choose what starts out open, for the viewer and
@@ -152,8 +153,9 @@ is waiting for (the icons, the nodes, the terrains) and then counts frames,
 never seconds: its terrains aren't eased (`TerrainEasing::AT_ONCE`), so nothing
 in a picture takes time. It needs a display.
 
-`SKILL.md` is the skill for having an agent model a codebase as an estate. It
-has to be enough on its own: an agent following it has not read this file.
+`SKILL.md` is the skill for having an agent model a codebase as an estate, and
+is embedded in the binary for `gesso skill`. It has to be enough on its own: an
+agent following it has not read this file.
 
 # Working on it
 

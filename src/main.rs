@@ -1,5 +1,5 @@
-//! The `gesso` program: draw an estate file, check one, or serve the language
-//! server for editing them.
+//! The `gesso` program: draw an estate file, check one, serve the language
+//! server for editing them, or print the skill for having an agent write one.
 
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -40,6 +40,12 @@ enum Command {
     },
     /// Serve the language server for estate files on stdin and stdout
     Lsp,
+    /// Print the skill that teaches a coding agent to model a codebase as an
+    /// estate file
+    ///
+    /// Save it where your agent looks for skills. For Claude Code:
+    /// `mkdir -p ~/.claude/skills/gesso && gesso skill > ~/.claude/skills/gesso/SKILL.md`
+    Skill,
 }
 
 /// Arguments of the viewer, which is what runs when no subcommand is named.
@@ -75,6 +81,7 @@ fn main() -> ExitCode {
             open,
         }) => cli::view::render(file, screenshot, open),
         Some(Command::Lsp) => cli::lsp::run().map(|()| ExitCode::SUCCESS),
+        Some(Command::Skill) => cli::skill::run().map(|()| ExitCode::SUCCESS),
         None => match cli.view.file {
             Some(file) => cli::view::view(file, cli.view.open),
             None => {
@@ -110,6 +117,15 @@ mod test_cli {
         assert!(cli.command.is_none());
         assert_eq!(cli.view.file, Some(PathBuf::from("shop.ron")));
         assert_eq!(cli.view.open.open, ["web", "shop/api"]);
+    }
+
+    /// The README's first step. Without the subcommand it is taken for a file
+    /// to open.
+    #[test]
+    fn skill_is_a_command_and_not_a_file() {
+        let cli = Cli::parse_from(["gesso", "skill"]);
+        assert!(matches!(cli.command, Some(Command::Skill)));
+        assert_eq!(cli.view.file, None);
     }
 
     #[test]

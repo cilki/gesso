@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub mod check;
 pub mod lsp;
+pub mod skill;
 pub mod view;
 
 /// An estate file, read as far as it could be.
