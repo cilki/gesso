@@ -70,12 +70,17 @@ pub fn text_input(theme: &Theme) -> impl Bundle {
 
 #[cfg(test)]
 mod tests {
+    use super::super::panel::modal_scrim;
+    use super::super::scene::modal_scrim_scene;
     use super::*;
     use bevy::camera::NormalizedRenderTarget;
+    use bevy::ecs::system::SystemState;
     use bevy::input_focus::pointer_focus::PointerFocusPlugin;
+    use bevy::input_focus::tab_navigation::{NavAction, TabGroup, TabNavigation};
     use bevy::input_focus::{InputFocus, InputFocusPlugin};
     use bevy::picking::backend::HitData;
     use bevy::picking::pointer::{Location, PointerButton, PointerId};
+    use bevy::scene::ScenePlugin;
     use bevy::window::PrimaryWindow;
 
     /// Pressing a field focuses it, and pressing another moves focus there,
@@ -113,6 +118,48 @@ mod tests {
             app.world_mut().flush();
             app.update();
             assert_eq!(app.world().resource::<InputFocus>().get(), Some(target));
+        }
+    }
+
+    /// Tab moves between the fields of a dialog, wrapping around at the last,
+    /// and never out of it. Bevy only does that inside a `TabGroup`, so this is
+    /// about both ways of building the scrim declaring one.
+    #[test]
+    fn tab_cycles_through_a_dialogs_fields() {
+        for scene in [false, true] {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                AssetPlugin::default(),
+                ScenePlugin::default(),
+            ));
+            let theme = Theme::default();
+            let world = app.world_mut();
+            let scrim = if scene {
+                world.spawn_scene(modal_scrim_scene()).unwrap().id()
+            } else {
+                world.spawn(modal_scrim()).id()
+            };
+            let behind = world.spawn(TabGroup::new(0)).id();
+            // Navigation skips what isn't visible, and nothing here works that out
+            let mut field = |parent| {
+                world
+                    .spawn((text_input(&theme), ChildOf(parent)))
+                    .insert(InheritedVisibility::VISIBLE)
+                    .id()
+            };
+            field(behind);
+            let (username, password) = (field(scrim), field(scrim));
+
+            let mut state = SystemState::<TabNavigation>::new(world);
+            let nav = state.get(world).unwrap();
+            for (from, to) in [(username, password), (password, username)] {
+                assert_eq!(
+                    nav.navigate(&InputFocus::from_entity(from), NavAction::Next),
+                    Ok(to),
+                    "scene: {scene}"
+                );
+            }
         }
     }
 }

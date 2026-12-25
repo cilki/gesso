@@ -8,15 +8,18 @@ use super::gating::{BlocksWorldInput, ModalRoot};
 use super::theme::{Role, Theme, ThemedBg, ThemedBorder};
 use super::widgets::text;
 use super::z;
+use bevy::input_focus::tab_navigation::TabGroup;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy_ui_widgets::{Activate, Button};
 
 /// A full-screen modal scrim that centers its child content and blocks the world
-/// beneath it. Spawn the dialog body as a child.
+/// beneath it. Spawn the dialog body as a child. Tab cycles through the fields in
+/// it, and only those.
 pub fn modal_scrim() -> impl Bundle {
     (
         ModalRoot,
+        TabGroup::modal(),
         Node {
             position_type: PositionType::Absolute,
             left: Val::Px(0.0),
