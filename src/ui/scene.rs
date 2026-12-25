@@ -53,7 +53,7 @@ use super::gating::WantsKeyboard;
 use super::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedText};
 use super::z;
 use bevy::ecs::system::IntoObserverSystem;
-use bevy::input_focus::tab_navigation::TabIndex;
+use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{EditableText, TextCursorStyle};
@@ -164,6 +164,7 @@ pub fn text_input(theme: &Theme) -> impl Scene {
 pub fn modal_scrim_scene() -> impl Scene {
     let scrim = Color::BLACK.with_alpha(0.55);
     bsn! {
+        TabGroup { modal: true }
         Node {
             position_type: PositionType::Absolute,
             left: {Val::Px(0.0)},
