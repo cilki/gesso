@@ -121,8 +121,11 @@ ids, links to nothing, links across depths).
   `Some(...)`.
 - Every struct is `deny_unknown_fields`. Without it a misspelt field is
   silently dropped, and the file "works" with part of it ignored.
+- Kinds are named for what a thing is, not for whose product it is: an RDS
+  instance is a `Database` whose `engine` says so.
 - Adding a kind: the struct (with `impl Entity`), its `Element` or `Service`
-  variant, an icon in `assets/`, and a row in `SKILL.md`. Tests fail until the
+  variant (and its `cloud::Resource` variant, if a cloud provider runs such
+  things), an icon in `assets/`, and a row in `SKILL.md`. Tests fail until the
   skill mentions every field and variant.
 
 Icons live in `assets/` and are embedded in the binary (`assets::dir()`):
@@ -203,9 +206,8 @@ nix-shell shell.nix --run 'cargo run --example basic'
 
 # TODO
 
-- Extend the model out to any virtual asset: AWS/GCP/Azure resources first,
-  then whatever else people keep (domains, certificates, containers, virtual
-  machines)
+- Extend the model further: a `Cloud` holds its resources in one flat list, with
+  no level for a region, a VPC or a resource group
 - Opening by zoom is a step at the zoom limit. A continuous version, where
   children are small inside their parent and grow into view, needs per-node
   scale in the layout, the terrain padding, the colliders, the panels and the

@@ -167,48 +167,58 @@ All of them take `id`, and optionally `name` and `description`.
 
 The code and what it keeps its data in:
 
-| Element      | For                                                   | Its own fields                            | Contains     |
-| ------------ | ----------------------------------------------------- | ----------------------------------------- | ------------ |
-| `Repository` | A source code repository                              | `url`                                     | `components` |
-| `Component`  | A part of a codebase: crate, package, service, module | `path` (relative to the repository root)  | `components` |
-| `Database`   | A database                                            | `engine` (`"PostgreSQL"`)                 |              |
-| `Cache`      | A cache                                               | `engine` (`"Redis"`)                      |              |
-| `Bucket`     | An object storage bucket                              | `provider` (`"AWS S3"`)                   |              |
-| `Queue`      | A message queue or topic                              | `engine` (`"Kafka"`)                      |              |
-| `Api`        | A service someone else runs that the code calls       | `url`                                     |              |
-| `Function`   | A function a platform runs on demand (a Lambda)       | `runtime` (`"nodejs22"`), `provider`      |              |
-| `Vault`      | A store of secrets                                    | `engine` (`"HashiCorp Vault"`), `secrets` |              |
+| Element      | For                                                   | Its own fields                                 | Contains     |
+| ------------ | ----------------------------------------------------- | ---------------------------------------------- | ------------ |
+| `Repository` | A source code repository                              | `url`                                          | `components` |
+| `Component`  | A part of a codebase: crate, package, service, module | `path` (relative to the repository root)       | `components` |
+| `Database`   | A database                                            | `engine` (`"PostgreSQL"`)                      |              |
+| `Cache`      | A cache                                               | `engine` (`"Redis"`)                           |              |
+| `Bucket`     | An object storage bucket                              | `provider` (`"AWS S3"`)                        |              |
+| `Queue`      | A message queue or topic                              | `engine` (`"Kafka"`)                           |              |
+| `Api`        | A service someone else runs that the code calls       | `url`                                          |              |
+| `Function`   | A function a platform runs on demand (a Lambda)       | `runtime` (`"nodejs22"`), `provider`           |              |
+| `Vault`      | A store of secrets                                    | `engine` (`"HashiCorp Vault"`), `secrets`      |              |
+| `Volume`     | A disk, a file system, a network share                | `engine` (`"ZFS"`), `size` (`"2 TiB"`)         |              |
+| `Backup`     | A job that copies data somewhere safe                 | `engine` (`"restic"`), `schedule`, `retention` |              |
 
 How it is built and where it runs:
 
-| Element     | For                                            | Its own fields                                          | Contains             |
-| ----------- | ---------------------------------------------- | ------------------------------------------------------- | -------------------- |
-| `Pipeline`  | The CI/CD that builds, tests and deploys it    | `provider` (`"GitHub Actions"`), `url`                  |                      |
-| `Registry`  | Where builds are published: images or packages | `registry_kind`, `url`                                  |                      |
-| `Host`      | A machine the code runs on or talks to         | `os`, `class`, `address`                                | `services`, `guests` |
-| `Vm`        | A virtual machine a host runs                  | `os`, `address`, `vcpus`, `memory` (`"8 GiB"`)          | `services`, `guests` |
-| `Container` | A container a host runs                        | `image` (`"nextcloud:29"`)                              | `services`           |
-| `Cluster`   | A Kubernetes (or Nomad, Swarm) cluster         | `distribution` (`"k3s"`), `version`                     | `namespaces`         |
-| `Namespace` | A namespace of a cluster                       |                                                         | `workloads`          |
-| `Workload`  | Something a cluster runs                       | `workload_kind`, `image`, `replicas`, `schedule` (cron) |                      |
+| Element     | For                                                  | Its own fields                                          | Contains             |
+| ----------- | ---------------------------------------------------- | ------------------------------------------------------- | -------------------- |
+| `Pipeline`  | The CI/CD that builds, tests and deploys it          | `provider` (`"GitHub Actions"`), `url`                  |                      |
+| `Registry`  | Where builds are published: images or packages       | `registry_kind`, `url`                                  |                      |
+| `Host`      | A machine the code runs on or talks to               | `os`, `class`, `address`                                | `services`, `guests` |
+| `Vm`        | A virtual machine a host runs                        | `os`, `address`, `vcpus`, `memory` (`"8 GiB"`)          | `services`, `guests` |
+| `Container` | A container a host runs                              | `image` (`"nextcloud:29"`)                              | `services`           |
+| `Cluster`   | A Kubernetes (or Nomad, Swarm) cluster               | `distribution` (`"k3s"`), `version`                     | `namespaces`         |
+| `Namespace` | A namespace of a cluster                             |                                                         | `workloads`          |
+| `Workload`  | Something a cluster runs                             | `workload_kind`, `image`, `replicas`, `schedule` (cron) |                      |
+| `Cloud`     | An AWS account, a GCP project, an Azure subscription | `provider` (`"AWS"`), `account`, `region`               | `resources`          |
+| `Monitor`   | What watches it: metrics, logs, alerts               | `monitor_kind`, `engine` (`"Grafana"`), `url`           |                      |
 
 The network around it, and the rest:
 
-| Element       | For                                                        | Its own fields                               | Contains   |
-| ------------- | ---------------------------------------------------------- | -------------------------------------------- | ---------- |
-| `Network`     | A LAN, VLAN, VPC, subnet or VPN                            | `cidr` (`"10.0.20.0/24"`), `vlan`, `gateway` |            |
-| `Proxy`       | A load balancer, reverse proxy or CDN in front of services | `proxy_kind`, `provider` (`"Caddy"`)         |            |
-| `Domain`      | A registered domain name                                   | `registrar`, `expires`                       | `records`  |
-| `Record`      | One DNS record of a domain                                 | `record_type`, `value`, `ttl` (seconds)      |            |
-| `Certificate` | A TLS certificate                                          | `issuer`, `subjects`, `expires`              |            |
-| `Account`     | An account on some service                                 | `service` (its domain), `username`           |            |
-| `Generic`     | Anything else                                              | `kind` (a word or two), `icon`               | `children` |
-| `Link`        | A relationship (not an entity: it has no `id`)             | `from`, `to`, `label`                        |            |
+| Element            | For                                                        | Its own fields                               | Contains   |
+| ------------------ | ---------------------------------------------------------- | -------------------------------------------- | ---------- |
+| `Network`          | A LAN, VLAN, VPC, subnet or VPN                            | `cidr` (`"10.0.20.0/24"`), `vlan`, `gateway` |            |
+| `Proxy`            | A load balancer, reverse proxy or CDN in front of services | `proxy_kind`, `provider` (`"Caddy"`)         |            |
+| `Firewall`         | A firewall, security group or WAF                          | `engine` (`"nftables"`), `rules`             |            |
+| `Domain`           | A registered domain name                                   | `registrar`, `expires`                       | `records`  |
+| `Record`           | One DNS record of a domain                                 | `record_type`, `value`, `ttl` (seconds)      |            |
+| `Certificate`      | A TLS certificate                                          | `issuer`, `subjects`, `expires`              |            |
+| `Key`              | An SSH, signing, encryption or API key                     | `key_kind`, `fingerprint`, `expires`         |            |
+| `IdentityProvider` | Where people and programs sign in (SSO, a directory)       | `engine` (`"Keycloak"`), `url`               |            |
+| `Account`          | An account on some service                                 | `service` (its domain), `username`           |            |
+| `Team`             | A group of people who look after something                 | `contact`                                    | `members`  |
+| `Person`           | Someone who runs, owns or uses part of it                  | `role`, `contact`                            |            |
+| `Subscription`     | Something paid for again and again (a SaaS plan)           | `vendor`, `plan`, `cost`, `renews`           |            |
+| `Generic`          | Anything else                                              | `kind` (a word or two), `icon`               | `children` |
+| `Link`             | A relationship (not an entity: it has no `id`)             | `from`, `to`, `label`                        |            |
 
 Every field but `id` is optional and none of them is checked against anything,
 so leave out what doesn't apply: a `Component` that groups several files has no
-single `path`. Dates (`expires`) and sizes (`memory`) are written as text, the
-way you'd say them.
+single `path`. Dates (`expires`, `renews`), sizes (`memory`, `size`) and a
+`cost` are written as text, the way you'd say them.
 
 Everything in the tables is written at the top level except what goes inside
 something:
@@ -219,13 +229,41 @@ something:
   runs Docker has containers of its own);
 - a `Namespace` inside a `Cluster`, and a `Workload` inside a `Namespace`;
 - a `Record` inside a `Domain`;
-- a `Generic` at the top level or inside another `Generic`.
+- a `Person` at the top level or inside a `Team`, in its `members`;
+- a `Vm` also inside a `Cloud`, in its `resources`, along with anything else a
+  provider runs for you: `Function`, `Cluster`, `Database`, `Cache`, `Bucket`,
+  `Queue`, `Volume`, `Backup`, `Registry`, `Pipeline`, `Network`, `Firewall`,
+  `Proxy`, `Domain`, `Certificate`, `Vault`, `Key`, `IdentityProvider`,
+  `Monitor` and `Generic`. All of these but `Vm` can be at the top level too;
+- a `Generic` also inside another `Generic`.
 
 A host's guests sit at the same depth as its services, so a container on one
 host can link to a service on another: `hypervisor/photos` to `nas/nfs`.
 
 A `Network` doesn't contain its hosts. Link each host to the networks it is on
 (`label: "on"`), or leave networks out where there is only one.
+
+Use a `Cloud` when there is more in an account than fits at the top level, or
+when there are several accounts to tell apart (production and staging, AWS and
+Cloudflare):
+
+```ron
+Estate([
+    Repository(id: "shop"),
+    Cloud(id: "aws", name: "Production", provider: "AWS", region: "eu-central-1", resources: [
+        Cluster(id: "eks", distribution: "EKS"),
+        Database(id: "orders", engine: "RDS for PostgreSQL"),
+        Bucket(id: "receipts", provider: "AWS S3"),
+    ]),
+    Link(from: "shop", to: "aws", label: "deployed to"),
+    Link(from: "aws/eks", to: "aws/orders", label: "queries"),
+])
+```
+
+What is inside it is a level down, so a link from the repository goes to the
+cloud, and can't go to the bucket. When the code uses a handful of cloud
+resources, write them at the top level instead, where the reader sees each one
+and what it is for.
 
 A host's or VM's `os` is one of `Unknown`, `Linux`, `Android`, `ArchLinux`,
 `NixOS`, `Suse`, `Windows`, `MacOS`, and a host's `class` is `Server` (the
@@ -239,6 +277,8 @@ default:
 | `proxy_kind`    | `Proxy`    | `LoadBalancer`, `ReverseProxy`, `Cdn`                      |
 | `registry_kind` | `Registry` | `Container` (images), `Package` (crates, npm, wheels)      |
 | `workload_kind` | `Workload` | `Deployment`, `StatefulSet`, `DaemonSet`, `Job`, `CronJob` |
+| `monitor_kind`  | `Monitor`  | `Metrics`, `Logs`, `Traces`, `Errors`, `Uptime`, `Alerts`  |
+| `key_kind`      | `Key`      | `Ssh`, `Gpg`, `Signing`, `Encryption`, `Api`               |
 | `record_type`   | `Record`   | `A`, `Aaaa`, `Cname`, `Mx`, `Txt`, `Ns`, `Srv`, `Caa`      |
 
 A record's `id` is the name it is for (`www`, `@`). It has to be unique within
@@ -246,7 +286,9 @@ the domain, so when a name has several records give the others a suffix:
 `@-mx`.
 
 A `Vault`'s `secrets` and a `Certificate`'s `subjects` are lists of names:
-`secrets: ["STRIPE_KEY"]`. Never write a secret's value into the file.
+`secrets: ["STRIPE_KEY"]`. A `Firewall`'s `rules` are a few words each:
+`rules: ["443 from anywhere"]`. Never write a secret's value into the file, nor a
+`Key` itself: its `fingerprint` is enough to tell it apart.
 
 A host's `services` are the protocols it speaks. Each takes an optional `port`
 (leave it out for the protocol's usual one), and a few have a field of their
@@ -331,8 +373,8 @@ Estate([
 ])
 ```
 
-Use `Generic` when nothing else fits (a person, a rota, a spreadsheet someone
-updates by hand) and say what it is in `kind`, as `oncall` does above.
+Use `Generic` when nothing else fits (a rota, a spreadsheet someone updates by
+hand) and say what it is in `kind`, as `oncall` does above.
 
 `icon` is the path of one of gesso's built-in icons. Leave it out for a plain
 hexagon. The paths are:
@@ -348,8 +390,15 @@ hexagon. The paths are:
 - `orchestration/cluster.svg`, `orchestration/namespace.svg`,
   `orchestration/workload.svg`, `orchestration/job.svg`
 - `network/network.svg`, `network/domain.svg`, `network/record.svg`,
-  `network/load-balancer.svg`, `network/reverse-proxy.svg`, `network/cdn.svg`
-- `security/certificate.svg`, `security/vault.svg`
+  `network/load-balancer.svg`, `network/reverse-proxy.svg`, `network/cdn.svg`,
+  `network/firewall.svg`
+- `security/certificate.svg`, `security/vault.svg`, `security/key.svg`,
+  `security/identity-provider.svg`
+- `cloud/cloud.svg`
+- `storage/volume.svg`, `storage/backup.svg`
+- `observability/monitor.svg`
+- `organization/team.svg`, `organization/person.svg`,
+  `organization/subscription.svg`
 - `account/account.svg`
 
 ### Syntax

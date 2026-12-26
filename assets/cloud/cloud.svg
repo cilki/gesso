@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- An account with a cloud provider: a cloud with resources in it. -->
+
+  <path d="M17 52 C8 52, 3 46, 3 39 C3 32, 8 27, 15 26 C16 16, 24 9, 34 9 C43 9, 50 15, 52 23 C58 25, 61 31, 61 37 C61 46, 55 52, 47 52 Z" fill="#0369a1" stroke="#7dd3fc" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Resources -->
+  <rect x="26" y="20" width="12" height="11" rx="2" fill="#e0f2fe"/>
+  <rect x="18" y="35" width="12" height="11" rx="2" fill="#7dd3fc"/>
+  <rect x="34" y="35" width="12" height="11" rx="2" fill="#7dd3fc"/>
+</svg>

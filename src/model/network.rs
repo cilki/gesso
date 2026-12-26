@@ -1,5 +1,5 @@
 //! The network: address ranges, domain names, and what sits in front of
-//! services.
+//! services or keeps traffic away from them.
 
 use super::{Entity, common_fields, detail};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
-    /// Names this network in link paths. Unique among the top-level elements.
+    /// Names this network in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -57,7 +57,7 @@ impl Entity for Network {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Domain {
-    /// Names this domain in link paths. Unique among the top-level elements.
+    /// Names this domain in link paths. Unique among its siblings.
     /// Usually the domain itself (`example.com`).
     pub id: String,
     /// The name shown under the node. Defaults to the id.
@@ -191,7 +191,7 @@ impl Entity for Record {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
-    /// Names this proxy in link paths. Unique among the top-level elements.
+    /// Names this proxy in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -246,6 +246,46 @@ impl Entity for Proxy {
     fn details(&self) -> Vec<(&'static str, String)> {
         let mut rows = Vec::new();
         detail(&mut rows, "Provider", &self.provider);
+        rows
+    }
+}
+
+/// Something that decides which traffic gets through: a firewall, a security
+/// group, a web application firewall.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Firewall {
+    /// Names this firewall in link paths. Unique among its siblings.
+    pub id: String,
+    /// The name shown under the node. Defaults to the id.
+    #[serde(default)]
+    pub name: String,
+    /// A sentence or two about what it protects.
+    #[serde(default)]
+    pub description: String,
+    /// The software or service, like `nftables`, `OPNsense` or `AWS WAF`.
+    #[serde(default)]
+    pub engine: String,
+    /// The rules worth knowing about, in words (`443 from anywhere`).
+    #[serde(default)]
+    pub rules: Vec<String>,
+}
+
+impl Entity for Firewall {
+    common_fields!();
+
+    fn kind(&self) -> String {
+        "Firewall".to_string()
+    }
+
+    fn icon(&self) -> String {
+        "network/firewall.svg".to_string()
+    }
+
+    fn details(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        detail(&mut rows, "Engine", &self.engine);
+        detail(&mut rows, "Rules", &self.rules.join(", "));
         rows
     }
 }

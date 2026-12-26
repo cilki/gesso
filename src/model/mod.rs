@@ -29,27 +29,35 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub mod account;
+pub mod cloud;
 pub mod generic;
 pub mod guest;
 pub mod host;
 pub mod network;
+pub mod observability;
 pub mod orchestration;
+pub mod organization;
 pub mod security;
 pub mod service;
 pub mod software;
+pub mod storage;
 
 pub use account::Account;
+pub use cloud::{Cloud, Resource};
 pub use generic::Generic;
 pub use guest::{Container, Guest, Vm};
 pub use host::{DeviceClass, Host, Os};
-pub use network::{Domain, Network, Proxy, ProxyKind, Record, RecordType};
+pub use network::{Domain, Firewall, Network, Proxy, ProxyKind, Record, RecordType};
+pub use observability::{Monitor, MonitorKind};
 pub use orchestration::{Cluster, Namespace, Workload, WorkloadKind};
-pub use security::{Certificate, Vault};
+pub use organization::{Person, Subscription, Team};
+pub use security::{Certificate, IdentityProvider, Key, KeyKind, Vault};
 pub use service::Service;
 pub use software::{
     Api, Bucket, Cache, Component, Database, Function, Pipeline, Queue, Registry, RegistryKind,
     Repository,
 };
+pub use storage::{Backup, Volume};
 
 /// A virtual estate: every element gesso draws, in one flat list.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -92,6 +100,26 @@ pub enum Element {
     Vault(Vault),
     /// A cluster that schedules workloads, like Kubernetes.
     Cluster(Cluster),
+    /// An account with a cloud provider, and the resources in it.
+    Cloud(Cloud),
+    /// A disk, a file system or a share.
+    Volume(Volume),
+    /// A backup job.
+    Backup(Backup),
+    /// A firewall, or a security group.
+    Firewall(Firewall),
+    /// An SSH key, a signing key, an API key.
+    Key(Key),
+    /// Where people and programs sign in.
+    IdentityProvider(IdentityProvider),
+    /// Something that watches the estate: metrics, logs, alerts.
+    Monitor(Monitor),
+    /// A group of people.
+    Team(Team),
+    /// Someone who runs, owns or uses part of the estate.
+    Person(Person),
+    /// Something paid for again and again, like a SaaS plan.
+    Subscription(Subscription),
     /// Anything there is no dedicated type for yet.
     Generic(Generic),
     /// A relationship between two entities at the same depth.
@@ -119,6 +147,16 @@ impl Element {
             Element::Certificate(entity) => Some(entity),
             Element::Vault(entity) => Some(entity),
             Element::Cluster(entity) => Some(entity),
+            Element::Cloud(entity) => Some(entity),
+            Element::Volume(entity) => Some(entity),
+            Element::Backup(entity) => Some(entity),
+            Element::Firewall(entity) => Some(entity),
+            Element::Key(entity) => Some(entity),
+            Element::IdentityProvider(entity) => Some(entity),
+            Element::Monitor(entity) => Some(entity),
+            Element::Team(entity) => Some(entity),
+            Element::Person(entity) => Some(entity),
+            Element::Subscription(entity) => Some(entity),
             Element::Generic(entity) => Some(entity),
             Element::Link(_) => None,
         }
@@ -439,6 +477,25 @@ Estate([
             Workload(id: "deployment"),
             Workload(id: "cron", workload_kind: CronJob),
         ])]),
+        Cloud(id: "cloud", resources: [
+            Vm(id: "vm"), Function(id: "function"), Cluster(id: "cluster"),
+            Database(id: "database"), Cache(id: "cache"), Bucket(id: "bucket"),
+            Queue(id: "queue"), Volume(id: "volume"), Backup(id: "backup"),
+            Registry(id: "registry"), Pipeline(id: "pipeline"), Network(id: "network"),
+            Firewall(id: "firewall"), Proxy(id: "proxy"), Domain(id: "domain"),
+            Certificate(id: "certificate"), Vault(id: "vault"), Key(id: "key"),
+            IdentityProvider(id: "sso"), Monitor(id: "monitor"), Generic(id: "generic"),
+        ]),
+        Volume(id: "volume"),
+        Backup(id: "backup"),
+        Firewall(id: "firewall"),
+        Key(id: "key"),
+        IdentityProvider(id: "sso"),
+        Monitor(id: "metrics"),
+        Monitor(id: "uptime", monitor_kind: Uptime),
+        Team(id: "team", members: [Person(id: "member")]),
+        Person(id: "person"),
+        Subscription(id: "subscription"),
         Generic(id: "generic"),
     ])"#;
 
@@ -484,6 +541,45 @@ Estate([
     }
 
     #[test]
+    fn a_cloud_holds_resources_that_hold_things_of_their_own() {
+        let text = r#"Estate([
+            Cloud(id: "aws", provider: "AWS", resources: [
+                Vm(id: "bastion", services: [Ssh()]),
+                Cluster(id: "eks", namespaces: [Namespace(id: "shop")]),
+                Bucket(id: "assets"),
+            ]),
+            Cloud(id: "gcp", resources: [Bucket(id: "assets")]),
+            Link(from: "aws/assets", to: "gcp/assets", label: "copied to"),
+        ])"#;
+        let estate = Estate::from_ron(text).unwrap();
+        assert_eq!(Estate::from_ron(&estate.to_ron()).unwrap(), estate);
+
+        let (graph, problems) = crate::graph::Graph::build(&estate);
+        assert_eq!(problems, Vec::new());
+        let paths: Vec<&str> = graph.nodes.iter().map(|node| node.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "aws",
+                "aws/bastion",
+                "aws/bastion/ssh",
+                "aws/eks",
+                "aws/eks/shop",
+                "aws/assets",
+                "gcp",
+                "gcp/assets",
+            ]
+        );
+        assert_eq!(graph.links.len(), 1);
+
+        // A cloud doesn't hold what isn't a resource.
+        assert!(
+            Estate::from_ron(r#"Estate([Cloud(id: "aws", resources: [Person(id: "ada")])])"#)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_kind_with_variants_says_which_it_is() {
         let (graph, _) = crate::graph::Graph::build(&Estate::from_ron(EVERY_KIND).unwrap());
         let kind = |path: &str| {
@@ -500,6 +596,8 @@ Estate([
         assert_eq!(kind("domain/@"), "MX record");
         assert_eq!(kind("cluster/ns/cron"), "CronJob");
         assert_eq!(kind("registry"), "Container registry");
+        assert_eq!(kind("uptime"), "Uptime check");
+        assert_eq!(kind("key"), "SSH key");
     }
 
     #[test]

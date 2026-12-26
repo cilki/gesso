@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A monitor: a screen with a trace running across it. -->
+
+  <!-- Stand -->
+  <path d="M27 48 L37 48 L39 57 L25 57 Z" fill="#0e7490"/>
+  <path d="M18 58 L46 58" fill="none" stroke="#67e8f9" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Screen -->
+  <rect x="4" y="7" width="56" height="42" rx="4" fill="#083344" stroke="#67e8f9" stroke-width="2"/>
+  <path d="M10 30 L20 30 L25 18 L33 40 L39 25 L42 30 L54 30" fill="none" stroke="#22d3ee" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

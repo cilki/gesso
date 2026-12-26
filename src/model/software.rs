@@ -103,7 +103,7 @@ impl Entity for Component {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Database {
-    /// Names this database in link paths. Unique among the top-level elements.
+    /// Names this database in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -138,7 +138,7 @@ impl Entity for Database {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bucket {
-    /// Names this bucket in link paths. Unique among the top-level elements.
+    /// Names this bucket in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -173,7 +173,7 @@ impl Entity for Bucket {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Queue {
-    /// Names this queue in link paths. Unique among the top-level elements.
+    /// Names this queue in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -245,7 +245,7 @@ impl Entity for Api {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
-    /// Names this cache in link paths. Unique among the top-level elements.
+    /// Names this cache in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -281,7 +281,7 @@ impl Entity for Cache {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
-    /// Names this registry in link paths. Unique among the top-level elements.
+    /// Names this registry in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -334,7 +334,7 @@ impl Entity for Registry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Function {
-    /// Names this function in link paths. Unique among the top-level elements.
+    /// Names this function in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
@@ -373,7 +373,7 @@ impl Entity for Function {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pipeline {
-    /// Names this pipeline in link paths. Unique among the top-level elements.
+    /// Names this pipeline in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]
