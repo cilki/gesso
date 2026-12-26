@@ -11,6 +11,7 @@
 //! use [`Graph::find`](crate::graph::Graph::find) and [`GoTo`] directly.
 
 use crate::estate::{EstateGraph, GoTo};
+use crate::input::hotkey;
 use crate::ui::Activate;
 use crate::ui::gating::{BlocksWorldInput, UiPointerState};
 use crate::ui::icon::IconCache;
@@ -18,6 +19,7 @@ use crate::ui::text_input::text_input;
 use crate::ui::theme::{Role, Theme, ThemedBg};
 use crate::ui::widgets::{column, panel, row, text};
 use crate::ui::z;
+use bevy::input::keyboard::KeyboardInput;
 use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -84,17 +86,21 @@ fn open_find(
     mut commands: Commands,
     theme: Res<Theme>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    mut presses: MessageReader<KeyboardInput>,
     ui_pointer: Res<UiPointerState>,
     mut focus: ResMut<InputFocus>,
     mut finding: ResMut<Finding>,
 ) {
-    if finding.open.is_some() || ui_pointer.wants_keyboard {
-        return;
-    }
     let ctrl = keyboard.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    let asked =
-        keyboard.just_pressed(KeyCode::Slash) || (ctrl && keyboard.just_pressed(KeyCode::KeyF));
-    if !asked {
+    // Read whether or not the box can open: left unread, a `/` typed into a field
+    // would open it once the field has gone.
+    let asked = presses
+        .read()
+        .filter_map(hotkey)
+        .filter(|&key| key == '/' || (ctrl && key == 'f'))
+        .count()
+        > 0;
+    if !asked || finding.open.is_some() || ui_pointer.wants_keyboard {
         return;
     }
 
@@ -322,6 +328,7 @@ fn show_results(
 mod tests {
     use super::*;
     use crate::graph::Graph;
+    use crate::input::test_hotkey::press as key_press;
     use crate::model::Estate;
 
     /// `steer_find` alone, with the box open on three results, the second row
@@ -357,6 +364,55 @@ mod tests {
         world.spawn((ResultRow(1), Hovered(true)));
         world.spawn((ResultRow(2), Hovered(false)));
         app
+    }
+
+    /// `open_find` alone, with the box closed.
+    fn closed() -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<UiPointerState>()
+            .init_resource::<InputFocus>()
+            .init_resource::<Theme>()
+            .init_resource::<Finding>()
+            .add_message::<KeyboardInput>()
+            .add_systems(Update, open_find);
+        app
+    }
+
+    fn opens(app: &mut App, key_code: KeyCode, typed: &str) -> bool {
+        app.world_mut().write_message(key_press(key_code, typed));
+        app.update();
+        app.world().resource::<Finding>().open.is_some()
+    }
+
+    #[test]
+    fn the_key_that_types_a_slash_opens_the_box() {
+        assert!(opens(&mut closed(), KeyCode::Slash, "/"));
+        // On a German keyboard that is Shift+7, and `-` is where a US one has
+        // the slash.
+        assert!(opens(&mut closed(), KeyCode::Digit7, "/"));
+        assert!(!opens(&mut closed(), KeyCode::Slash, "-"));
+
+        let mut app = closed();
+        assert!(!opens(&mut app, KeyCode::KeyF, "f"));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ControlLeft);
+        assert!(opens(&mut app, KeyCode::KeyF, "f"));
+    }
+
+    #[test]
+    fn a_slash_typed_into_a_field_doesnt_open_the_box_afterwards() {
+        let mut app = closed();
+        app.world_mut()
+            .resource_mut::<UiPointerState>()
+            .wants_keyboard = true;
+        assert!(!opens(&mut app, KeyCode::Slash, "/"));
+        app.world_mut()
+            .resource_mut::<UiPointerState>()
+            .wants_keyboard = false;
+        app.update();
+        assert!(app.world().resource::<Finding>().open.is_none());
     }
 
     fn chosen(app: &App) -> usize {

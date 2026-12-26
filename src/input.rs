@@ -1,5 +1,5 @@
-//! Camera input for the world view: panning, zooming, and the diagnostics
-//! overlay toggle.
+//! Input for the world view: panning, zooming, the diagnostics overlay toggle,
+//! and which hotkey a key press is.
 
 use crate::drag::Dragging;
 use crate::node::WorldView;
@@ -8,6 +8,7 @@ use crate::ui::gating::UiPointerState;
 use bevy::input::touch::TouchPhase;
 use bevy::{
     dev_tools::diagnostics_overlay::DiagnosticsOverlay,
+    input::keyboard::{Key, KeyboardInput},
     input::mouse::{MouseButtonInput, MouseWheel},
     prelude::*,
     window::PrimaryWindow,
@@ -22,6 +23,40 @@ pub fn view_scale(view: &Query<&Projection, With<WorldView>>) -> f32 {
         Ok(Projection::Orthographic(ortho)) => ortho.scale,
         _ => 1.0,
     }
+}
+
+/// The hotkey `press` is, for a hotkey named by a character: what the key types
+/// on the keyboard layout in use, in lower case. `None` for a release, a repeat
+/// of a key held down, and a key that types nothing.
+///
+/// A [`KeyCode`] is a place on the keyboard rather than a character, and says
+/// what a US keyboard has there: `KeyCode::Slash` is `-` on a German one.
+///
+/// A layout for another script (Cyrillic, Greek) has no key for a Latin letter,
+/// so a key there is the letter a US keyboard has in its place.
+pub fn hotkey(press: &KeyboardInput) -> Option<char> {
+    if !press.state.is_pressed() || press.repeat {
+        return None;
+    }
+    let Key::Character(typed) = &press.logical_key else {
+        return None;
+    };
+    let typed = typed.chars().next()?;
+    // Where the Latin letters end: an `é` is a key of its own, not a stand-in.
+    if typed < '\u{250}' {
+        return Some(typed.to_ascii_lowercase());
+    }
+    Some(match press.key_code {
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyW => 'w',
+        _ => return None,
+    })
 }
 
 #[derive(Resource, Default)]
@@ -255,6 +290,67 @@ pub fn toggle_diagnostics_overlay(
         commands.entity(entity).despawn();
     } else {
         commands.spawn(DiagnosticsOverlay::fps());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hotkey {
+    use super::*;
+    use bevy::input::ButtonState;
+
+    /// A press of the key at `key_code`, which types `typed`.
+    pub(crate) fn press(key_code: KeyCode, typed: &str) -> KeyboardInput {
+        KeyboardInput {
+            key_code,
+            logical_key: Key::Character(typed.into()),
+            state: ButtonState::Pressed,
+            text: Some(typed.into()),
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        }
+    }
+
+    #[test]
+    fn a_hotkey_is_the_character_typed_wherever_its_key_is() {
+        for (layout, key_code, typed, is) in [
+            ("US", KeyCode::Slash, "/", '/'),
+            ("German", KeyCode::Digit7, "/", '/'),
+            ("German", KeyCode::Slash, "-", '-'),
+            ("Dvorak", KeyCode::KeyP, "l", 'l'),
+            ("caps lock", KeyCode::KeyH, "H", 'h'),
+            // Not the `w` a US keyboard has there.
+            ("bepo", KeyCode::KeyW, "é", 'é'),
+            ("Russian", KeyCode::KeyH, "р", 'h'),
+            ("Greek", KeyCode::KeyL, "λ", 'l'),
+        ] {
+            assert_eq!(hotkey(&press(key_code, typed)), Some(is), "{layout}");
+        }
+    }
+
+    #[test]
+    fn only_the_press_of_a_key_that_types_something_is_a_hotkey() {
+        let h = press(KeyCode::KeyH, "h");
+        assert_eq!(
+            hotkey(&KeyboardInput {
+                repeat: true,
+                ..h.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            hotkey(&KeyboardInput {
+                state: ButtonState::Released,
+                ..h.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            hotkey(&KeyboardInput {
+                logical_key: Key::Escape,
+                ..h
+            }),
+            None
+        );
     }
 }
 

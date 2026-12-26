@@ -13,7 +13,7 @@
 //! so every kind of node is covered by one host.
 
 use crate::drag::is_visible;
-use crate::input::view_scale;
+use crate::input::{hotkey, view_scale};
 use crate::node::{
     NodeHitbox, NodeId, NodeIdentity, PanelIcon, PanelPinned, Selected, SubNode, WorldView,
 };
@@ -26,6 +26,7 @@ use crate::ui::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedButton};
 use crate::ui::widgets::{column, row, text};
 use crate::ui::z;
 use bevy::image::Image;
+use bevy::input::keyboard::KeyboardInput;
 use bevy::picking::Pickable;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -178,13 +179,13 @@ impl Plugin for NodePanelPlugin {
 /// Toggle panel visibility with `P` (unless a text field is focused).
 pub fn toggle_panels(
     ui_pointer: Res<UiPointerState>,
-    keyboard: Res<ButtonInput<KeyCode>>,
+    mut presses: MessageReader<KeyboardInput>,
     mut visible: ResMut<PanelsVisible>,
 ) {
-    if ui_pointer.wants_keyboard {
-        return;
-    }
-    if keyboard.just_pressed(KeyCode::KeyP) {
+    // Read whether or not it is wanted: left unread, a `p` typed into a field
+    // would be the hotkey once the field has gone.
+    let pressed = presses.read().filter_map(hotkey).filter(|&key| key == 'p');
+    if pressed.count() > 0 && !ui_pointer.wants_keyboard {
         visible.0 = !visible.0;
     }
 }

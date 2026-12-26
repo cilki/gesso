@@ -10,7 +10,8 @@
 //! With nothing selected, any of them but `-` selects the node nearest the
 //! middle of the view, and `-` closes the composite opened last and selects
 //! it. A key held with Ctrl, Alt, Super or Shift is left alone, and so is
-//! everything while a text field has the keyboard.
+//! everything while a text field has the keyboard. The keys are the ones that type
+//! these characters, wherever the keyboard layout has them ([`hotkey`]).
 //!
 //! Anything else that offers the motions asks for one with [`MotionRequest`], as
 //! [`crate::menu`] does for a touch screen.
@@ -25,8 +26,10 @@ use crate::drag::{is_visible, select_only};
 use crate::estate::{CameraFlight, EstateGraph, EstateNode, GoTo, Opened};
 use crate::estate_layout::Slot;
 use crate::graph::Graph;
+use crate::input::hotkey;
 use crate::node::{Selected, WorldView};
 use crate::ui::gating::UiPointerState;
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
 
 /// A way of moving the selection.
@@ -47,17 +50,19 @@ pub enum Motion {
 }
 
 impl Motion {
-    /// The motion a key stands for.
-    pub fn of_key(key: KeyCode) -> Option<Self> {
-        Some(match key {
-            KeyCode::KeyH => Self::Left,
-            KeyCode::KeyJ => Self::Down,
-            KeyCode::KeyK => Self::Up,
-            KeyCode::KeyL => Self::Right,
-            KeyCode::KeyW => Self::Next,
-            KeyCode::KeyB => Self::Previous,
-            KeyCode::Enter | KeyCode::NumpadEnter => Self::In,
-            KeyCode::Minus | KeyCode::NumpadSubtract => Self::Out,
+    /// The motion a key press stands for.
+    pub fn of_key(press: &KeyboardInput) -> Option<Self> {
+        if press.logical_key == Key::Enter {
+            return (press.state.is_pressed() && !press.repeat).then_some(Self::In);
+        }
+        Some(match hotkey(press)? {
+            'h' => Self::Left,
+            'j' => Self::Down,
+            'k' => Self::Up,
+            'l' => Self::Right,
+            'w' => Self::Next,
+            'b' => Self::Previous,
+            '-' => Self::Out,
             _ => return None,
         })
     }
@@ -194,6 +199,7 @@ pub fn move_selection(
     mut request: ResMut<MotionRequest>,
     ui_pointer: Res<UiPointerState>,
     keyboard: Res<ButtonInput<KeyCode>>,
+    mut presses: MessageReader<KeyboardInput>,
     graph: Res<EstateGraph>,
     mut opened: ResMut<Opened>,
     mut going: ResMut<GoTo>,
@@ -202,6 +208,9 @@ pub fn move_selection(
     selected: Query<Entity, With<Selected>>,
     nodes: Query<(Entity, &EstateNode, &Slot, Option<&Visibility>)>,
 ) {
+    // Read whether or not they are wanted: left unread, a key typed into a field
+    // would be a motion once the field has gone.
+    let pressed = presses.read().filter_map(Motion::of_key).last();
     let keys_are_taken = ui_pointer.wants_keyboard
         || keyboard.any_pressed([
             KeyCode::ControlLeft,
@@ -213,12 +222,11 @@ pub fn move_selection(
             KeyCode::ShiftLeft,
             KeyCode::ShiftRight,
         ]);
-    let Some(motion) = request.0.take().or_else(|| {
-        keyboard
-            .get_just_pressed()
-            .filter(|_| !keys_are_taken)
-            .find_map(|key| Motion::of_key(*key))
-    }) else {
+    let Some(motion) = request
+        .0
+        .take()
+        .or_else(|| pressed.filter(|_| !keys_are_taken))
+    else {
         return;
     };
 

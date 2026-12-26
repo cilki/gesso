@@ -2217,7 +2217,9 @@ mod test_estate {
     /// The plugin in a windowless app, drawing `text`.
     mod in_an_app {
         use super::*;
+        use crate::input::test_hotkey::press;
         use bevy::ecs::system::RunSystemOnce;
+        use bevy::input::keyboard::{Key, KeyboardInput};
         use bevy::input::mouse::MouseScrollUnit;
         use bevy::input::touch::TouchPhase;
         use bevy::time::TimeUpdateStrategy;
@@ -2260,6 +2262,7 @@ mod test_estate {
                 .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
                 .init_asset::<Svg>()
                 .add_message::<MouseWheel>()
+                .add_message::<KeyboardInput>()
                 .init_resource::<UiPointerState>()
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<ButtonInput<KeyCode>>()
@@ -3050,15 +3053,19 @@ mod test_estate {
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
         }
 
-        /// Press `key` for one frame, and let go of it.
-        fn key(app: &mut App, key: KeyCode) {
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(key);
+        /// Press the key at `key_code`, which types `typed`, for one frame.
+        fn key(app: &mut App, key_code: KeyCode, typed: &str) {
+            app.world_mut().write_message(press(key_code, typed));
             app.update();
-            let mut keyboard = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keyboard.release(key);
-            keyboard.clear();
+        }
+
+        /// Press Enter for one frame.
+        fn enter(app: &mut App) {
+            app.world_mut().write_message(KeyboardInput {
+                logical_key: Key::Enter,
+                ..press(KeyCode::Enter, "\r")
+            });
+            app.update();
         }
 
         #[test]
@@ -3069,7 +3076,7 @@ mod test_estate {
             assert_eq!(selected(&mut app), ["shop"]);
 
             // In: the first thing inside is selected.
-            key(&mut app, KeyCode::Enter);
+            enter(&mut app);
             for _ in 0..3 {
                 app.update();
             }
@@ -3077,12 +3084,13 @@ mod test_estate {
             assert_eq!(selected(&mut app), ["shop/api"]);
 
             // Across, to what is beside it inside the same thing.
-            key(&mut app, KeyCode::KeyW);
+            key(&mut app, KeyCode::KeyW, "w");
             app.update();
             assert_eq!(selected(&mut app), ["shop/worker"]);
 
-            // Out: what it was inside is closed and selected.
-            key(&mut app, KeyCode::Minus);
+            // Out: what it was inside is closed and selected. This `-` is a
+            // German keyboard's, where a US one has `/`.
+            key(&mut app, KeyCode::Slash, "-");
             for _ in 0..3 {
                 app.update();
             }
@@ -3115,7 +3123,11 @@ mod test_estate {
             app.world_mut()
                 .resource_mut::<UiPointerState>()
                 .wants_keyboard = true;
-            key(&mut app, KeyCode::Enter);
+            enter(&mut app);
+            // Nor are they made once the field has gone.
+            app.world_mut()
+                .resource_mut::<UiPointerState>()
+                .wants_keyboard = false;
             for _ in 0..3 {
                 app.update();
             }
