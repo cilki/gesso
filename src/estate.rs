@@ -2499,8 +2499,10 @@ mod test_estate {
     mod in_an_app {
         use super::*;
         use crate::drag::test_drag::{card, spawn_view};
+        use crate::input::test_hotkey::press;
         use crate::ui::node_panel::Verbosity;
         use bevy::ecs::system::RunSystemOnce;
+        use bevy::input::keyboard::{Key, KeyboardInput};
         use bevy::input::mouse::MouseScrollUnit;
         use bevy::input::touch::TouchPhase;
         use bevy::time::TimeUpdateStrategy;
@@ -2543,6 +2545,7 @@ mod test_estate {
                 .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
                 .init_asset::<Svg>()
                 .add_message::<MouseWheel>()
+                .add_message::<KeyboardInput>()
                 .init_resource::<UiPointerState>()
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<ButtonInput<KeyCode>>()
@@ -3582,14 +3585,29 @@ mod test_estate {
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
         }
 
-        /// Press `key` for one frame, and let go of it.
-        fn key(app: &mut App, key: KeyCode) {
+        /// Press the key at `key_code`, which types `typed`, for one frame.
+        fn key(app: &mut App, key_code: KeyCode, typed: &str) {
+            app.world_mut().write_message(press(key_code, typed));
+            app.update();
+        }
+
+        /// Press Enter for one frame.
+        fn enter(app: &mut App) {
+            app.world_mut().write_message(KeyboardInput {
+                logical_key: Key::Enter,
+                ..press(KeyCode::Enter, "\r")
+            });
+            app.update();
+        }
+
+        /// Press Escape for one frame, and let go of it.
+        fn escape(app: &mut App) {
             app.world_mut()
                 .resource_mut::<ButtonInput<KeyCode>>()
-                .press(key);
+                .press(KeyCode::Escape);
             app.update();
             let mut keyboard = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keyboard.release(key);
+            keyboard.release(KeyCode::Escape);
             keyboard.clear();
         }
 
@@ -3601,7 +3619,7 @@ mod test_estate {
             assert_eq!(selected(&mut app), ["shop"]);
 
             // In: the first thing inside is selected.
-            key(&mut app, KeyCode::Enter);
+            enter(&mut app);
             for _ in 0..3 {
                 app.update();
             }
@@ -3609,12 +3627,13 @@ mod test_estate {
             assert_eq!(selected(&mut app), ["shop/api"]);
 
             // Across, to what is beside it inside the same thing.
-            key(&mut app, KeyCode::KeyW);
+            key(&mut app, KeyCode::KeyW, "w");
             app.update();
             assert_eq!(selected(&mut app), ["shop/worker"]);
 
-            // Out: what it was inside is closed and selected.
-            key(&mut app, KeyCode::Minus);
+            // Out: what it was inside is closed and selected. This `-` is a
+            // German keyboard's, where a US one has `/`.
+            key(&mut app, KeyCode::Slash, "-");
             for _ in 0..3 {
                 app.update();
             }
@@ -3664,7 +3683,7 @@ mod test_estate {
             app.update();
             assert_eq!(sheets(&mut app), ["shop/api"]);
 
-            key(&mut app, KeyCode::Escape);
+            escape(&mut app);
             app.update();
             assert!(sheets(&mut app).is_empty());
             assert_eq!(selected(&mut app), ["shop/api"]);
@@ -3672,11 +3691,11 @@ mod test_estate {
             // On to the next node, whose own sheet comes up, and back again to
             // the one that was put away.
             for path in ["shop/worker", "shop/api"] {
-                key(&mut app, KeyCode::KeyW);
+                key(&mut app, KeyCode::KeyW, "w");
                 app.update();
                 assert_eq!(selected(&mut app), [path]);
                 assert_eq!(sheets(&mut app), [path]);
-                key(&mut app, KeyCode::Escape);
+                escape(&mut app);
                 app.update();
             }
 
@@ -3711,7 +3730,7 @@ mod test_estate {
             }
 
             for left in [&["shop", "web"][..], &["web"], &[]] {
-                key(&mut app, KeyCode::Escape);
+                escape(&mut app);
                 app.update();
                 assert_eq!(sheets(&mut app), left);
             }
@@ -3735,7 +3754,7 @@ mod test_estate {
             app.update();
             assert!(sheets(&mut app).is_empty());
 
-            key(&mut app, KeyCode::Escape);
+            escape(&mut app);
             app.update();
             assert_eq!(sheets(&mut app), ["web"]);
         }
@@ -3765,7 +3784,11 @@ mod test_estate {
             app.world_mut()
                 .resource_mut::<UiPointerState>()
                 .wants_keyboard = true;
-            key(&mut app, KeyCode::Enter);
+            enter(&mut app);
+            // Nor are they made once the field has gone.
+            app.world_mut()
+                .resource_mut::<UiPointerState>()
+                .wants_keyboard = false;
             for _ in 0..3 {
                 app.update();
             }

@@ -617,6 +617,7 @@ fn capture(
 #[cfg(test)]
 mod test_view {
     use super::*;
+    use bevy::input::keyboard::KeyboardInput;
     use bevy::input::mouse::MouseWheel;
     use bevy::time::TimeUpdateStrategy;
     use bevy_svg::prelude::Svg;
@@ -654,6 +655,7 @@ mod test_view {
             // The sprite plugin's doing in the program.
             .register_required_components::<Mesh2d, Visibility>()
             .add_message::<MouseWheel>()
+            .add_message::<KeyboardInput>()
             .init_resource::<UiPointerState>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<ButtonInput<KeyCode>>()

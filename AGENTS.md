@@ -67,6 +67,10 @@ depth.
   window the full-screen panel of what it selects has the keyboard until Escape
   puts it away (`estate::put_sheet_away`), which leaves the node selected: with
   nothing selected, the next motion would go straight back to the same node.
+- A hotkey named by a character (`/`, `-`, `h`, `p`) is matched with
+  `input::hotkey`, by what the key types. `KeyCode::Slash` is where a US keyboard
+  has `/`, which is `-` on a German one. Read the presses even in a frame that
+  won't use them, or a key typed into a field acts once the field is gone.
 - `menu::MotionMenuPlugin` is the same motions as buttons, for a touch screen: a
   finger held still opens it (or a right-click), selecting the node under it.
   The buttons name their keys while `menu::KeyboardPresent`, which is a guess:
