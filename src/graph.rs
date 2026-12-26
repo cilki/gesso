@@ -146,6 +146,7 @@ impl Graph {
             details: entity
                 .details()
                 .into_iter()
+                .filter(|(_, value)| !value.is_empty())
                 .map(|(label, value)| (label.to_string(), value))
                 .collect(),
         };
@@ -465,6 +466,22 @@ mod test_graph {
         // description that mentions it, though the description is first in the
         // file.
         assert_eq!(found(&graph, "api"), ["shop/api", "rapid", "gateway"]);
+    }
+
+    #[test]
+    fn a_detail_that_is_not_written_has_no_row() {
+        let (graph, _) = build(
+            r#"Estate([
+                Network(id: "lan", cidr: "10.0.0.0/24"),
+                Network(id: "iot", vlan: 20),
+                Network(id: "bare"),
+            ])"#,
+        );
+        let details = |path: &str| graph.node(path).unwrap().details.clone();
+        let row = |label: &str, value: &str| (label.to_string(), value.to_string());
+        assert_eq!(details("lan"), [row("CIDR", "10.0.0.0/24")]);
+        assert_eq!(details("iot"), [row("VLAN", "20")]);
+        assert_eq!(details("bare"), []);
     }
 
     #[test]

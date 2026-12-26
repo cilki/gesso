@@ -1,6 +1,6 @@
 //! Storage: disks and shares, and the backups of what is on them.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// Storage that is mounted: a disk, a RAID array, a ZFS dataset, a network file
@@ -36,10 +36,7 @@ impl Entity for Volume {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        detail(&mut rows, "Size", &self.size);
-        rows
+        vec![("Engine", self.engine.clone()), ("Size", self.size.clone())]
     }
 }
 
@@ -80,10 +77,10 @@ impl Entity for Backup {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        detail(&mut rows, "Schedule", &self.schedule);
-        detail(&mut rows, "Retention", &self.retention);
-        rows
+        vec![
+            ("Engine", self.engine.clone()),
+            ("Schedule", self.schedule.clone()),
+            ("Retention", self.retention.clone()),
+        ]
     }
 }

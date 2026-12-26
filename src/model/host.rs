@@ -2,7 +2,7 @@
 
 use super::guest::Guest;
 use super::service::Service;
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// A machine: a server, a workstation, a phone.
@@ -125,11 +125,11 @@ impl Entity for Host {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Address", &self.address);
-        detail(&mut rows, "System", self.os.label());
-        detail(&mut rows, "Class", self.class.label());
-        rows
+        vec![
+            ("Address", self.address.clone()),
+            ("System", self.os.label().to_string()),
+            ("Class", self.class.label().to_string()),
+        ]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {

@@ -208,6 +208,7 @@ pub trait Entity {
     fn icon(&self) -> String;
 
     /// The fields worth showing in this entity's panel, as label and value.
+    /// One with an empty value is left out of the [`Graph`](crate::graph::Graph).
     fn details(&self) -> Vec<(&'static str, String)> {
         Vec::new()
     }
@@ -237,11 +238,17 @@ macro_rules! common_fields {
 }
 pub(crate) use common_fields;
 
-/// Pushes a detail row unless the value is empty.
-pub(crate) fn detail(rows: &mut Vec<(&'static str, String)>, label: &'static str, value: &str) {
-    if !value.is_empty() {
-        rows.push((label, value.to_string()));
+/// The value of a detail whose field is a number, where 0 is not written.
+pub(crate) fn unless_zero(number: impl Into<u32>) -> String {
+    match number.into() {
+        0 => String::new(),
+        number => number.to_string(),
     }
+}
+
+/// The [`Entity::children`] of an entity that holds one kind of thing.
+pub(crate) fn entities<E: Entity>(children: &[E]) -> Vec<&dyn Entity> {
+    children.iter().map(|child| child as &dyn Entity).collect()
 }
 
 /// Why a file could not be read as an [`Estate`].

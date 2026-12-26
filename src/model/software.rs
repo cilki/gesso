@@ -1,6 +1,6 @@
 //! Software: repositories, what they're made of, and what they depend on.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields, entities};
 use serde::{Deserialize, Serialize};
 
 /// A source code repository.
@@ -39,16 +39,11 @@ impl Entity for Repository {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "URL", &self.url);
-        rows
+        vec![("URL", self.url.clone())]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.components
-            .iter()
-            .map(|component| component as &dyn Entity)
-            .collect()
+        entities(&self.components)
     }
 }
 
@@ -86,16 +81,11 @@ impl Entity for Component {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Path", &self.path);
-        rows
+        vec![("Path", self.path.clone())]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.components
-            .iter()
-            .map(|component| component as &dyn Entity)
-            .collect()
+        entities(&self.components)
     }
 }
 
@@ -128,9 +118,7 @@ impl Entity for Database {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        rows
+        vec![("Engine", self.engine.clone())]
     }
 }
 
@@ -163,9 +151,7 @@ impl Entity for Bucket {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Provider", &self.provider);
-        rows
+        vec![("Provider", self.provider.clone())]
     }
 }
 
@@ -198,9 +184,7 @@ impl Entity for Queue {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        rows
+        vec![("Engine", self.engine.clone())]
     }
 }
 
@@ -234,9 +218,7 @@ impl Entity for Api {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "URL", &self.url);
-        rows
+        vec![("URL", self.url.clone())]
     }
 }
 
@@ -270,9 +252,7 @@ impl Entity for Cache {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        rows
+        vec![("Engine", self.engine.clone())]
     }
 }
 
@@ -323,9 +303,7 @@ impl Entity for Registry {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "URL", &self.url);
-        rows
+        vec![("URL", self.url.clone())]
     }
 }
 
@@ -362,10 +340,10 @@ impl Entity for Function {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Runtime", &self.runtime);
-        detail(&mut rows, "Provider", &self.provider);
-        rows
+        vec![
+            ("Runtime", self.runtime.clone()),
+            ("Provider", self.provider.clone()),
+        ]
     }
 }
 
@@ -401,9 +379,9 @@ impl Entity for Pipeline {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Provider", &self.provider);
-        detail(&mut rows, "URL", &self.url);
-        rows
+        vec![
+            ("Provider", self.provider.clone()),
+            ("URL", self.url.clone()),
+        ]
     }
 }

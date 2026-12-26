@@ -1,6 +1,6 @@
 //! Organization: the people behind an estate, and what they pay for.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields, entities};
 use serde::{Deserialize, Serialize};
 
 /// A group of people who look after something together.
@@ -37,16 +37,11 @@ impl Entity for Team {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Contact", &self.contact);
-        rows
+        vec![("Contact", self.contact.clone())]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.members
-            .iter()
-            .map(|member| member as &dyn Entity)
-            .collect()
+        entities(&self.members)
     }
 }
 
@@ -82,10 +77,10 @@ impl Entity for Person {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Role", &self.role);
-        detail(&mut rows, "Contact", &self.contact);
-        rows
+        vec![
+            ("Role", self.role.clone()),
+            ("Contact", self.contact.clone()),
+        ]
     }
 }
 
@@ -128,11 +123,11 @@ impl Entity for Subscription {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Vendor", &self.vendor);
-        detail(&mut rows, "Plan", &self.plan);
-        detail(&mut rows, "Cost", &self.cost);
-        detail(&mut rows, "Renews", &self.renews);
-        rows
+        vec![
+            ("Vendor", self.vendor.clone()),
+            ("Plan", self.plan.clone()),
+            ("Cost", self.cost.clone()),
+            ("Renews", self.renews.clone()),
+        ]
     }
 }

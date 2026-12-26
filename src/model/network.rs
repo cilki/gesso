@@ -1,7 +1,7 @@
 //! The network: address ranges, domain names, and what sits in front of
 //! services or keeps traffic away from them.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields, entities, unless_zero};
 use serde::{Deserialize, Serialize};
 
 /// A network: a LAN, a VLAN, a VPC, a subnet, a VPN.
@@ -41,13 +41,11 @@ impl Entity for Network {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "CIDR", &self.cidr);
-        if self.vlan != 0 {
-            rows.push(("VLAN", self.vlan.to_string()));
-        }
-        detail(&mut rows, "Gateway", &self.gateway);
-        rows
+        vec![
+            ("CIDR", self.cidr.clone()),
+            ("VLAN", unless_zero(self.vlan)),
+            ("Gateway", self.gateway.clone()),
+        ]
     }
 }
 
@@ -89,17 +87,14 @@ impl Entity for Domain {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Registrar", &self.registrar);
-        detail(&mut rows, "Expires", &self.expires);
-        rows
+        vec![
+            ("Registrar", self.registrar.clone()),
+            ("Expires", self.expires.clone()),
+        ]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.records
-            .iter()
-            .map(|record| record as &dyn Entity)
-            .collect()
+        entities(&self.records)
     }
 }
 
@@ -177,12 +172,11 @@ impl Entity for Record {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = vec![("Type", self.record_type.label().to_string())];
-        detail(&mut rows, "Value", &self.value);
-        if self.ttl != 0 {
-            rows.push(("TTL", self.ttl.to_string()));
-        }
-        rows
+        vec![
+            ("Type", self.record_type.label().to_string()),
+            ("Value", self.value.clone()),
+            ("TTL", unless_zero(self.ttl)),
+        ]
     }
 }
 
@@ -244,9 +238,7 @@ impl Entity for Proxy {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Provider", &self.provider);
-        rows
+        vec![("Provider", self.provider.clone())]
     }
 }
 
@@ -283,9 +275,9 @@ impl Entity for Firewall {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        detail(&mut rows, "Rules", &self.rules.join(", "));
-        rows
+        vec![
+            ("Engine", self.engine.clone()),
+            ("Rules", self.rules.join(", ")),
+        ]
     }
 }

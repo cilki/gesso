@@ -5,7 +5,7 @@
 //! `port`, which can be left out when the service listens where the protocol
 //! usually does.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// A service a host runs, named by the protocol it speaks.
@@ -124,9 +124,9 @@ macro_rules! protocol {
             }
 
             fn details(&self) -> Vec<(&'static str, String)> {
-                let extras: fn(&$type, &mut Vec<(&'static str, String)>) = $extras;
+                let extras: fn(&$type) -> Vec<(&'static str, String)> = $extras;
                 let mut rows = vec![("Port", self.effective_port().to_string())];
-                extras(self, &mut rows);
+                rows.extend(extras(self));
                 rows
             }
         }
@@ -160,12 +160,12 @@ protocol!(
     "HTTP",
     "http",
     |service| if service.tls { 443 } else { 80 },
-    |service, rows| tls(rows, service.tls)
+    |service| vec![tls(service.tls)]
 );
 
-/// Pushes the row saying whether a service speaks TLS.
-fn tls(rows: &mut Vec<(&'static str, String)>, tls: bool) {
-    rows.push(("TLS", if tls { "yes" } else { "no" }.to_string()));
+/// The row saying whether a service speaks TLS.
+fn tls(tls: bool) -> (&'static str, String) {
+    ("TLS", if tls { "yes" } else { "no" }.to_string())
 }
 
 /// Remote shell access.
@@ -186,7 +186,7 @@ pub struct Ssh {
     pub port: u16,
 }
 
-protocol!(Ssh, "SSH", "ssh", |_| 22, |_, _| {});
+protocol!(Ssh, "SSH", "ssh", |_| 22, |_| vec![]);
 
 /// Windows remote desktop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -206,7 +206,7 @@ pub struct Rdp {
     pub port: u16,
 }
 
-protocol!(Rdp, "RDP", "rdp", |_| 3389, |_, _| {});
+protocol!(Rdp, "RDP", "rdp", |_| 3389, |_| vec![]);
 
 /// VNC remote desktop.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -226,7 +226,7 @@ pub struct Vnc {
     pub port: u16,
 }
 
-protocol!(Vnc, "VNC", "vnc", |_| 5900, |_, _| {});
+protocol!(Vnc, "VNC", "vnc", |_| 5900, |_| vec![]);
 
 /// Windows file sharing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -249,11 +249,10 @@ pub struct Smb {
     pub shares: Vec<String>,
 }
 
-protocol!(Smb, "SMB", "smb", |_| 445, |service, rows| detail(
-    rows,
+protocol!(Smb, "SMB", "smb", |_| 445, |service| vec![(
     "Shares",
-    &service.shares.join(", ")
-));
+    service.shares.join(", ")
+)]);
 
 /// NFS file sharing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -276,11 +275,10 @@ pub struct Nfs {
     pub exports: Vec<String>,
 }
 
-protocol!(Nfs, "NFS", "nfs", |_| 2049, |service, rows| detail(
-    rows,
+protocol!(Nfs, "NFS", "nfs", |_| 2049, |service| vec![(
     "Exports",
-    &service.exports.join(", ")
-));
+    service.exports.join(", ")
+)]);
 
 /// A Docker daemon's API.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -300,7 +298,7 @@ pub struct Docker {
     pub port: u16,
 }
 
-protocol!(Docker, "Docker", "docker", |_| 2376, |_, _| {});
+protocol!(Docker, "Docker", "docker", |_| 2376, |_| vec![]);
 
 /// A libvirt daemon managing virtual machines.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -320,7 +318,7 @@ pub struct Libvirt {
     pub port: u16,
 }
 
-protocol!(Libvirt, "libvirt", "libvirt", |_| 16509, |_, _| {});
+protocol!(Libvirt, "libvirt", "libvirt", |_| 16509, |_| vec![]);
 
 /// SNMP monitoring.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -340,7 +338,7 @@ pub struct Snmp {
     pub port: u16,
 }
 
-protocol!(Snmp, "SNMP", "snmp", |_| 161, |_, _| {});
+protocol!(Snmp, "SNMP", "snmp", |_| 161, |_| vec![]);
 
 /// A baseboard management controller.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -360,7 +358,7 @@ pub struct Ipmi {
     pub port: u16,
 }
 
-protocol!(Ipmi, "IPMI", "ipmi", |_| 623, |_, _| {});
+protocol!(Ipmi, "IPMI", "ipmi", |_| 623, |_| vec![]);
 
 /// A video stream, usually a camera's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -380,7 +378,7 @@ pub struct Rtsp {
     pub port: u16,
 }
 
-protocol!(Rtsp, "RTSP", "rtsp", |_| 554, |_, _| {});
+protocol!(Rtsp, "RTSP", "rtsp", |_| 554, |_| vec![]);
 
 /// An ONVIF camera's control interface.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -400,7 +398,7 @@ pub struct Onvif {
     pub port: u16,
 }
 
-protocol!(Onvif, "ONVIF", "onvif", |_| 80, |_, _| {});
+protocol!(Onvif, "ONVIF", "onvif", |_| 80, |_| vec![]);
 
 /// A UPS monitored over Network UPS Tools.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -420,7 +418,7 @@ pub struct Ups {
     pub port: u16,
 }
 
-protocol!(Ups, "UPS", "ups", |_| 3493, |_, _| {});
+protocol!(Ups, "UPS", "ups", |_| 3493, |_| vec![]);
 
 /// Wake-on-LAN.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -443,11 +441,10 @@ pub struct Wol {
     pub mac: String,
 }
 
-protocol!(Wol, "Wake-on-LAN", "wol", |_| 9, |service, rows| detail(
-    rows,
+protocol!(Wol, "Wake-on-LAN", "wol", |_| 9, |service| vec![(
     "MAC",
-    &service.mac
-));
+    service.mac.clone()
+)]);
 
 /// A DNS server: a resolver, or the authority for some zones.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -471,11 +468,10 @@ pub struct Dns {
     pub zones: Vec<String>,
 }
 
-protocol!(Dns, "DNS", "dns", |_| 53, |service, rows| detail(
-    rows,
+protocol!(Dns, "DNS", "dns", |_| 53, |service| vec![(
     "Zones",
-    &service.zones.join(", ")
-));
+    service.zones.join(", ")
+)]);
 
 /// A mail server accepting mail over SMTP.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -504,7 +500,7 @@ protocol!(
     "SMTP",
     "smtp",
     |service| if service.tls { 465 } else { 25 },
-    |service, rows| tls(rows, service.tls)
+    |service| vec![tls(service.tls)]
 );
 
 /// A mailbox server reached over IMAP.
@@ -533,7 +529,7 @@ protocol!(
     "IMAP",
     "imap",
     |service| if service.tls { 993 } else { 143 },
-    |service, rows| tls(rows, service.tls)
+    |service| vec![tls(service.tls)]
 );
 
 /// An MQTT broker.
@@ -565,10 +561,7 @@ protocol!(
     "MQTT",
     "mqtt",
     |service| if service.tls { 8883 } else { 1883 },
-    |service, rows| {
-        tls(rows, service.tls);
-        detail(rows, "Topics", &service.topics.join(", "));
-    }
+    |service| vec![tls(service.tls), ("Topics", service.topics.join(", "))]
 );
 
 /// A WireGuard VPN endpoint.
@@ -597,7 +590,7 @@ protocol!(
     "WireGuard",
     "wireguard",
     |_| 51820,
-    |service, rows| detail(rows, "Peers", &service.peers.join(", "))
+    |service| vec![("Peers", service.peers.join(", "))]
 );
 
 /// An LDAP directory.
@@ -629,10 +622,7 @@ protocol!(
     "LDAP",
     "ldap",
     |service| if service.tls { 636 } else { 389 },
-    |service, rows| {
-        tls(rows, service.tls);
-        detail(rows, "Base DN", &service.base_dn);
-    }
+    |service| vec![tls(service.tls), ("Base DN", service.base_dn.clone())]
 );
 
 /// An NTP time server.
@@ -653,7 +643,7 @@ pub struct Ntp {
     pub port: u16,
 }
 
-protocol!(Ntp, "NTP", "ntp", |_| 123, |_, _| {});
+protocol!(Ntp, "NTP", "ntp", |_| 123, |_| vec![]);
 
 /// A PostgreSQL server.
 ///
@@ -684,7 +674,7 @@ protocol!(
     "PostgreSQL",
     "postgres",
     |_| 5432,
-    |service, rows| detail(rows, "Databases", &service.databases.join(", "))
+    |service| vec![("Databases", service.databases.join(", "))]
 );
 
 /// A Redis server.
@@ -705,7 +695,7 @@ pub struct Redis {
     pub port: u16,
 }
 
-protocol!(Redis, "Redis", "redis", |_| 6379, |_, _| {});
+protocol!(Redis, "Redis", "redis", |_| 6379, |_| vec![]);
 
 #[cfg(test)]
 mod test_service {

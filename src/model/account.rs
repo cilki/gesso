@@ -1,6 +1,6 @@
 //! Accounts: identities on services.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// An account on some service.
@@ -35,9 +35,9 @@ impl Entity for Account {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Service", &self.service);
-        detail(&mut rows, "Username", &self.username);
-        rows
+        vec![
+            ("Service", self.service.clone()),
+            ("Username", self.username.clone()),
+        ]
     }
 }
