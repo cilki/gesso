@@ -202,32 +202,16 @@ impl Opened {
         &self.0
     }
 
-    /// The first open path that no longer names a composite of `graph` that can
-    /// be seen, which is what a reload can leave behind.
-    fn stale(&self, graph: &Graph) -> Option<&String> {
-        self.0.iter().find(|path| {
-            graph.index_of(path).is_none_or(|index| {
-                graph.nodes[index].children.is_empty()
-                    || graph
-                        .ancestors(index)
-                        .into_iter()
-                        .any(|ancestor| !self.is_open(&graph.nodes[ancestor].path))
-            })
-        })
-    }
-
-    /// Whether everything open is still there to be open in `graph`.
-    fn fits(&self, graph: &Graph) -> bool {
-        self.stale(graph).is_none()
-    }
-
-    /// Close whatever doesn't fit `graph`.
-    fn retain_fitting(&mut self, graph: &Graph) {
-        // Closing one path can strand another that was inside it, hence the
-        // loop.
-        while let Some(stale) = self.stale(graph).cloned() {
-            self.0.retain(|path| *path != stale);
-        }
+    /// Close whatever isn't on screen as a terrain, given the [`presence`] of
+    /// each node of `graph`. After a reload that is what is gone, has nothing
+    /// inside it any more, or is inside something that isn't open, none of
+    /// which has any say in what is on screen.
+    fn retain_shown(&mut self, graph: &Graph, presence: &[Presence]) {
+        self.0.retain(|path| {
+            graph
+                .index_of(path)
+                .is_some_and(|index| presence[index] == Presence::Terrain)
+        });
     }
 }
 
@@ -529,11 +513,12 @@ pub fn sync_estate(
     *pending = None;
 
     let graph = &graph.0;
+    let presence = presence(graph, &opened);
 
     if graph_changed {
-        if !opened.fits(graph) {
-            opened.bypass_change_detection().retain_fitting(graph);
-        }
+        opened
+            .bypass_change_detection()
+            .retain_shown(graph, &presence);
         moved.retain_in(graph);
 
         // A new key retires every panel built from the old graph.
@@ -572,7 +557,6 @@ pub fn sync_estate(
         }
     }
 
-    let presence = presence(graph, &opened);
     let moved = &*moved;
 
     // Where everything on screen is now, and as what.
@@ -946,12 +930,10 @@ impl LinkRoute {
 #[derive(Resource, Default, Debug, Clone, PartialEq)]
 pub struct LinkRoutes(pub Vec<LinkRoute>);
 
-/// The last routes worked out, and what from: routing is only done again when
-/// something has moved.
+/// The last routes worked out, and what the links on screen were placed from:
+/// routing is only done again when something has moved.
 #[derive(Default)]
 pub struct RouteCache {
-    obstacles: Vec<Rect>,
-    requests: Vec<Request>,
     routes: Vec<Option<Vec<Vec2>>>,
     /// Everything the links on screen were last placed from. While it stays
     /// the same, so does everything worked out from it, labels included.
@@ -1290,10 +1272,8 @@ pub fn place_links(
         .map(|(rect, ..)| *rect)
         .collect();
     let obstacles: Vec<Rect> = obstacles.into_iter().map(|(rect, ..)| rect).collect();
-    if moved && (cache.obstacles != obstacles || cache.requests != requests) {
+    if moved {
         cache.routes = route_all(&obstacles, &requests);
-        cache.obstacles = obstacles;
-        cache.requests = requests;
     }
 
     let mut routes = Vec::new();
@@ -1949,9 +1929,16 @@ mod test_estate {
         )
         .unwrap();
         let (reloaded, _) = Graph::build(&estate);
-        assert!(!opened.fits(&reloaded));
-        opened.retain_fitting(&reloaded);
+        let presence = presence(&reloaded, &opened);
+        opened.retain_shown(&reloaded, &presence);
         assert_eq!(opened.paths(), ["shop"]);
+
+        // Something still there to open, but inside something that is closed.
+        let graph = graph();
+        let mut opened = Opened(vec!["web".to_string(), "shop/api".to_string()]);
+        let presence = super::presence(&graph, &opened);
+        opened.retain_shown(&graph, &presence);
+        assert_eq!(opened.paths(), ["web"]);
     }
 
     #[test]
