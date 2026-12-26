@@ -1,6 +1,6 @@
 //! The fallback for anything without a type of its own.
 
-use super::{Entity, common_fields};
+use super::{Entity, common_fields, entities};
 use serde::{Deserialize, Serialize};
 
 /// Anything there is no dedicated type for yet.
@@ -52,9 +52,6 @@ impl Entity for Generic {
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.children
-            .iter()
-            .map(|child| child as &dyn Entity)
-            .collect()
+        entities(&self.children)
     }
 }

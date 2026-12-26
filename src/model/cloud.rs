@@ -8,7 +8,7 @@ use super::orchestration::Cluster;
 use super::security::{Certificate, IdentityProvider, Key, Vault};
 use super::software::{Bucket, Cache, Database, Function, Pipeline, Queue, Registry};
 use super::storage::{Backup, Volume};
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// An account with a cloud provider: an AWS account, a Google Cloud project, an
@@ -53,11 +53,11 @@ impl Entity for Cloud {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Provider", &self.provider);
-        detail(&mut rows, "Account", &self.account);
-        detail(&mut rows, "Region", &self.region);
-        rows
+        vec![
+            ("Provider", self.provider.clone()),
+            ("Account", self.account.clone()),
+            ("Region", self.region.clone()),
+        ]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {

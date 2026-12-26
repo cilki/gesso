@@ -1,6 +1,6 @@
 //! Orchestration: clusters and what they schedule.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields, entities, unless_zero};
 use serde::{Deserialize, Serialize};
 
 /// A Kubernetes cluster, or anything else that schedules workloads onto
@@ -41,17 +41,14 @@ impl Entity for Cluster {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Distribution", &self.distribution);
-        detail(&mut rows, "Version", &self.version);
-        rows
+        vec![
+            ("Distribution", self.distribution.clone()),
+            ("Version", self.version.clone()),
+        ]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.namespaces
-            .iter()
-            .map(|namespace| namespace as &dyn Entity)
-            .collect()
+        entities(&self.namespaces)
     }
 }
 
@@ -86,10 +83,7 @@ impl Entity for Namespace {
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
-        self.workloads
-            .iter()
-            .map(|workload| workload as &dyn Entity)
-            .collect()
+        entities(&self.workloads)
     }
 }
 
@@ -164,12 +158,10 @@ impl Entity for Workload {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Image", &self.image);
-        if self.replicas != 0 {
-            rows.push(("Replicas", self.replicas.to_string()));
-        }
-        detail(&mut rows, "Schedule", &self.schedule);
-        rows
+        vec![
+            ("Image", self.image.clone()),
+            ("Replicas", unless_zero(self.replicas)),
+            ("Schedule", self.schedule.clone()),
+        ]
     }
 }

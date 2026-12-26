@@ -2,7 +2,7 @@
 
 use super::host::Os;
 use super::service::Service;
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields, unless_zero};
 use serde::{Deserialize, Serialize};
 
 /// Something a host runs that is a machine of its own, as far as anything
@@ -72,14 +72,12 @@ impl Entity for Vm {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Address", &self.address);
-        detail(&mut rows, "System", self.os.label());
-        if self.vcpus != 0 {
-            rows.push(("vCPUs", self.vcpus.to_string()));
-        }
-        detail(&mut rows, "Memory", &self.memory);
-        rows
+        vec![
+            ("Address", self.address.clone()),
+            ("System", self.os.label().to_string()),
+            ("vCPUs", unless_zero(self.vcpus)),
+            ("Memory", self.memory.clone()),
+        ]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {
@@ -125,9 +123,7 @@ impl Entity for Container {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Image", &self.image);
-        rows
+        vec![("Image", self.image.clone())]
     }
 
     fn children(&self) -> Vec<&dyn Entity> {

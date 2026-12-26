@@ -1,6 +1,6 @@
 //! Security: certificates, keys, secrets, and where people sign in.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// A TLS certificate.
@@ -38,11 +38,11 @@ impl Entity for Certificate {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Issuer", &self.issuer);
-        detail(&mut rows, "Subjects", &self.subjects.join(", "));
-        detail(&mut rows, "Expires", &self.expires);
-        rows
+        vec![
+            ("Issuer", self.issuer.clone()),
+            ("Subjects", self.subjects.join(", ")),
+            ("Expires", self.expires.clone()),
+        ]
     }
 }
 
@@ -80,10 +80,10 @@ impl Entity for Vault {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        detail(&mut rows, "Secrets", &self.secrets.join(", "));
-        rows
+        vec![
+            ("Engine", self.engine.clone()),
+            ("Secrets", self.secrets.join(", ")),
+        ]
     }
 }
 
@@ -123,10 +123,10 @@ impl Entity for Key {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Fingerprint", &self.fingerprint);
-        detail(&mut rows, "Expires", &self.expires);
-        rows
+        vec![
+            ("Fingerprint", self.fingerprint.clone()),
+            ("Expires", self.expires.clone()),
+        ]
     }
 }
 
@@ -190,9 +190,6 @@ impl Entity for IdentityProvider {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        detail(&mut rows, "URL", &self.url);
-        rows
+        vec![("Engine", self.engine.clone()), ("URL", self.url.clone())]
     }
 }

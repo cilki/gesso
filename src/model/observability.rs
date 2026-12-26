@@ -1,6 +1,6 @@
 //! Observability: what watches the rest of the estate.
 
-use super::{Entity, common_fields, detail};
+use super::{Entity, common_fields};
 use serde::{Deserialize, Serialize};
 
 /// Something that watches the estate: a metrics server, a log store, an uptime
@@ -39,10 +39,7 @@ impl Entity for Monitor {
     }
 
     fn details(&self) -> Vec<(&'static str, String)> {
-        let mut rows = Vec::new();
-        detail(&mut rows, "Engine", &self.engine);
-        detail(&mut rows, "URL", &self.url);
-        rows
+        vec![("Engine", self.engine.clone()), ("URL", self.url.clone())]
     }
 }
 
