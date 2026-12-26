@@ -21,6 +21,7 @@
 use super::theme::{Role, Theme};
 use super::widgets::captioned_box;
 use bevy::asset::RenderAssetUsages;
+use bevy::image::TRANSPARENT_IMAGE_HANDLE;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::sync::Arc;
@@ -155,7 +156,9 @@ pub fn chart(theme: &Theme, label: impl Into<String>) -> impl Bundle {
                     height: Val::Percent(100.0),
                     ..default()
                 },
-                ImageNode::default(),
+                // Stretched, or the plot keeps the texture's aspect ratio and
+                // covers only the middle of a wider chart.
+                ImageNode::default().with_mode(NodeImageMode::Stretch),
             ),
         ),
     )
@@ -195,7 +198,9 @@ pub fn drive_bind_chart(
 
         for part in children.iter_descendants(chart) {
             if let Ok(mut plot) = plots.get_mut(part) {
-                if plot.image == Handle::default() {
+                // What `ImageNode::default` shows until the plot has a texture of
+                // its own. It is shared, so it must not be drawn into.
+                if plot.image == TRANSPARENT_IMAGE_HANDLE {
                     plot.image = images.add(plot_image(buffer.clone()));
                 } else if let Some(mut image) = images.get_mut(&plot.image) {
                     image.data = Some(buffer.clone());
@@ -331,6 +336,43 @@ mod tests {
 
     fn ago(secs: u64) -> SystemTime {
         SystemTime::now() - Duration::from_secs(secs)
+    }
+
+    /// Every chart draws into a texture of its own, the size of the plot,
+    /// rather than into the placeholder an [`ImageNode`] starts out with.
+    #[test]
+    fn each_chart_gets_its_own_texture() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .insert_resource(Theme::default())
+            .add_systems(Update, drive_bind_chart);
+        for value in [0.2, 0.8] {
+            let chart = chart(app.world().resource::<Theme>(), "CPU");
+            app.world_mut().spawn((
+                chart,
+                bind_chart(move || ChartSeries::new(vec![(ago(10), value)], "")),
+            ));
+        }
+        app.update();
+
+        let world = app.world_mut();
+        let plots: Vec<Handle<Image>> = world
+            .query_filtered::<&ImageNode, With<ChartPlot>>()
+            .iter(world)
+            .map(|plot| plot.image.clone())
+            .collect();
+        assert_eq!(plots.len(), 2);
+        assert_ne!(plots[0], plots[1]);
+
+        let images = world.resource::<Assets<Image>>();
+        for plot in &plots {
+            let image = images.get(plot).expect("the plot has a texture");
+            assert_eq!(image.width() as usize, TEX_WIDTH);
+            assert_eq!(image.height() as usize, TEX_HEIGHT);
+            // The fresh sample reaches the right edge
+            let data = image.data.as_ref().unwrap();
+            assert!(data.iter().skip(3).step_by(4).any(|&alpha| alpha == 255));
+        }
     }
 
     #[test]
