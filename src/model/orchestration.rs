@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cluster {
-    /// Names this cluster in link paths. Unique among the top-level elements.
+    /// Names this cluster in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]

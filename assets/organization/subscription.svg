@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A subscription: a payment card with an arrow coming round again. -->
+
+  <!-- Card -->
+  <rect x="3" y="10" width="52" height="36" rx="5" fill="#ea580c" stroke="#fed7aa" stroke-width="2"/>
+  <rect x="3" y="18" width="52" height="8" fill="#431407"/>
+  <path d="M10 36 L25 36" fill="none" stroke="#fed7aa" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Again -->
+  <circle cx="47" cy="45" r="15" fill="#431407" stroke="#fed7aa" stroke-width="2"/>
+  <path d="M54 41 A8 8 0 1 0 55 47" fill="none" stroke="#fdba74" stroke-width="3" stroke-linecap="round"/>
+  <path d="M57 34 L57 44 L48 42 Z" fill="#fdba74"/>
+</svg>

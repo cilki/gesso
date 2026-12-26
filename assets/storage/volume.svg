@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A volume: a disk, seen from above with its arm across the platter. -->
+
+  <rect x="9" y="4" width="46" height="56" rx="5" fill="#334155" stroke="#94a3b8" stroke-width="2"/>
+
+  <!-- Platter -->
+  <circle cx="32" cy="26" r="17" fill="#cbd5e1" stroke="#0f172a" stroke-width="2"/>
+  <circle cx="32" cy="26" r="5" fill="#334155" stroke="#0f172a" stroke-width="2"/>
+
+  <!-- Arm -->
+  <path d="M46 51 L36 34" fill="none" stroke="#f59e0b" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="46" cy="51" r="4" fill="#f59e0b"/>
+
+  <!-- Activity light -->
+  <circle cx="17" cy="52" r="3" fill="#4ade80"/>
+</svg>

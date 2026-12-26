@@ -1,0 +1,92 @@
+// A small company's whole estate: two cloud accounts, the people who run them,
+// how they sign in, what watches everything, and what is paid for.
+//
+//     gesso examples/estates/company.ron --open production
+Estate([
+    Cloud(
+        id: "production",
+        name: "Production",
+        description: "What customers use. Only the platform team can change it.",
+        provider: "AWS",
+        account: "111122223333",
+        region: "eu-central-1",
+        resources: [
+            Network(id: "vpc", name: "VPC", description: "Everything but the buckets is in here.", cidr: "10.0.0.0/16"),
+            Firewall(
+                id: "waf",
+                name: "Web firewall",
+                description: "Turns away bots and floods before they reach the load balancer.",
+                engine: "AWS WAF",
+                rules: ["2000 requests per address in 5 minutes", "known bad bots blocked"],
+            ),
+            Proxy(id: "alb", name: "Load balancer", description: "Ends TLS and spreads requests over the cluster.", provider: "AWS ALB"),
+            Cluster(
+                id: "eks",
+                name: "App cluster",
+                description: "Runs the product.",
+                distribution: "EKS",
+                version: "1.31",
+                namespaces: [
+                    Namespace(id: "app", description: "The product itself.", workloads: [
+                        Workload(id: "api", description: "What the apps talk to.", replicas: 4),
+                        Workload(id: "billing", description: "Sends the invoices each night.", workload_kind: CronJob, schedule: "0 2 * * *"),
+                    ]),
+                ],
+            ),
+            Database(id: "customers", name: "Customer database", description: "Customers, invoices and usage.", engine: "RDS for PostgreSQL"),
+            Volume(id: "uploads", name: "Uploads", description: "Files customers attach, shared by every copy of the API.", engine: "AWS EFS", size: "800 GiB"),
+            Key(id: "kms", name: "Data key", description: "Encrypts the database and the uploads.", key_kind: Encryption, fingerprint: "alias/production-data"),
+            Backup(id: "nightly", name: "Nightly backup", description: "Copies the database and the uploads to the backup account.", engine: "AWS Backup", schedule: "daily at 03:00", retention: "35 days"),
+        ],
+    ),
+    Cloud(
+        id: "vault",
+        name: "Backup account",
+        description: "Holds the copies, where nobody who can break production can delete them.",
+        provider: "AWS",
+        account: "444455556666",
+        region: "eu-west-1",
+        resources: [
+            Bucket(id: "copies", name: "Backup copies", description: "Can be written to and read, but not deleted from.", provider: "AWS S3"),
+        ],
+    ),
+    Repository(id: "product", name: "Product", description: "The code of the product, and the Terraform for both accounts.", url: "https://github.com/example/product"),
+    IdentityProvider(id: "sso", name: "Single sign-on", description: "The one place everyone signs in, with a security key.", engine: "Okta", url: "https://example.okta.com"),
+    Monitor(id: "metrics", name: "Dashboards", description: "Metrics from the cluster and the database.", engine: "Grafana Cloud", url: "https://example.grafana.net"),
+    Monitor(id: "status", name: "Status check", description: "Asks the API for its health every minute, from outside.", monitor_kind: Uptime, engine: "Uptime Kuma"),
+    Monitor(id: "pager", name: "Pager", description: "Wakes whoever is on call.", monitor_kind: Alerts, engine: "PagerDuty"),
+    Team(
+        id: "platform",
+        name: "Platform team",
+        description: "Runs the cloud accounts, and is on call for them.",
+        contact: "#platform",
+        members: [
+            Person(id: "ada", name: "Ada", description: "Knows the cluster best.", role: "Lead"),
+            Person(id: "grace", name: "Grace", description: "Looks after the database and its backups.", role: "Engineer"),
+        ],
+    ),
+    Subscription(id: "github", name: "GitHub plan", description: "Hosts the code and runs its CI.", vendor: "GitHub", plan: "Team, 12 seats", cost: "$48/month", renews: "2027-03-01"),
+
+    Link(from: "product", to: "production", label: "deployed to"),
+    Link(from: "product", to: "github", label: "hosted with"),
+    Link(from: "production", to: "vault", label: "backs up to"),
+    Link(from: "metrics", to: "production", label: "watches"),
+    Link(from: "status", to: "production", label: "checks"),
+    Link(from: "metrics", to: "pager", label: "alerts"),
+    Link(from: "status", to: "pager", label: "alerts"),
+    Link(from: "pager", to: "platform", label: "wakes"),
+    Link(from: "platform", to: "sso", label: "signs in with"),
+    Link(from: "sso", to: "production", label: "grants access to"),
+
+    // Inside the accounts.
+    Link(from: "production/waf", to: "production/alb", label: "filters for"),
+    Link(from: "production/alb", to: "production/eks", label: "routes to"),
+    Link(from: "production/eks", to: "production/vpc", label: "runs in"),
+    Link(from: "production/eks", to: "production/customers", label: "queries"),
+    Link(from: "production/eks", to: "production/uploads", label: "mounts"),
+    Link(from: "production/kms", to: "production/customers", label: "encrypts"),
+    Link(from: "production/kms", to: "production/uploads", label: "encrypts"),
+    Link(from: "production/nightly", to: "production/customers", label: "copies"),
+    Link(from: "production/nightly", to: "production/uploads", label: "copies"),
+    Link(from: "production/nightly", to: "vault/copies", label: "writes to"),
+])

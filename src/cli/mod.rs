@@ -179,7 +179,7 @@ mod test_load {
     #[test]
     fn the_documented_examples_are_clean() {
         let documents = [
-            ("SKILL.md", include_str!("../../SKILL.md"), 2),
+            ("SKILL.md", include_str!("../../SKILL.md"), 3),
             ("README.md", include_str!("../../README.md"), 0),
         ];
         for (name, markdown, expected) in documents {

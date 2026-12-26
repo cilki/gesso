@@ -95,6 +95,8 @@ mod test_lsp {
             ("Service", "Http", "tls"),
             ("Service", "Ssh", "port"),
             ("Element", "Cluster", "namespaces"),
+            ("Element", "Cloud", "resources"),
+            ("Resource", "Cluster", "namespaces"),
             ("Guest", "Vm", "guests"),
             ("Guest", "Container", "image"),
         ] {

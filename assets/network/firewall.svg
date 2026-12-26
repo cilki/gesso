@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A firewall: a brick wall with a flame in front of it. -->
+
+  <!-- Bricks -->
+  <rect x="4" y="10" width="56" height="44" rx="3" fill="#166534" stroke="#bbf7d0" stroke-width="2"/>
+  <path d="M4 21 L60 21 M4 32 L60 32 M4 43 L60 43" fill="none" stroke="#bbf7d0" stroke-width="2"/>
+  <path d="M22 10 L22 21 M42 10 L42 21 M13 21 L13 32 M51 21 L51 32 M22 32 L22 43 M42 32 L42 43 M13 43 L13 54 M51 43 L51 54" fill="none" stroke="#bbf7d0" stroke-width="2"/>
+
+  <!-- Flame -->
+  <path d="M33 15 C35 24, 46 29, 46 42 C46 51, 40 58, 32 58 C24 58, 18 51, 18 43 C18 36, 22 33, 24 27 C27 29, 28 31, 28 34 C32 29, 34 22, 33 15 Z" fill="#f97316" stroke="#7c2d12" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32 37 C33 42, 39 44, 39 49 C39 53, 36 55, 32 55 C28 55, 25 53, 25 49 C25 45, 31 43, 32 37 Z" fill="#fde047"/>
+</svg>

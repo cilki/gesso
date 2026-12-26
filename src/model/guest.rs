@@ -32,7 +32,7 @@ impl Guest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vm {
-    /// Names this VM in link paths. Unique among what its host runs.
+    /// Names this VM in link paths. Unique among its siblings.
     pub id: String,
     /// The name shown under the node. Defaults to the id.
     #[serde(default)]

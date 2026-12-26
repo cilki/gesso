@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A person. -->
+
+  <circle cx="32" cy="19" r="13" fill="#fdba74" stroke="#7c2d12" stroke-width="2"/>
+  <path d="M8 59 C8 43, 18 36, 32 36 C46 36, 56 43, 56 59 Z" fill="#ea580c" stroke="#fed7aa" stroke-width="2" stroke-linejoin="round"/>
+</svg>

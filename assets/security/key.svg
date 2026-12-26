@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A key. -->
+
+  <!-- Blade and teeth -->
+  <path d="M27 28 L58 28 L58 43 L51 43 L51 36 L45 36 L45 41 L38 41 L38 36 L27 36 Z" fill="#dc2626" stroke="#fecaca" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Bow -->
+  <circle cx="19" cy="32" r="14" fill="#dc2626" stroke="#fecaca" stroke-width="2"/>
+  <circle cx="16" cy="32" r="5" fill="#450a0a" stroke="#fecaca" stroke-width="2"/>
+</svg>

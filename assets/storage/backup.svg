@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- A backup: a disk with an arrow going back around it. -->
+
+  <!-- The way back in time -->
+  <path d="M13 20 A23 23 0 1 1 9 35" fill="none" stroke="#2dd4bf" stroke-width="5" stroke-linecap="round"/>
+  <path d="M7 7 L10 24 L26 19 Z" fill="#2dd4bf"/>
+
+  <!-- What is kept -->
+  <path d="M21 25 L21 41 C21 44, 26 46, 32 46 C38 46, 43 44, 43 41 L43 25 Z" fill="#0f766e" stroke="#ccfbf1" stroke-width="2"/>
+  <path d="M21 33 C21 36, 26 38, 32 38 C38 38, 43 36, 43 33" fill="none" stroke="#ccfbf1" stroke-width="2"/>
+  <ellipse cx="32" cy="25" rx="11" ry="4.5" fill="#5eead4" stroke="#ccfbf1" stroke-width="2"/>
+</svg>
