@@ -46,6 +46,10 @@ const CLEARANCE: f32 = 4.0;
 /// lower edge, which is its [`NodeHitbox`] radius below its center, wherever
 /// that lands on screen. A target without a hitbox has no edge to keep clear
 /// of, and the offset alone decides.
+///
+/// Near the bottom of the window there may be no room under the target for a
+/// node that is kept on screen ([`WorldAnchored::clamp`]). It goes above the
+/// target then, or beside it, so the target can still be seen and clicked.
 #[derive(Component)]
 pub struct ClearsTarget;
 
@@ -103,6 +107,45 @@ impl Plugin for AnchoredPlugin {
     }
 }
 
+/// How far a node kept on screen stays from the window's edges, in logical
+/// pixels.
+const MARGIN: f32 = 8.0;
+
+/// Where a node of `size` goes in `viewport`, given that it wants to be at
+/// `wanted`: there, or as near to it as keeps it on screen.
+///
+/// If that puts it over `target`, the center and radius of what it has to
+/// clear, it goes above the target instead, or to the right or the left of it,
+/// whichever is the first with room. Where none has, it covers the target.
+fn keep_on_screen(wanted: Vec2, size: Vec2, viewport: Vec2, target: Option<(Vec2, f32)>) -> Vec2 {
+    let margin = Vec2::splat(MARGIN);
+    // `max` keeps a node larger than the viewport pinned to the top left
+    // rather than flipped past it.
+    let limit = (viewport - size - margin).max(margin);
+    let clamped = wanted.clamp(margin, limit);
+
+    let Some((center, radius)) = target else {
+        return clamped;
+    };
+    let reach = Vec2::splat(radius + CLEARANCE);
+    // Where it would touch the target from above and the left, and from the
+    // right.
+    let before = center - reach - size;
+    let after = center + reach;
+    let covers = clamped.cmpgt(before).all() && clamped.cmplt(after).all();
+    if !covers {
+        clamped
+    } else if before.y >= margin.y {
+        Vec2::new(clamped.x, before.y)
+    } else if after.x <= limit.x {
+        Vec2::new(after.x, clamped.y)
+    } else if before.x >= margin.x {
+        Vec2::new(before.x, clamped.y)
+    } else {
+        clamped
+    }
+}
+
 /// Project each anchored node's target to screen space and reposition it.
 pub fn update_world_anchored(
     camera: Query<(&Camera, &GlobalTransform), With<WorldView>>,
@@ -142,6 +185,7 @@ pub fn update_world_anchored(
                 );
                 // The offset is the same number of pixels at every zoom, and
                 // the target isn't: pushed in, its lower edge passes the offset.
+                let mut to_clear = None;
                 if clears_target
                     && let Some(hitbox) = hitbox
                     && let Ok(edge) = camera.world_to_viewport(
@@ -150,17 +194,14 @@ pub fn update_world_anchored(
                     )
                 {
                     position.y = position.y.max(edge.y + CLEARANCE);
+                    to_clear = Some((screen, edge.y - screen.y));
                 }
-                // Clamped after offsetting, so a panel whose node sits at the edge
-                // slides inward instead of hanging half off the window. `max(0.0)`
-                // on the limit keeps a node larger than the viewport pinned to the
-                // top-left rather than flipped past it.
+                // After offsetting, so a panel whose node sits at the edge
+                // slides inward instead of hanging half off the window.
                 if anchor.clamp
                     && let Some(viewport) = viewport
                 {
-                    let margin = Vec2::splat(8.0);
-                    let limit = (viewport - size - margin).max(margin);
-                    position = position.clamp(margin, limit);
+                    position = keep_on_screen(position, size, viewport, to_clear);
                 }
                 // bevy_ui draws every visible node, on the window or not, and
                 // a zoomed-in estate keeps most of its cards off it. One that
@@ -394,6 +435,62 @@ mod test_anchored {
         app.world_mut().entity_mut(card).insert(ClearsTarget);
         app.update();
         assert!((top(&app, card) - 315.0).abs() < 1e-2);
+    }
+
+    /// Where a panel of `size` that is kept on screen goes in a 1280x720 window,
+    /// for a node 100 pixels across at `(x, y)` from the window's top left.
+    fn panel_at(x: f32, y: f32, size: Vec2, clears: bool) -> (Val, Val) {
+        let mut app = app();
+        app.world_mut().spawn((
+            Window {
+                resolution: bevy::window::WindowResolution::new(1280, 720),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        let (target, panel) = spawn_card(&mut app, x - 640.0, 360.0 - y);
+        app.world_mut()
+            .entity_mut(target)
+            .insert(NodeHitbox::from_diameter(100.0));
+        let mut panel_mut = app.world_mut().entity_mut(panel);
+        panel_mut.get_mut::<WorldAnchored>().unwrap().clamp = true;
+        panel_mut.get_mut::<ComputedNode>().unwrap().size = size;
+        if clears {
+            panel_mut.insert(ClearsTarget);
+        }
+        app.update();
+        let (left, top, visibility) = place(&app, panel);
+        assert_eq!(visibility, Visibility::Inherited);
+        (left, top)
+    }
+
+    #[test]
+    fn a_panel_with_no_room_under_its_node_doesnt_cover_it() {
+        let size = Vec2::new(420.0, 150.0);
+        let px = |left: f32, top: f32| (Val::Px(left), Val::Px(top));
+
+        // With room, under the node, slid in from the side of the window.
+        assert_eq!(panel_at(640.0, 360.0, size, true), px(430.0, 415.0));
+        assert_eq!(panel_at(80.0, 80.0, size, true), px(8.0, 135.0));
+
+        // Without, above it: it ends 4 pixels over the node's upper edge.
+        assert_eq!(panel_at(640.0, 640.0, size, true), px(430.0, 436.0));
+        // One that doesn't ask to keep clear slides up over the node.
+        assert_eq!(panel_at(640.0, 640.0, size, false), px(430.0, 562.0));
+
+        // Too tall for either, it goes beside the node: on the right, or on
+        // the left where the right has no room.
+        let tall = Vec2::new(420.0, 500.0);
+        assert_eq!(panel_at(640.0, 360.0, tall, true), px(694.0, 212.0));
+        assert_eq!(panel_at(1000.0, 360.0, tall, true), px(526.0, 212.0));
+
+        // A node off the bottom of the window isn't covered by a panel that
+        // stays at the edge.
+        assert_eq!(panel_at(640.0, 900.0, size, true), px(430.0, 562.0));
+
+        // There is nowhere for this one to go.
+        let huge = Vec2::new(1200.0, 700.0);
+        assert_eq!(panel_at(640.0, 360.0, huge, true), px(40.0, 12.0));
     }
 
     #[test]
