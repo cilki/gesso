@@ -44,7 +44,10 @@ use crate::estate_layout::{
 };
 use crate::estate_route::{End, Port, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
-use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
+use crate::input::{
+    CAMERA_ZOOM_RANGE, PanningState, ZoomAnchor, handle_camera, handle_zoom, view_scale,
+    wheel_notches,
+};
 use crate::layout::AutoLayout;
 use crate::model::generic::DEFAULT_ICON;
 use crate::motion::{MotionRequest, move_selection};
@@ -69,8 +72,8 @@ use bevy_rapier2d::prelude::RigidBody;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// How far from the middle of the view a composite may be and still be the one
-/// a scroll opens, when the cursor isn't over one.
+/// How far from what the zoom closes in on a composite may be and still be the
+/// one a scroll opens, when the cursor isn't over one.
 const DIVE_REACH: f32 = 220.0;
 
 /// How long the camera takes to settle on what was opened or closed.
@@ -426,6 +429,9 @@ impl Plugin for EstatePlugin {
             // usually in the top of the terrain, where its name would go. The
             // layout leaves room above every terrain, so the name goes there.
             .insert_resource(TerrainLabelPlacement::ABOVE)
+            // Scrolling in on a composite opens it in the end, so it has to
+            // still be under the pointer by then.
+            .insert_resource(ZoomAnchor::Pointer)
             // It writes transforms, so it follows the drag systems placing the
             // held node.
             .add_systems(Update, glide_to_slots.after(update_node_drag))
@@ -1419,8 +1425,9 @@ fn composite_at(world_position: Vec2, nodes: &Composites) -> Option<(String, Vec
 /// Open the composite the user is scrolling in on, or close the last one when
 /// they scroll out, once the zoom has nowhere further to go.
 ///
-/// The zoom has to be at its limit _before_ the scroll, so reaching the limit
-/// and pushing past it are two separate gestures.
+/// The zoom has to be at its limit _before_ the scroll, and be pushed a whole
+/// notch of a wheel past it: a touchpad scrolls a few pixels at a time, and the
+/// rest of the swipe that reached the limit isn't meant to open anything.
 #[allow(clippy::too_many_arguments)]
 pub fn open_on_scroll(
     ui_pointer: Res<UiPointerState>,
@@ -1436,8 +1443,10 @@ pub fn open_on_scroll(
     nodes: Composites,
     terrains: Query<(&EstateTerrain, &Transform)>,
     mut zoom_before: Local<Option<f32>>,
+    // How far past the limit it is at the zoom has been pushed, in notches.
+    mut pushed: Local<f32>,
 ) {
-    let scrolled: f32 = wheel.read().map(|event| event.y).sum();
+    let scrolled: f32 = wheel.read().map(wheel_notches).sum();
     let zoom = view_scale(&zoom);
     let before = zoom_before.replace(zoom).unwrap_or(zoom);
 
@@ -1449,13 +1458,33 @@ pub fn open_on_scroll(
         return;
     }
 
-    if scrolled > 0.0 && before <= CAMERA_ZOOM_RANGE.start + ZOOM_EPSILON {
-        // The one under the cursor, or failing that the one nearest the middle
-        // of the view, which is what the zoom has been closing in on.
-        let target = cursor_world_position(&windows, &cameras)
+    let at_limit = if scrolled > 0.0 {
+        before <= CAMERA_ZOOM_RANGE.start + ZOOM_EPSILON
+    } else {
+        before >= CAMERA_ZOOM_RANGE.end - ZOOM_EPSILON
+    };
+    if !at_limit {
+        *pushed = 0.0;
+        return;
+    }
+    *pushed += scrolled.abs();
+    if *pushed < 1.0 - ZOOM_EPSILON {
+        return;
+    }
+    *pushed = 0.0;
+
+    if scrolled > 0.0 {
+        // The one under the cursor, or failing that the one nearest to it. The
+        // zoom has been closing in on the cursor, or on the middle of the view
+        // when there is none.
+        let cursor = cursor_world_position(&windows, &cameras);
+        let target = cursor
             .and_then(|cursor| composite_at(cursor, &nodes))
             .or_else(|| {
-                let center = view.single().ok()?.translation.truncate();
+                let center = match cursor {
+                    Some(cursor) => cursor,
+                    None => view.single().ok()?.translation.truncate(),
+                };
                 nodes
                     .iter()
                     .filter(|(_, node, _, _, vis)| node.children > 0 && is_visible(*vis))
@@ -1472,7 +1501,7 @@ pub fn open_on_scroll(
         {
             flight.to(position, 1.0);
         }
-    } else if scrolled < 0.0 && before >= CAMERA_ZOOM_RANGE.end - ZOOM_EPSILON {
+    } else {
         close_last(&mut opened, &mut flight, &terrains);
     }
 }
@@ -2359,8 +2388,12 @@ mod test_estate {
         }
 
         fn scroll(app: &mut App, y: f32) {
+            scroll_by(app, MouseScrollUnit::Line, y);
+        }
+
+        fn scroll_by(app: &mut App, unit: MouseScrollUnit, y: f32) {
             app.world_mut().write_message(MouseWheel {
-                unit: MouseScrollUnit::Line,
+                unit,
                 x: 0.0,
                 y,
                 window: Entity::PLACEHOLDER,
@@ -3053,6 +3086,26 @@ mod test_estate {
             scroll(&mut app, 1.0);
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
             assert!(app.world().resource::<CameraFlight>().is_active());
+        }
+
+        #[test]
+        fn a_swipe_that_reaches_the_closest_zoom_opens_nothing_with_its_last_pixels() {
+            let mut app = app(SHOP);
+            let shop_at = where_node(&mut app, "shop");
+            view(&mut app, shop_at, 0.75);
+
+            // A notch's worth of a touchpad to the limit, and most of another.
+            for _ in 0..19 {
+                scroll_by(&mut app, MouseScrollUnit::Pixel, 10.0);
+            }
+            assert_eq!(zoom(&mut app), CAMERA_ZOOM_RANGE.start);
+            assert!(app.world().resource::<Opened>().paths().is_empty());
+
+            // Going on is pushing past it.
+            for _ in 0..2 {
+                scroll_by(&mut app, MouseScrollUnit::Pixel, 10.0);
+            }
+            assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
         }
 
         #[test]

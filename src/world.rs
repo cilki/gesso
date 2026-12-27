@@ -1,7 +1,9 @@
 //! The world view itself: the camera nodes are seen through and the physics
 //! they move under.
 
-use crate::input::{PanningState, handle_camera, handle_zoom, toggle_diagnostics_overlay};
+use crate::input::{
+    PanningState, ZoomAnchor, handle_camera, handle_zoom, toggle_diagnostics_overlay,
+};
 use crate::node::WorldView;
 use bevy::dev_tools::diagnostics_overlay::DiagnosticsOverlayPlugin;
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
@@ -32,6 +34,7 @@ impl Plugin for WorldPlugin {
         }
 
         app.init_resource::<PanningState>()
+            .init_resource::<ZoomAnchor>()
             .add_systems(Startup, setup_world)
             .add_systems(
                 Update,

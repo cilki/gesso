@@ -8,7 +8,7 @@ use crate::ui::gating::UiPointerState;
 use bevy::input::touch::TouchPhase;
 use bevy::{
     dev_tools::diagnostics_overlay::DiagnosticsOverlay,
-    input::mouse::{MouseButtonInput, MouseWheel},
+    input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel},
     prelude::*,
     window::PrimaryWindow,
 };
@@ -126,12 +126,36 @@ const CAMERA_MOUSE_WHEEL_ZOOM_SPEED: f32 = 0.25;
 /// the furthest.
 pub const CAMERA_ZOOM_RANGE: Range<f32> = 0.5..2.0;
 
-/// Handle zooming using the mouse wheel or keyboard.
-/// Zooms toward the center of the screen by adjusting the orthographic projection scale.
+/// How many pixels of scrolling, which is what a touchpad reports, count for as
+/// much as one notch of a wheel.
+const PIXELS_PER_NOTCH: f32 = 100.0;
+
+/// How far a wheel message scrolls, in notches of a wheel, up positive.
+pub(crate) fn wheel_notches(wheel: &MouseWheel) -> f32 {
+    match wheel.unit {
+        MouseScrollUnit::Line => wheel.y,
+        MouseScrollUnit::Pixel => wheel.y / PIXELS_PER_NOTCH,
+    }
+}
+
+/// What stays where it is in the window while the wheel zooms.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZoomAnchor {
+    /// The middle of the view.
+    #[default]
+    Center,
+    /// Whatever is under the pointer, so that zooming in on something keeps it
+    /// in view wherever in the window it is.
+    Pointer,
+}
+
+/// Handle zooming using the mouse wheel, around the [`ZoomAnchor`].
 pub fn handle_zoom(
     ui_pointer: Res<UiPointerState>,
+    anchor: Res<ZoomAnchor>,
     mut mouse_wheel_input: MessageReader<MouseWheel>,
-    mut camera_query: Query<&mut Projection, With<WorldView>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut camera_query: Query<(&mut Transform, &mut Projection), With<WorldView>>,
 ) {
     // Native UI captured the pointer (e.g. hovering the minimap or a panel) —
     // don't zoom. Previews use `Pickable::IGNORE`, so zooming over them is allowed.
@@ -140,18 +164,24 @@ pub fn handle_zoom(
         return;
     }
 
-    let mut zoom_delta = 0.0;
-    for mouse_wheel_event in mouse_wheel_input.read() {
-        zoom_delta -= mouse_wheel_event.y * CAMERA_MOUSE_WHEEL_ZOOM_SPEED;
-    }
+    let zoom_delta =
+        -mouse_wheel_input.read().map(wheel_notches).sum::<f32>() * CAMERA_MOUSE_WHEEL_ZOOM_SPEED;
 
-    // The camera stays where it is, so this zooms toward the center.
     if zoom_delta != 0.0
-        && let Ok(mut projection) = camera_query.single_mut()
+        && let Ok((mut transform, mut projection)) = camera_query.single_mut()
         && let Projection::Orthographic(ortho) = projection.as_mut()
     {
-        ortho.scale =
-            (ortho.scale + zoom_delta).clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
+        let before = ortho.scale;
+        ortho.scale = (before + zoom_delta).clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
+
+        // Left alone, the camera zooms around the middle of the view.
+        if *anchor == ZoomAnchor::Pointer
+            && let Ok(window) = windows.single()
+            && let Some(cursor) = window.cursor_position()
+        {
+            let from_middle = (cursor - window.size() / 2.0) * Vec2::new(1.0, -1.0);
+            transform.translation += (from_middle * (before - ortho.scale)).extend(0.0);
+        }
     }
 }
 
@@ -262,6 +292,7 @@ pub fn toggle_diagnostics_overlay(
 mod test_handle_camera {
     use super::*;
     use bevy::input::ButtonState;
+    use bevy::input::touch::TouchPhase;
     use bevy::window::WindowResolution;
     use std::time::Duration;
 
@@ -270,10 +301,12 @@ mod test_handle_camera {
         let mut app = App::new();
         app.init_resource::<UiPointerState>()
             .init_resource::<PanningState>()
+            .init_resource::<ZoomAnchor>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Time>()
             .add_message::<MouseButtonInput>()
-            .add_systems(Update, handle_camera);
+            .add_message::<MouseWheel>()
+            .add_systems(Update, (handle_camera, handle_zoom));
         let window = app
             .world_mut()
             .spawn((
@@ -348,6 +381,66 @@ mod test_handle_camera {
                 "{scale}"
             );
         }
+    }
+
+    fn zoom(app: &mut App) -> f32 {
+        let world = app.world_mut();
+        let mut view = world.query_filtered::<&Projection, With<WorldView>>();
+        match view.single(world).unwrap() {
+            Projection::Orthographic(ortho) => ortho.scale,
+            _ => unreachable!(),
+        }
+    }
+
+    fn scroll(app: &mut App, window: Entity, unit: MouseScrollUnit, y: f32) {
+        app.world_mut().write_message(MouseWheel {
+            unit,
+            x: 0.0,
+            y,
+            window,
+            phase: TouchPhase::Moved,
+        });
+        app.update();
+    }
+
+    #[test]
+    fn a_zoom_keeps_its_anchor_where_it_is() {
+        // Right of the middle of the window and above it.
+        let from_middle = Vec2::new(300.0, 200.0);
+        for anchor in [ZoomAnchor::Center, ZoomAnchor::Pointer] {
+            let (mut app, window) = app(1.0);
+            app.insert_resource(anchor);
+            point(&mut app, window, Vec2::new(700.0, 100.0));
+            // In to the limit, past it, and out again to the other one.
+            for notches in [1.0, 5.0, 1.0, -3.0, -9.0, -1.0] {
+                scroll(&mut app, window, MouseScrollUnit::Line, notches);
+                let kept = match anchor {
+                    ZoomAnchor::Center => Vec2::ZERO,
+                    ZoomAnchor::Pointer => from_middle,
+                };
+                let now_at = camera(&mut app) + kept * zoom(&mut app);
+                assert!(
+                    now_at.distance(kept) < 1e-3,
+                    "{anchor:?}, {notches}: {now_at}"
+                );
+            }
+            assert_eq!(zoom(&mut app), CAMERA_ZOOM_RANGE.end);
+        }
+    }
+
+    #[test]
+    fn a_touchpad_zooms_by_how_far_it_scrolled() {
+        let (mut app, window) = app(1.0);
+        // The first bit of a swipe, which is no reason to go to the limit.
+        scroll(&mut app, window, MouseScrollUnit::Pixel, 10.0);
+        assert!((zoom(&mut app) - 0.975).abs() < 1e-4);
+        // All of it is worth a notch of a wheel.
+        scroll(&mut app, window, MouseScrollUnit::Pixel, 90.0);
+        let swiped = zoom(&mut app);
+        scroll(&mut app, window, MouseScrollUnit::Line, -1.0);
+        scroll(&mut app, window, MouseScrollUnit::Line, 1.0);
+        assert!((zoom(&mut app) - swiped).abs() < 1e-4);
+        assert!((swiped - 0.75).abs() < 1e-4);
     }
 
     #[test]
