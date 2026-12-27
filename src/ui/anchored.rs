@@ -53,45 +53,6 @@ const CLEARANCE: f32 = 4.0;
 #[derive(Component)]
 pub struct ClearsTarget;
 
-/// How far a node kept on screen stays from the window's edges, in logical
-/// pixels.
-const MARGIN: f32 = 8.0;
-
-/// Where a node of `size` goes in `viewport`, given that it wants to be at
-/// `wanted`: there, or as near to it as keeps it on screen.
-///
-/// If that puts it over `target`, the center and radius of what it has to
-/// clear, it goes above the target instead, or to the right or the left of it,
-/// whichever is the first with room. Where none has, it covers the target.
-fn keep_on_screen(wanted: Vec2, size: Vec2, viewport: Vec2, target: Option<(Vec2, f32)>) -> Vec2 {
-    let margin = Vec2::splat(MARGIN);
-    // `max` keeps a node larger than the viewport pinned to the top left
-    // rather than flipped past it.
-    let limit = (viewport - size - margin).max(margin);
-    let clamped = wanted.clamp(margin, limit);
-
-    let Some((center, radius)) = target else {
-        return clamped;
-    };
-    let reach = Vec2::splat(radius + CLEARANCE);
-    // Where it would touch the target from above and the left, and from the
-    // right.
-    let before = center - reach - size;
-    let after = center + reach;
-    let covers = clamped.cmpgt(before).all() && clamped.cmplt(after).all();
-    if !covers {
-        clamped
-    } else if before.y >= margin.y {
-        Vec2::new(clamped.x, before.y)
-    } else if after.x <= limit.x {
-        Vec2::new(after.x, clamped.y)
-    } else if before.x >= margin.x {
-        Vec2::new(before.x, clamped.y)
-    } else {
-        clamped
-    }
-}
-
 /// The chrome shared by every card that floats beside a world entity: an
 /// absolutely positioned, themed row anchored under `target`.
 ///
@@ -143,6 +104,45 @@ impl Plugin for AnchoredPlugin {
             PostUpdate,
             update_world_anchored.before(bevy::ui::UiSystems::Layout),
         );
+    }
+}
+
+/// How far a node kept on screen stays from the window's edges, in logical
+/// pixels.
+const MARGIN: f32 = 8.0;
+
+/// Where a node of `size` goes in `viewport`, given that it wants to be at
+/// `wanted`: there, or as near to it as keeps it on screen.
+///
+/// If that puts it over `target`, the center and radius of what it has to
+/// clear, it goes above the target instead, or to the right or the left of it,
+/// whichever is the first with room. Where none has, it covers the target.
+fn keep_on_screen(wanted: Vec2, size: Vec2, viewport: Vec2, target: Option<(Vec2, f32)>) -> Vec2 {
+    let margin = Vec2::splat(MARGIN);
+    // `max` keeps a node larger than the viewport pinned to the top left
+    // rather than flipped past it.
+    let limit = (viewport - size - margin).max(margin);
+    let clamped = wanted.clamp(margin, limit);
+
+    let Some((center, radius)) = target else {
+        return clamped;
+    };
+    let reach = Vec2::splat(radius + CLEARANCE);
+    // Where it would touch the target from above and the left, and from the
+    // right.
+    let before = center - reach - size;
+    let after = center + reach;
+    let covers = clamped.cmpgt(before).all() && clamped.cmplt(after).all();
+    if !covers {
+        clamped
+    } else if before.y >= margin.y {
+        Vec2::new(clamped.x, before.y)
+    } else if after.x <= limit.x {
+        Vec2::new(after.x, clamped.y)
+    } else if before.x >= margin.x {
+        Vec2::new(before.x, clamped.y)
+    } else {
+        clamped
     }
 }
 
