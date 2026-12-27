@@ -208,7 +208,11 @@ pub fn handle_node_press(
                 .single()
                 .ok()
                 .and_then(|window| node_under(origin, window, &camera_query, &node_query, &cards));
-            if let (Some(entity), Some(at)) = (node, world_position)
+            // A quick click can be over within the frame it started in. There is
+            // no drag then, and the release below couldn't end one: it doesn't
+            // see what is inserted here until the next frame.
+            if mouse_button.pressed(MouseButton::Left)
+                && let (Some(entity), Some(at)) = (node, world_position)
                 && let Ok((_, transform, _, _)) = node_query.get(entity)
             {
                 commands.entity(entity).insert(Dragging {
@@ -394,6 +398,17 @@ pub(crate) mod test_drag {
             .clear();
     }
 
+    /// Press and let go of the left button between two frames.
+    fn quick_click(app: &mut App) {
+        let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        buttons.press(MouseButton::Left);
+        buttons.release(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+    }
+
     fn state(app: &App, node: Entity) -> (Vec2, bool, bool) {
         let node = app.world().entity(node);
         (
@@ -442,6 +457,17 @@ pub(crate) mod test_drag {
         assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
         left_button(&mut app, false);
         assert_eq!(state(&app, node), (Vec2::new(100.0, 50.0), false, false));
+    }
+
+    #[test]
+    fn a_click_within_one_frame_selects_and_doesnt_hold_on_to_the_node() {
+        let (mut app, window, node) = app();
+        point(&mut app, window, Vec2::new(10.0, 0.0));
+        quick_click(&mut app);
+        assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
+        // The pointer goes on its way, and the node stays.
+        point(&mut app, window, Vec2::new(200.0, 0.0));
+        assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
     }
 
     /// Hang a card `size` across with its middle `at` a point of the window,
