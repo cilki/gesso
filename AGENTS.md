@@ -38,9 +38,10 @@ the window, logging and the asset source) and extends the view through data:
 
 The world view has no notion of what a node _is_. Anything in it that Sandpolis
 relies on has to keep behaving the way it does: new behavior goes behind a
-resource whose default is the old behavior (`terrain_layout::TerrainLayoutConfig`,
-`terrain::TerrainLabelPlacement`, `terrain::TerrainEasing`,
-`node_panel::SheetHeldBack`).
+resource whose default is the old behavior (`terrain::TerrainLabelPlacement`,
+`terrain::TerrainEasing`, `node_panel::SheetHeldBack`). The systems that move
+nodes by themselves are all in the `layout::AutoLayout` set, for an application
+that arranges its nodes itself to switch off.
 
 **The estate view** (`graph`, `estate`, `estate_layout`) decides what is in the
 world. `EstatePlugin` is opt-in, and Sandpolis doesn't use it. It draws a

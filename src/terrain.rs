@@ -568,12 +568,10 @@ pub struct TerrainPlugin;
 
 impl Plugin for TerrainPlugin {
     fn build(&self, app: &mut App) {
-        use crate::terrain_layout::{
-            TerrainLayoutConfig, apply_terrain_cohesion, relax_terrain_overlap,
-        };
+        use crate::layout::AutoLayout;
+        use crate::terrain_layout::{apply_terrain_cohesion, relax_terrain_overlap};
 
         app.init_resource::<TerrainLevels>()
-            .init_resource::<TerrainLayoutConfig>()
             .init_resource::<TerrainLabelPlacement>()
             .init_resource::<TerrainEasing>()
             // Terrain layout writes node transforms directly (like dragging), so
@@ -583,6 +581,7 @@ impl Plugin for TerrainPlugin {
                 Update,
                 (relax_terrain_overlap, apply_terrain_cohesion)
                     .chain()
+                    .in_set(AutoLayout)
                     .after(crate::drag::update_node_drag),
             )
             // Terrain bounds follow the frame's final node positions

@@ -45,7 +45,7 @@ use crate::estate_layout::{
 use crate::estate_route::{End, Port, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{CAMERA_ZOOM_RANGE, PanningState, handle_camera, handle_zoom, view_scale};
-use crate::layout::LayoutConfig;
+use crate::layout::AutoLayout;
 use crate::model::generic::DEFAULT_ICON;
 use crate::motion::{MotionRequest, move_selection};
 use crate::node::{
@@ -56,7 +56,6 @@ use crate::terrain::{
     RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
     rim_bounds, update_terrain_bounds,
 };
-use crate::terrain_layout::{TerrainLayoutConfig, relax_terrain_overlap};
 use crate::ui::gating::UiPointerState;
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use crate::ui::theme::Role;
@@ -419,31 +418,17 @@ impl Plugin for EstatePlugin {
             .init_resource::<LinkRoutes>()
             .init_resource::<Moved>()
             // The estate layout gives every node this plugin spawns its place.
-            // Left on, the force layout would push them all off it again.
-            .insert_resource(LayoutConfig {
-                repulsion_strength: 0.0,
-                spring_strength: 0.0,
-                ..default()
-            })
-            // The same goes for the terrain layout, which would pull the
-            // children of a composite in closer than the estate layout puts
-            // them.
-            .insert_resource(TerrainLayoutConfig {
-                separation: false,
-                cohesion: false,
-            })
+            // Left on, the force layout would push them all off it again, and
+            // the terrain layout would pull the children of a composite in
+            // closer than that.
+            .configure_sets(Update, AutoLayout.run_if(|| false))
             // A composite's children are arranged in rows, so one of them is
             // usually in the top of the terrain, where its name would go. The
             // layout leaves room above every terrain, so the name goes there.
             .insert_resource(TerrainLabelPlacement::ABOVE)
-            // Like the terrain layout it runs ahead of, it writes transforms,
-            // so it follows the drag systems placing the held node.
-            .add_systems(
-                Update,
-                glide_to_slots
-                    .after(update_node_drag)
-                    .before(relax_terrain_overlap),
-            )
+            // It writes transforms, so it follows the drag systems placing the
+            // held node.
+            .add_systems(Update, glide_to_slots.after(update_node_drag))
             .add_systems(
                 Update,
                 (
@@ -2696,6 +2681,53 @@ mod test_estate {
                 app.update();
             }
             assert_eq!(everywhere(&mut app), arrived);
+        }
+
+        #[test]
+        fn the_world_views_own_layouts_are_switched_off() {
+            use bevy_rapier2d::prelude::{ExternalForce, Velocity};
+
+            let mut app = unstarted(SHOP);
+            app.init_asset::<Mesh>()
+                .init_asset::<ColorMaterial>()
+                .register_required_components::<Mesh2d, Visibility>()
+                .add_plugins((crate::layout::LayoutPlugin, crate::terrain::TerrainPlugin));
+            app.update();
+            open(&mut app, "shop");
+
+            // The force layout would push every node away from the others and
+            // slow this one down.
+            let web = node(&mut app, "web");
+            app.world_mut().get_mut::<Velocity>(web).unwrap().linear = Vec2::X;
+            // And the terrain layout would reel this one in, and push the two
+            // regions, which are on top of each other, apart.
+            let stray = Vec2::new(5000.0, 0.0);
+            let members = ["shop", "other"].map(|key| {
+                let segments = vec![(key.to_string(), key.to_string())];
+                [Vec2::ZERO, stray].map(|at| {
+                    app.world_mut()
+                        .spawn((
+                            TerrainMember {
+                                segments: segments.clone(),
+                            },
+                            Transform::from_translation(at.extend(0.0)),
+                        ))
+                        .id()
+                })
+            });
+            for _ in 0..10 {
+                app.update();
+            }
+
+            let world = app.world_mut();
+            assert_eq!(world.get::<Velocity>(web).unwrap().linear, Vec2::X);
+            for force in world.query::<&ExternalForce>().iter(world) {
+                assert_eq!(force.force, Vec2::ZERO);
+            }
+            for [middle, far] in members {
+                assert_eq!(position(&app, middle), Vec2::ZERO);
+                assert_eq!(position(&app, far), stray);
+            }
         }
 
         #[test]
