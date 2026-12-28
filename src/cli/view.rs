@@ -17,7 +17,7 @@ use gesso::estate_layout::Slot;
 use gesso::find::FindPlugin;
 use gesso::graph::Graph;
 use gesso::menu::MotionMenuPlugin;
-use gesso::minimap::MinimapPlugin;
+use gesso::minimap::{MinimapPlugin, MinimapViewport};
 use gesso::node::{NeedsScaling, WorldView};
 use gesso::terrain::{TerrainEasing, TerrainRegion};
 use gesso::ui::theme::{Role, Theme};
@@ -58,6 +58,20 @@ const FRAME: Duration = Duration::from_micros(16_667);
 /// zoom goes, since nobody is there to pan.
 const RENDER_SCALES: std::ops::Range<f32> = 0.5..6.0;
 
+/// How many problems the banner lists. A renamed entity can leave a broken link
+/// for everything that used it, and a banner listing them all covers the estate.
+const BANNER_PROBLEMS: usize = 5;
+
+/// How to get around, a piece at a time.
+const HINTS: [&str; 6] = [
+    "Double-click a node marked +N to open it",
+    "Backspace closes",
+    "Home fits the view",
+    "/ finds",
+    "hjkl move",
+    "Right-click or hold a finger for every motion",
+];
+
 /// The file being drawn.
 #[derive(Resource)]
 struct Source {
@@ -71,6 +85,10 @@ struct Status(Vec<String>);
 /// Marks the status banner.
 #[derive(Component)]
 struct StatusBanner;
+
+/// Marks the line of [`HINTS`].
+#[derive(Component)]
+struct HintLine;
 
 /// Draw the file at `path` and keep drawing it as it changes.
 pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
@@ -93,7 +111,7 @@ pub fn view(path: PathBuf, open: OpenArgs) -> Result<ExitCode> {
         .insert_resource(Source { path })
         .add_plugins((FindPlugin, MotionMenuPlugin))
         .add_systems(Startup, spawn_hint)
-        .add_systems(Update, (reload_on_change, show_status));
+        .add_systems(Update, (reload_on_change, show_status, fit_hint));
 
     Ok(exit_code(app.run()))
 }
@@ -353,6 +371,17 @@ fn reload_on_change(
     status.0 = loaded.problems;
 }
 
+/// What the banner says about `problems`: the first few, and how many more there
+/// are.
+fn banner_lines(problems: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = problems.iter().take(BANNER_PROBLEMS).cloned().collect();
+    let more = problems.len() - lines.len();
+    if more > 0 {
+        lines.push(format!("and {more} more, which `gesso check` lists"));
+    }
+    lines
+}
+
 /// Show what is wrong with the file in the top-left corner, or nothing.
 fn show_status(
     mut commands: Commands,
@@ -370,22 +399,13 @@ fn show_status(
         return;
     }
 
-    let lines: Vec<_> = status
-        .0
-        .iter()
-        .map(|problem| text(&theme, problem.clone(), theme.metrics.font_md, Role::Error))
+    let lines: Vec<_> = banner_lines(&status.0)
+        .into_iter()
+        .map(|line| text(&theme, line, theme.metrics.font_md, Role::Error))
         .collect();
-    commands
+    let banner = commands
         .spawn((
-            StatusBanner,
-            GlobalZIndex(z::CHROME),
-            // What it covers is still the world's to click.
-            Pickable::IGNORE,
             Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(theme.metrics.space_md),
-                top: Val::Px(theme.metrics.space_md),
-                max_width: Val::Percent(70.0),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(theme.metrics.space_xs),
                 padding: UiRect::all(Val::Px(theme.metrics.space_md)),
@@ -394,35 +414,88 @@ fn show_status(
             },
             BackgroundColor(theme.color(Role::Panel)),
             BorderColor::all(theme.color(Role::Error)),
+            // What it covers is still the world's to click.
+            Pickable::IGNORE,
         ))
         .with_children(|banner| {
             for line in lines {
                 banner.spawn((line, Pickable::IGNORE));
             }
-        });
+        })
+        .id();
+    // The room there is for it. A `max_width` on the banner itself would have
+    // its height worked out before its lines wrap, and they would run out of it.
+    commands
+        .spawn((
+            StatusBanner,
+            GlobalZIndex(z::CHROME),
+            Pickable::IGNORE,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(theme.metrics.space_md),
+                top: Val::Px(theme.metrics.space_md),
+                right: Val::Percent(30.0),
+                ..default()
+            },
+        ))
+        .add_child(banner);
 }
 
-/// Say how to get around, in the bottom-left corner.
+/// Say how to get around, along the bottom of the window.
 fn spawn_hint(mut commands: Commands, theme: Res<Theme>) {
-    commands.spawn((
-        GlobalZIndex(z::CHROME),
-        Pickable::IGNORE,
-        Node {
-            position_type: PositionType::Absolute,
-            left: Val::Px(theme.metrics.space_md),
-            bottom: Val::Px(theme.metrics.space_md),
-            ..default()
-        },
-        children![(
-            text(
-                &theme,
-                "Double-click a node marked +N to open it   |   Backspace closes   |   Home fits the view   |   / finds   |   hjkl move   |   Right-click or hold a finger for every motion",
-                theme.metrics.font_sm,
-                Role::TextMuted,
-            ),
+    commands
+        .spawn((
+            HintLine,
+            GlobalZIndex(z::CHROME),
             Pickable::IGNORE,
-        )],
-    ));
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(theme.metrics.space_md),
+                bottom: Val::Px(theme.metrics.space_sm),
+                ..default()
+            },
+        ))
+        // As wide as the hints need, up to all of the line. Filled in, so that
+        // they can be read over whatever card is behind them.
+        .with_child((
+            Node {
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(theme.metrics.space_lg),
+                padding: UiRect::axes(
+                    Val::Px(theme.metrics.space_md),
+                    Val::Px(theme.metrics.space_sm),
+                ),
+                ..default()
+            },
+            BackgroundColor(theme.color(Role::Panel)),
+            Pickable::IGNORE,
+            Children::spawn(SpawnIter(
+                HINTS
+                    .map(|hint| {
+                        (
+                            text(&theme, hint, theme.metrics.font_sm, Role::TextMuted),
+                            Pickable::IGNORE,
+                        )
+                    })
+                    .into_iter(),
+            )),
+        ));
+}
+
+/// End the hint where the minimap begins: what doesn't fit on one line goes on
+/// the next, rather than under the minimap or out of the window.
+fn fit_hint(
+    theme: Res<Theme>,
+    minimap: Res<MinimapViewport>,
+    mut hints: Query<&mut Node, With<HintLine>>,
+) {
+    if !minimap.is_changed() {
+        return;
+    }
+    for mut node in &mut hints {
+        node.right =
+            Val::Px(minimap.bottom_right_offset.x + minimap.width + theme.metrics.space_md);
+    }
 }
 
 /// Hold `render` to the frame rate a display would, since it isn't waiting on
@@ -655,6 +728,109 @@ mod test_view {
         };
         assert!(at_once <= STILL_FRAMES + 4, "{at_once}");
         assert!(eased > 30, "{eased}");
+    }
+
+    #[test]
+    fn the_banner_counts_the_problems_it_has_no_room_for() {
+        let problems: Vec<String> = (0..60).map(|n| format!("problem {n}")).collect();
+        assert_eq!(banner_lines(&problems[..0]), Vec::<String>::new());
+        assert_eq!(
+            banner_lines(&problems[..BANNER_PROBLEMS]),
+            problems[..BANNER_PROBLEMS]
+        );
+        let lines = banner_lines(&problems);
+        assert_eq!(lines[..BANNER_PROBLEMS], problems[..BANNER_PROBLEMS]);
+        assert_eq!(
+            lines[BANNER_PROBLEMS..],
+            ["and 55 more, which `gesso check` lists"]
+        );
+    }
+
+    #[test]
+    fn the_banner_is_as_tall_as_its_lines_come_out() {
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+        use bevy::input::InputPlugin;
+        use bevy::picking::DefaultPickingPlugins;
+        use bevy::text::TextPlugin;
+
+        for width in [1280, 400] {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                TransformPlugin,
+                AssetPlugin::default(),
+                InputPlugin,
+                WindowPlugin {
+                    primary_window: None,
+                    ..default()
+                },
+                DefaultPickingPlugins,
+            ))
+            .init_asset::<Image>()
+            .init_asset::<TextureAtlasLayout>()
+            .add_plugins((TextPlugin, bevy::ui::UiPlugin))
+            .init_resource::<Theme>()
+            .insert_resource(Status(vec!["a problem that goes on ".repeat(10); 3]))
+            .add_systems(Update, show_status);
+            app.world_mut().spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(width, 800),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ));
+            app.update();
+            app.update();
+
+            let world = app.world_mut();
+            let heights: Vec<f32> = world
+                .query_filtered::<&ComputedNode, With<Text>>()
+                .iter(world)
+                .map(|line| line.size.y)
+                .collect();
+            assert_eq!(heights.len(), 3);
+            assert!(heights[0] > 30.0, "nothing wrapped: {heights:?}");
+            let banner = world
+                .query_filtered::<&ComputedNode, With<StatusBanner>>()
+                .single(world)
+                .unwrap()
+                .size;
+            assert!(banner.x < width as f32, "{banner} in {width}");
+            assert!(
+                banner.y > heights.iter().sum::<f32>(),
+                "{banner} around {heights:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hint_stops_short_of_the_minimap() {
+        let mut app = App::new();
+        app.init_resource::<Theme>()
+            .init_resource::<MinimapViewport>()
+            .add_systems(Startup, spawn_hint)
+            .add_systems(Update, fit_hint);
+        for (width, height) in [(1280.0, 720.0), (400.0, 800.0)] {
+            let minimap = MinimapViewport::from_window_size(width, height);
+            app.insert_resource(minimap);
+            app.update();
+            let world = app.world_mut();
+            let node = world
+                .query_filtered::<&Node, With<HintLine>>()
+                .single(world)
+                .unwrap();
+            let Val::Px(right) = node.right else {
+                panic!("the hint isn't placed in pixels: {:?}", node.right);
+            };
+            assert!(right > minimap.bottom_right_offset.x + minimap.width);
+            assert!(right < width / 2.0, "{right} in a window {width} wide");
+        }
     }
 
     #[test]

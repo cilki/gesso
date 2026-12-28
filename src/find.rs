@@ -27,7 +27,7 @@ use bevy_ui_widgets::Button;
 /// How many matches are listed at most.
 const MAX_RESULTS: usize = 8;
 
-/// How wide the box is, in logical pixels.
+/// How wide the box is, in logical pixels, in a window with room for it.
 const BOX_WIDTH: f32 = 440.0;
 
 /// How big a result's icon is, in logical pixels.
@@ -106,14 +106,16 @@ fn open_find(
             position_type: PositionType::Absolute,
             top: Val::Px(theme.metrics.space_lg),
             left: Val::Percent(50.0),
-            margin: UiRect::left(Val::Px(-BOX_WIDTH / 2.0)),
             width: Val::Px(BOX_WIDTH),
+            max_width: Val::Percent(96.0),
             flex_direction: FlexDirection::Column,
             padding: UiRect::all(Val::Px(theme.metrics.space_md)),
             row_gap: Val::Px(theme.metrics.space_sm),
             border: UiRect::all(Val::Px(1.0)),
             ..default()
         })
+        // Back by half of however wide it came out.
+        .insert(UiTransform::from_translation(Val2::percent(-50.0, 0.0)))
         .add_children(&[field, list])
         .id();
     focus.set(field, FocusCause::Navigated);
@@ -323,6 +325,11 @@ mod tests {
     use super::*;
     use crate::graph::Graph;
     use crate::model::Estate;
+    use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+    use bevy::input::InputPlugin;
+    use bevy::picking::DefaultPickingPlugins;
+    use bevy::text::TextPlugin;
+    use bevy::ui::{UiGlobalTransform, UiPlugin};
 
     /// `steer_find` alone, with the box open on three results, the second row
     /// under a pointer that has stopped moving.
@@ -367,6 +374,61 @@ mod tests {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.reset_all();
         keys.press(key);
+    }
+
+    /// Where the box's left and right edges are once it has been opened, and laid
+    /// out by bevy, in a window `width` wide.
+    fn edges(width: u32) -> (f32, f32) {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            AssetPlugin::default(),
+            InputPlugin,
+            WindowPlugin {
+                primary_window: None,
+                ..default()
+            },
+            DefaultPickingPlugins,
+        ))
+        .init_asset::<Image>()
+        .init_asset::<TextureAtlasLayout>()
+        .add_plugins((TextPlugin, UiPlugin))
+        .init_resource::<Theme>()
+        .init_resource::<UiPointerState>()
+        .init_resource::<InputFocus>()
+        .init_resource::<Finding>()
+        .add_systems(Update, open_find);
+        app.world_mut().spawn((
+            Camera2d,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::new(width, 800),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+        ));
+        press(&mut app, KeyCode::Slash);
+        // The input plugin would clear the press before `Update` saw it.
+        app.world_mut().run_schedule(Update);
+        app.update();
+
+        let root = app.world().resource::<Finding>().open.unwrap().root;
+        let root = app.world().entity(root);
+        let middle = root.get::<UiGlobalTransform>().unwrap().translation.x;
+        let half = root.get::<ComputedNode>().unwrap().size.x / 2.0;
+        (middle - half, middle + half)
+    }
+
+    #[test]
+    fn the_box_is_in_the_middle_of_the_window_and_never_wider_than_it() {
+        assert_eq!(edges(1280), (420.0, 860.0));
+        // A phone's width, with a margin on either side.
+        assert_eq!(edges(400), (8.0, 392.0));
     }
 
     #[test]
