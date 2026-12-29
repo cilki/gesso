@@ -41,9 +41,9 @@ const MOBILE_WIDTH: f32 = 800.0;
 /// Width of an expanded panel on a desktop-sized window, in logical pixels.
 const EXPANDED_WIDTH: f32 = 420.0;
 
-/// Fraction of the window height an expanded panel may grow to before its body
+/// Percentage of the window height an expanded panel may grow to before its body
 /// starts scrolling.
-const EXPANDED_MAX_HEIGHT: f32 = 0.7;
+const EXPANDED_MAX_HEIGHT: f32 = 70.0;
 
 /// How far below its node a collapsed panel sits, per verbosity level. The
 /// offset shrinks with the panel so the gap stays proportionate.
@@ -270,16 +270,10 @@ pub fn manage_node_panels(
     mut images: ResMut<Assets<Image>>,
     mut icon_cache: ResMut<IconCache>,
     nodes: PanelNodes,
-    panels: Query<(Entity, &NodePanelUi)>,
+    panels: Query<(Entity, &NodePanelUi, Has<ModalRoot>)>,
 ) {
-    let window_size = windows
-        .single()
-        .map(|w| Vec2::new(w.width(), w.height()))
-        .unwrap_or(Vec2::new(1280.0, 720.0));
-    let solo_selected = selected
-        .single()
-        .ok()
-        .filter(|_| !(held_back.0 && window_size.x < MOBILE_WIDTH));
+    let narrow = windows.single().is_ok_and(|w| w.width() < MOBILE_WIDTH);
+    let solo_selected = selected.single().ok().filter(|_| !(held_back.0 && narrow));
     let camera = camera.single().ok();
 
     // bevy_ui lays out every UI node in every frame, hidden or not, so a card
@@ -320,7 +314,7 @@ pub fn manage_node_panels(
     // expanded panel's shape says nothing of verbosity, so scrolling the wheel
     // can't restart a terminal.
     let mut kept = HashSet::new();
-    for (panel_entity, panel) in &panels {
+    for (panel_entity, panel, is_sheet) in &panels {
         let want = nodes
             .get(panel.node)
             .ok()
@@ -329,6 +323,11 @@ pub fn manage_node_panels(
             });
         if want == Some(panel.state) && panel.key == active.key {
             kept.insert(panel.node);
+            // The window was resized past the width that decides between the
+            // two. What is in the panel stays as it is, a terminal included.
+            if panel.state == PanelState::Expanded && is_sheet != narrow {
+                frame_expanded(&mut commands.entity(panel_entity), panel.node, narrow);
+            }
             continue;
         }
         if panel.state == PanelState::Expanded
@@ -391,7 +390,7 @@ pub fn manage_node_panels(
             PanelState::Collapsed(verbosity) => {
                 spawn_collapsed(&mut commands, &theme, node, lead, verbosity)
             }
-            PanelState::Expanded => spawn_expanded(&mut commands, &theme, node, lead, window_size),
+            PanelState::Expanded => spawn_expanded(&mut commands, &theme, node, lead, narrow),
         };
         commands.entity(root).insert(NodePanelUi {
             node,
@@ -469,23 +468,13 @@ fn spawn_collapsed(
 
 /// Spawn the expanded panel: a header with `lead`, the icon and the identity
 /// line, and the pin / close buttons, over a scrolling body.
-///
-/// On a narrow window the panel stops following its node and takes over the
-/// screen, tagged [`ModalRoot`] so world gestures are locked out until it is
-/// closed — there is no room to work in a floating panel on a phone.
 fn spawn_expanded(
     commands: &mut Commands,
     theme: &Theme,
     node: Entity,
     lead: [Entity; 2],
-    window_size: Vec2,
+    narrow: bool,
 ) -> SpawnedPanel {
-    let frame = Node {
-        position_type: PositionType::Absolute,
-        flex_direction: FlexDirection::Column,
-        border: UiRect::all(Val::Px(1.0)),
-        ..default()
-    };
     let mut root = commands.spawn((
         GlobalZIndex(z::PANEL),
         BackgroundColor(theme.color(Role::Panel)),
@@ -494,32 +483,7 @@ fn spawn_expanded(
         ThemedBorder(Role::Border),
         BlocksWorldInput,
     ));
-    if window_size.x < MOBILE_WIDTH {
-        root.insert((
-            ModalRoot,
-            Node {
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                ..frame
-            },
-        ));
-    } else {
-        root.insert((
-            WorldAnchored {
-                target: node,
-                offset: Vec2::new(0.0, 55.0),
-                clamp: true,
-            },
-            ClearsTarget,
-            Node {
-                width: Val::Px(EXPANDED_WIDTH),
-                max_height: Val::Px(window_size.y * EXPANDED_MAX_HEIGHT),
-                ..frame
-            },
-        ));
-    }
+    frame_expanded(&mut root, node, narrow);
     let root = root.id();
 
     let pin = commands
@@ -576,6 +540,50 @@ fn spawn_expanded(
     commands.entity(root).add_children(&[header, body]);
 
     SpawnedPanel { root, body }
+}
+
+/// Give the root of an expanded panel its place on the window, whichever place
+/// it had before.
+///
+/// On a `narrow` window the panel stops following its node and takes over the
+/// screen, tagged [`ModalRoot`] so world gestures are locked out until it is
+/// closed — there is no room to work in a floating panel on a phone.
+fn frame_expanded(root: &mut EntityCommands, node: Entity, narrow: bool) {
+    let frame = Node {
+        position_type: PositionType::Absolute,
+        flex_direction: FlexDirection::Column,
+        border: UiRect::all(Val::Px(1.0)),
+        ..default()
+    };
+    if narrow {
+        root.remove::<(WorldAnchored, ClearsTarget)>().insert((
+            ModalRoot,
+            // Where following the node had put it, or hidden it.
+            UiTransform::default(),
+            Visibility::Inherited,
+            Node {
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..frame
+            },
+        ));
+    } else {
+        root.remove::<ModalRoot>().insert((
+            WorldAnchored {
+                target: node,
+                offset: Vec2::new(0.0, 55.0),
+                clamp: true,
+            },
+            ClearsTarget,
+            Node {
+                width: Val::Px(EXPANDED_WIDTH),
+                max_height: Val::Vh(EXPANDED_MAX_HEIGHT),
+                ..frame
+            },
+        ));
+    }
 }
 
 /// Marks a panel's identity line and points back at the node it names.
@@ -937,6 +945,57 @@ mod test_node_panel {
             app.insert_resource(SheetHeldBack(false));
             app.update();
             assert_eq!(panels(&mut app)[0].2, PanelState::Expanded, "{width}");
+        }
+    }
+
+    #[test]
+    fn an_open_panel_is_a_sheet_only_while_the_window_is_narrow() {
+        let (mut app, panel) = app();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let node = spawn_node(&mut app);
+        app.world_mut().entity_mut(node).insert(Selected);
+
+        let mut root = None;
+        for width in [1280.0, 400.0, 1280.0] {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .resolution
+                .set(width, 800.0);
+            app.update();
+
+            // The same panel throughout: building it again would restart
+            // whatever it is showing.
+            let (built, ..) = panels(&mut app)[0];
+            assert_eq!(*root.get_or_insert(built), built, "{width}");
+            assert_eq!(panel.counts(), [0, 1, 0], "{width}");
+
+            let sheet = width < MOBILE_WIDTH;
+            let built = app.world().entity(built);
+            assert_eq!(built.contains::<ModalRoot>(), sheet, "{width}");
+            assert_eq!(built.contains::<WorldAnchored>(), !sheet, "{width}");
+            assert_eq!(built.contains::<ClearsTarget>(), !sheet, "{width}");
+            let across = if sheet {
+                Val::Percent(100.0)
+            } else {
+                Val::Px(EXPANDED_WIDTH)
+            };
+            assert_eq!(built.get::<Node>().unwrap().width, across, "{width}");
+
+            // Following its node leaves a floating panel moved, or hidden, and
+            // a sheet can be neither.
+            if sheet {
+                assert_eq!(built.get::<UiTransform>().unwrap().translation, Val2::ZERO);
+                assert_eq!(built.get::<Visibility>().unwrap(), Visibility::Inherited);
+            }
+            let mut built = app.world_mut().entity_mut(root.unwrap());
+            built.insert((
+                UiTransform::from_translation(Val2::px(300.0, 200.0)),
+                Visibility::Hidden,
+            ));
         }
     }
 
