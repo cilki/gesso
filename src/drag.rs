@@ -159,7 +159,7 @@ pub struct PendingPress {
 
 /// Whether the pointer travelled far enough between `origin` and `cursor` to
 /// count as a drag rather than a click.
-fn is_drag(origin: Vec2, cursor: Vec2) -> bool {
+pub(crate) fn is_drag(origin: Vec2, cursor: Vec2) -> bool {
     cursor.distance(origin) > CLICK_SLOP
 }
 

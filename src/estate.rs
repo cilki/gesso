@@ -38,7 +38,9 @@
 //! layouts in [`crate::layout`] and [`crate::terrain_layout`], which this
 //! plugin switches off.
 
-use crate::drag::{cursor_world_position, is_visible, node_at, select_only, update_node_drag};
+use crate::drag::{
+    cursor_world_position, is_drag, is_visible, node_at, select_only, update_node_drag,
+};
 use crate::estate_layout::{
     Moved, Slot, TERRAIN_NAME_ROOM, arrange, glide_to_slots, terrain_levels,
 };
@@ -1520,7 +1522,21 @@ fn close_last(
     }
 }
 
+/// The first click of what may become a double-click on a composite.
+pub struct FirstClick {
+    /// When it was, in seconds.
+    at: f32,
+    /// Where it was, in logical pixels of the window.
+    cursor: Vec2,
+    /// The composite that was clicked.
+    path: String,
+}
+
 /// Open a composite when it is double-clicked.
+///
+/// The first click selects it, and that can put its panel under the pointer: on
+/// a narrow window the panel covers everything. A second click in the same
+/// place is still meant for the composite, whatever has come up over it.
 #[allow(clippy::too_many_arguments)]
 pub fn open_on_double_click(
     ui_pointer: Res<UiPointerState>,
@@ -1532,31 +1548,49 @@ pub fn open_on_double_click(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     nodes: Composites,
-    mut last_click: Local<Option<(f32, String)>>,
+    mut last_click: Local<Option<FirstClick>>,
 ) {
     if !mouse.just_pressed(MouseButton::Left) {
         return;
     }
-    let hit = (!ui_pointer.over_ui_blocking)
-        .then(|| cursor_world_position(&windows, &cameras))
-        .flatten()
-        .and_then(|cursor| composite_at(cursor, &nodes));
-    let Some((path, position)) = hit else {
-        *last_click = None;
+    let now = time.elapsed_secs();
+    let first = last_click
+        .take()
+        .filter(|first| now - first.at <= DOUBLE_CLICK_SECS);
+    let Some(cursor) = windows.single().ok().and_then(Window::cursor_position) else {
         return;
     };
 
-    let now = time.elapsed_secs();
-    let double = last_click
-        .as_ref()
-        .is_some_and(|(at, last)| *last == path && now - at <= DOUBLE_CLICK_SECS);
-    if double {
-        *last_click = None;
-        if opened.open(&graph.0, &path) {
-            flight.to(position, 1.0);
-        }
+    let path = if ui_pointer.over_ui_blocking {
+        first
+            .as_ref()
+            .filter(|first| !is_drag(first.cursor, cursor))
+            .map(|first| first.path.clone())
     } else {
-        *last_click = Some((now, path));
+        cursor_world_position(&windows, &cameras)
+            .and_then(|at| composite_at(at, &nodes))
+            .map(|(path, _)| path)
+    };
+    let Some(path) = path else {
+        return;
+    };
+
+    if first.is_none_or(|first| first.path != path) {
+        *last_click = Some(FirstClick {
+            at: now,
+            cursor,
+            path,
+        });
+        return;
+    }
+    let position = nodes
+        .iter()
+        .find(|(_, node, ..)| node.path == path)
+        .map(|(_, _, transform, ..)| transform.translation.truncate());
+    if let Some(position) = position
+        && opened.open(&graph.0, &path)
+    {
+        flight.to(position, 1.0);
     }
 }
 
@@ -2231,6 +2265,7 @@ mod test_estate {
     /// The plugin in a windowless app, drawing `text`.
     mod in_an_app {
         use super::*;
+        use crate::drag::test_drag::spawn_view;
         use bevy::ecs::system::RunSystemOnce;
         use bevy::input::mouse::MouseScrollUnit;
         use bevy::input::touch::TouchPhase;
@@ -3121,6 +3156,67 @@ mod test_estate {
 
             scroll(&mut app, -1.0);
             assert_eq!(app.world().resource::<Opened>().paths(), ["web"]);
+        }
+
+        /// Press and let go of the left button with the pointer at `cursor`.
+        fn click(app: &mut App, window: Entity, cursor: Vec2) {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .set_cursor_position(Some(cursor));
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+            app.update();
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.release(MouseButton::Left);
+            mouse.clear();
+            app.update();
+        }
+
+        #[test]
+        fn a_double_click_opens_a_composite_even_once_its_panel_covers_it() {
+            const MIDDLE: Vec2 = Vec2::new(400.0, 300.0);
+            // Where the second click is, whether a panel is under it by then,
+            // and whether that is a double-click on the composite.
+            for (second, covered, opens) in [
+                (MIDDLE, false, true),
+                (MIDDLE, true, true),
+                (MIDDLE + 100.0, true, false),
+            ] {
+                let mut app = app(SHOP);
+                let window = spawn_view(app.world_mut());
+                let shop_at = where_node(&mut app, "shop");
+                let world = app.world_mut();
+                let mut camera = world.query_filtered::<&mut GlobalTransform, With<WorldView>>();
+                *camera.single_mut(world).unwrap() =
+                    GlobalTransform::from_translation(shop_at.extend(0.0));
+
+                click(&mut app, window, MIDDLE);
+                assert!(app.world().resource::<Opened>().paths().is_empty());
+                app.world_mut()
+                    .resource_mut::<UiPointerState>()
+                    .over_ui_blocking = covered;
+                click(&mut app, window, second);
+                assert_eq!(
+                    app.world().resource::<Opened>().is_open("shop"),
+                    opens,
+                    "{second} {covered}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_click_that_starts_on_the_ui_is_not_the_first_of_two() {
+            let mut app = app(SHOP);
+            let window = spawn_view(app.world_mut());
+            app.world_mut()
+                .resource_mut::<UiPointerState>()
+                .over_ui_blocking = true;
+            for _ in 0..2 {
+                click(&mut app, window, Vec2::new(400.0, 300.0));
+            }
+            assert!(app.world().resource::<Opened>().paths().is_empty());
         }
 
         #[test]
