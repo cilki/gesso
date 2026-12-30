@@ -19,7 +19,9 @@
 //!
 //! The keyboard moves the selection the way vim moves its cursor, and opens
 //! and closes on the way: see [`crate::motion`]. [`crate::menu`] offers the same
-//! motions to a finger.
+//! motions to a finger. On a narrow window the panel of what it selects covers
+//! everything, and takes the keys with it: Escape puts the panel away, and leaves
+//! the node selected for the next motion to start from.
 //!
 //! An application takes the view to any node, however deep, with [`GoTo`]:
 //! what the node is inside is opened, and the camera flies to it and selects
@@ -56,13 +58,15 @@ use crate::motion::{MotionRequest, move_selection};
 use crate::node::{
     NodeHitbox, NodeId, NodeIdentity, PanelPinned, Selected, WorldView, scale_node_svgs, spawn_node,
 };
-use crate::node_panel::{ActiveNodePanel, NodePanelUi, PanelState};
+use crate::node_panel::{
+    ActiveNodePanel, NodePanelUi, PanelState, SheetPutAway, manage_node_panels,
+};
 use crate::terrain::{
     RIM, TerrainLabelPlacement, TerrainLevels, TerrainMember, TerrainRegion, rebuild_terrains,
     rim_bounds, update_terrain_bounds,
 };
 use crate::ui::anchored::{WorldAnchored, top_under};
-use crate::ui::gating::UiPointerState;
+use crate::ui::gating::{ModalRoot, UiPointerState};
 use crate::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use crate::ui::theme::Role;
 use crate::ui::widgets::text;
@@ -70,6 +74,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::gizmos::config::GizmoConfigStore;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
+use bevy::ui::ComputedStackIndex;
 use bevy::window::PrimaryWindow;
 use bevy_rapier2d::prelude::RigidBody;
 use std::collections::{HashMap, HashSet};
@@ -435,6 +440,9 @@ impl Plugin for EstatePlugin {
             // Scrolling in on a composite opens it in the end, so it has to
             // still be under the pointer by then.
             .insert_resource(ZoomAnchor::Pointer)
+            // Before the sheets of this frame are built: the Escape that closes
+            // the motion menu lets one up, and isn't meant for it.
+            .add_systems(Update, put_sheet_away.before(manage_node_panels))
             // It writes transforms, so it follows the drag systems placing the
             // held node.
             .add_systems(Update, glide_to_slots.after(update_node_drag))
@@ -1658,6 +1666,32 @@ pub fn close_on_key(
         return;
     }
     close_last(&mut opened, &mut flight, &terrains);
+}
+
+/// Put away the panel covering a narrow window with Escape: the one on top, if
+/// several are pinned.
+///
+/// Its node stays selected, unlike with the panel's own close button. A motion
+/// with nothing selected goes to the node nearest the middle of the view, which
+/// is the one the view flew to when it was selected: the same panel would come
+/// straight back up.
+///
+/// A sheet has the keyboard for as long as it is up, so this doesn't ask
+/// [`UiPointerState`] for it.
+pub fn put_sheet_away(
+    mut commands: Commands,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    sheets: Query<(&NodePanelUi, &ComputedStackIndex), With<ModalRoot>>,
+) {
+    if !keyboard.just_pressed(KeyCode::Escape) {
+        return;
+    }
+    let on_top = sheets.iter().max_by_key(|(_, at)| at.0);
+    if let Some((panel, _)) = on_top
+        && let Ok(mut node) = commands.get_entity(panel.node)
+    {
+        node.remove::<PanelPinned>().insert(SheetPutAway);
+    }
 }
 
 /// Fit the view to everything on screen with Home.
@@ -3470,6 +3504,124 @@ mod test_estate {
             }
             assert!(app.world().resource::<Opened>().paths().is_empty());
             assert_eq!(selected(&mut app), ["shop"]);
+        }
+
+        /// The nodes whose panel covers the window.
+        fn sheets(app: &mut App) -> Vec<String> {
+            let world = app.world_mut();
+            let mut sheets = world.query_filtered::<&NodePanelUi, With<ModalRoot>>();
+            let mut paths: Vec<String> = sheets
+                .iter(world)
+                .map(|panel| world.get::<EstateNode>(panel.node).unwrap().path.clone())
+                .collect();
+            paths.sort();
+            paths
+        }
+
+        /// The app with node panels, in a window as narrow as a phone's.
+        fn on_a_phone(text: &str) -> App {
+            use crate::node_panel::NodePanelPlugin;
+            use crate::ui::icon::IconCache;
+            use crate::ui::theme::Theme;
+            use bevy::window::WindowResolution;
+
+            let mut app = unstarted(text);
+            app.init_asset::<Image>()
+                .init_resource::<IconCache>()
+                .init_resource::<Theme>()
+                .add_plugins(NodePanelPlugin);
+            app.world_mut().spawn((
+                Window {
+                    resolution: WindowResolution::new(400, 800),
+                    ..default()
+                },
+                PrimaryWindow,
+            ));
+            app.update();
+            app
+        }
+
+        #[test]
+        fn escape_puts_a_sheet_away_and_a_motion_goes_on_from_its_node() {
+            let mut app = on_a_phone(SHOP);
+            go(&mut app, "shop/api");
+            app.update();
+            assert_eq!(sheets(&mut app), ["shop/api"]);
+
+            key(&mut app, KeyCode::Escape);
+            app.update();
+            assert!(sheets(&mut app).is_empty());
+            assert_eq!(selected(&mut app), ["shop/api"]);
+
+            // On to the next node, whose own sheet comes up, and back again to
+            // the one that was put away.
+            for path in ["shop/worker", "shop/api"] {
+                key(&mut app, KeyCode::KeyW);
+                app.update();
+                assert_eq!(selected(&mut app), [path]);
+                assert_eq!(sheets(&mut app), [path]);
+                key(&mut app, KeyCode::Escape);
+                app.update();
+            }
+
+            // Selecting the node it is already on brings the sheet back.
+            go(&mut app, "shop/api");
+            app.update();
+            assert_eq!(sheets(&mut app), ["shop/api"]);
+        }
+
+        #[test]
+        fn escape_puts_pinned_sheets_away_from_the_top() {
+            let mut app = on_a_phone(SHOP);
+            for path in ["web", "assets", "shop"] {
+                let node = node(&mut app, path);
+                app.world_mut().entity_mut(node).insert(PanelPinned);
+            }
+            app.update();
+            assert_eq!(sheets(&mut app), ["assets", "shop", "web"]);
+            // The order bevy_ui would have drawn them in.
+            let world = app.world_mut();
+            let roots: Vec<(Entity, Entity)> = world
+                .query::<(Entity, &NodePanelUi)>()
+                .iter(world)
+                .map(|(root, panel)| (root, panel.node))
+                .collect();
+            for (root, node) in roots {
+                let path = &world.get::<EstateNode>(node).unwrap().path;
+                let at = ["web", "shop", "assets"].iter().position(|on| on == path);
+                world
+                    .entity_mut(root)
+                    .insert(ComputedStackIndex(at.unwrap() as u32));
+            }
+
+            for left in [&["shop", "web"][..], &["web"], &[]] {
+                key(&mut app, KeyCode::Escape);
+                app.update();
+                assert_eq!(sheets(&mut app), left);
+            }
+        }
+
+        #[test]
+        fn the_escape_that_lets_a_sheet_up_doesnt_put_it_away() {
+            use crate::node_panel::SheetHeldBack;
+
+            // Closes the way the motion menu does.
+            fn close(keyboard: Res<ButtonInput<KeyCode>>, mut held_back: ResMut<SheetHeldBack>) {
+                if keyboard.just_pressed(KeyCode::Escape) {
+                    held_back.0 = false;
+                }
+            }
+
+            let mut app = on_a_phone(SHOP);
+            app.insert_resource(SheetHeldBack(true))
+                .add_systems(Update, close.before(manage_node_panels));
+            go(&mut app, "web");
+            app.update();
+            assert!(sheets(&mut app).is_empty());
+
+            key(&mut app, KeyCode::Escape);
+            app.update();
+            assert_eq!(sheets(&mut app), ["web"]);
         }
 
         #[test]

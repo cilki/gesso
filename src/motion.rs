@@ -10,7 +10,9 @@
 //! With nothing selected, any of them but `-` selects the node nearest the
 //! middle of the view, and `-` closes the composite opened last and selects
 //! it. A key held with Ctrl, Alt, Super or Shift is left alone, and so is
-//! everything while a text field has the keyboard.
+//! everything while a text field has the keyboard, or while the details of a node
+//! cover a narrow window. Escape puts those away
+//! ([`put_sheet_away`](crate::estate::put_sheet_away)).
 //!
 //! Anything else that offers the motions asks for one with [`MotionRequest`], as
 //! [`crate::menu`] does for a touch screen.
