@@ -54,7 +54,7 @@ use crate::layout::AutoLayout;
 use crate::model::generic::DEFAULT_ICON;
 use crate::motion::{MotionRequest, move_selection};
 use crate::node::{
-    NodeHitbox, NodeId, NodeIdentity, Selected, WorldView, scale_node_svgs, spawn_node,
+    NodeHitbox, NodeId, NodeIdentity, PanelPinned, Selected, WorldView, scale_node_svgs, spawn_node,
 };
 use crate::node_panel::ActiveNodePanel;
 use crate::terrain::{
@@ -500,7 +500,13 @@ pub fn sync_estate(
     mut levels: ResMut<TerrainLevels>,
     mut active: ResMut<ActiveNodePanel>,
     mut moved: ResMut<Moved>,
-    nodes: Query<(Entity, &EstateNode, &Transform)>,
+    nodes: Query<(
+        Entity,
+        &EstateNode,
+        &Transform,
+        Has<Selected>,
+        Has<PanelPinned>,
+    )>,
     terrains: Query<(Entity, &EstateTerrain, &Transform)>,
     links: Query<Entity, With<EstateLink>>,
     mut pending: Local<Option<bool>>,
@@ -573,8 +579,11 @@ pub fn sync_estate(
     let mut was_terrain: HashMap<&str, Vec2> = HashMap::new();
     let mut kept_nodes: HashMap<&str, Entity> = HashMap::new();
     let mut kept_terrains: HashSet<&str> = HashSet::new();
+    // Whether each node was selected, and whether its panel was pinned.
+    let mut was_marked: HashMap<&str, (bool, bool)> = HashMap::new();
 
-    for (entity, node, transform) in &nodes {
+    for (entity, node, transform, selected, pinned) in &nodes {
+        was_marked.insert(node.path.as_str(), (selected, pinned));
         was_node.insert(node.path.as_str(), transform.translation.truncate());
         let index = graph.index_of(&node.path);
         let wanted = index.is_some_and(|index| {
@@ -711,6 +720,14 @@ pub fn sync_estate(
                 commands
                     .entity(entity)
                     .insert(RigidBody::KinematicPositionBased);
+                // Drawn afresh, it is still the node the user picked.
+                let (selected, pinned) = was_marked.get(path).copied().unwrap_or_default();
+                if selected {
+                    commands.entity(entity).insert(Selected);
+                }
+                if pinned {
+                    commands.entity(entity).insert(PanelPinned);
+                }
                 if !node.children.is_empty() {
                     let count = format!("+{}", node.children.len());
                     let text = Vec2::new(
@@ -3103,6 +3120,30 @@ mod test_estate {
             assert_ne!(app.world().resource::<ActiveNodePanel>().key, key);
             let world = app.world_mut();
             assert_eq!(world.query::<&EstateLink>().iter(world).count(), 0);
+        }
+
+        #[test]
+        fn a_reload_that_draws_a_node_afresh_keeps_it_selected_and_pinned() {
+            let mut app = app(SHOP);
+            let web = node(&mut app, "web");
+            app.world_mut()
+                .entity_mut(web)
+                .insert((Selected, PanelPinned));
+
+            // `web` has gained a service, which its badge counts.
+            let reloaded = graph(&SHOP.replace("Ssh()", "Ssh(), Rdp()"));
+            app.world_mut().insert_resource(EstateGraph::new(reloaded));
+            app.update();
+
+            let redrawn = node(&mut app, "web");
+            assert_ne!(redrawn, web);
+            assert_eq!(selected(&mut app), ["web"]);
+            let world = app.world_mut();
+            let pinned: Vec<Entity> = world
+                .query_filtered::<Entity, With<PanelPinned>>()
+                .iter(world)
+                .collect();
+            assert_eq!(pinned, [redrawn]);
         }
 
         #[test]
