@@ -511,8 +511,29 @@ fn spawn_expanded(
         .id();
 
     let gap = theme.metrics.space_sm;
-    let left = commands.spawn(row(gap)).add_children(&lead).id();
-    let right = commands.spawn(row(gap)).add_children(&[pin, close]).id();
+    // However long the name is, it wraps in the room the icon and the buttons
+    // leave it, in the middle of a word if it has to: a name that pushed the
+    // close button out of a sheet would leave no way to close it. It is given
+    // that room rather than asked for its width, which for text that may break
+    // anywhere comes to a single character.
+    let the_rest = Node {
+        flex_grow: 1.0,
+        flex_basis: Val::Px(0.0),
+        min_width: Val::Px(0.0),
+        ..row(gap)
+    };
+    commands.entity(lead[1]).insert((
+        TextLayout::linebreak(LineBreak::WordOrCharacter),
+        the_rest.clone(),
+    ));
+    let left = commands.spawn(the_rest).add_children(&lead).id();
+    let right = commands
+        .spawn(Node {
+            flex_shrink: 0.0,
+            ..row(gap)
+        })
+        .add_children(&[pin, close])
+        .id();
     let header = commands
         .spawn((
             Node {
@@ -996,6 +1017,98 @@ mod test_node_panel {
                 UiTransform::from_translation(Val2::px(300.0, 200.0)),
                 Visibility::Hidden,
             ));
+        }
+    }
+
+    #[test]
+    fn a_long_name_leaves_the_buttons_inside_the_panel() {
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+        use bevy::input::InputPlugin;
+        use bevy::picking::DefaultPickingPlugins;
+        use bevy::text::TextPlugin;
+        use bevy::ui::{UiGlobalTransform, UiPlugin};
+        use bevy::window::WindowResolution;
+
+        for (width, name, wraps) in [
+            (1280, "x".repeat(90), true),
+            (400, "x".repeat(90), true),
+            (1280, "web server".to_string(), false),
+            (400, "web server".to_string(), false),
+        ] {
+            let (mut app, _) = app();
+            app.add_plugins((
+                MinimalPlugins,
+                TransformPlugin,
+                AssetPlugin::default(),
+                InputPlugin,
+                WindowPlugin {
+                    primary_window: None,
+                    ..default()
+                },
+                DefaultPickingPlugins,
+            ))
+            .init_asset::<Image>()
+            .init_asset::<TextureAtlasLayout>()
+            .add_plugins((TextPlugin, UiPlugin));
+            app.world_mut().spawn((
+                Window {
+                    resolution: WindowResolution::new(width, 800),
+                    ..default()
+                },
+                PrimaryWindow,
+            ));
+            app.world_mut().spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(width, 800),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ));
+            let node = spawn_node(&mut app);
+            app.world_mut()
+                .entity_mut(node)
+                .insert((Selected, NodeIdentity(name)));
+            app.update();
+            app.update();
+
+            let (root, ..) = panels(&mut app)[0];
+            let world = app.world_mut();
+            let across = |entity: EntityRef| {
+                let middle = entity.get::<UiGlobalTransform>().unwrap().translation.x;
+                let half = entity.get::<ComputedNode>().unwrap().size.x / 2.0;
+                (middle - half, middle + half)
+            };
+            let (left, right) = across(world.entity(root));
+            assert!(right - left > 300.0, "{width}: {left} to {right}");
+            let buttons: Vec<(f32, f32)> = world
+                .query_filtered::<EntityRef, With<Button>>()
+                .iter(world)
+                .map(across)
+                .collect();
+            assert_eq!(buttons.len(), 2);
+            let name = world
+                .query_filtered::<EntityRef, With<PanelIdentityLabel>>()
+                .single(world)
+                .unwrap();
+            let lines =
+                name.get::<ComputedNode>().unwrap().size.y / Theme::default().metrics.font_lg;
+            // A line is a little taller than its font. Ninety characters are
+            // two or three of them, not ninety.
+            assert_eq!(lines > 2.0, wraps, "{width}: {lines} lines");
+            assert!(lines < 6.0, "{width}: {lines} lines");
+            let name = across(name);
+            for button in buttons {
+                assert!(
+                    name.1 <= button.0 && button.0 < button.1 && button.1 <= right,
+                    "{width}: {button:?} beside {name:?} in {left} to {right}"
+                );
+            }
         }
     }
 

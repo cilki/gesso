@@ -90,6 +90,8 @@ pub fn card_icon(image: Handle<Image>, px: f32) -> impl Bundle {
         Node {
             width: Val::Px(px),
             height: Val::Px(px),
+            // A long name beside it doesn't squeeze it.
+            flex_shrink: 0.0,
             ..default()
         },
     )
