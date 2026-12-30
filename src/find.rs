@@ -194,7 +194,7 @@ fn steer_find(
         .take()
         .or_else(|| {
             keyboard
-                .just_pressed(KeyCode::Enter)
+                .any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
                 .then_some(finding.chosen)
         })
         .and_then(|place| finding.results.get(place).copied());
@@ -481,6 +481,15 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         app.update();
         assert_eq!(app.world().resource::<GoTo>().pending(), Some("ab"));
+        assert!(app.world().resource::<Finding>().open.is_none());
+    }
+
+    #[test]
+    fn enter_on_the_keypad_goes_to_the_choice_too() {
+        let mut app = app();
+        press(&mut app, KeyCode::NumpadEnter);
+        app.update();
+        assert_eq!(app.world().resource::<GoTo>().pending(), Some("a"));
         assert!(app.world().resource::<Finding>().open.is_none());
     }
 }

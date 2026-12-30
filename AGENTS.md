@@ -63,7 +63,10 @@ depth.
   siblings, Enter into a composite, `-` back out of it. `motion::step` is a
   pure function of the graph, what is on screen and what is selected;
   `move_selection`, part of `EstatePlugin`, reads the keys and carries it out.
-  Anything else asks for a motion through `motion::MotionRequest`.
+  Anything else asks for a motion through `motion::MotionRequest`. On a narrow
+  window the full-screen panel of what it selects has the keyboard until Escape
+  puts it away (`estate::put_sheet_away`), which leaves the node selected: with
+  nothing selected, the next motion would go straight back to the same node.
 - `menu::MotionMenuPlugin` is the same motions as buttons, for a touch screen: a
   finger held still opens it (or a right-click), selecting the node under it.
   The buttons name their keys while `menu::KeyboardPresent`, which is a guess:

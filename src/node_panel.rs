@@ -99,6 +99,13 @@ impl Default for PanelsVisible {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SheetHeldBack(pub bool);
 
+/// On a node whose sheet was put away while the node stayed selected: on a narrow
+/// window it keeps its card, as under [`SheetHeldBack`], until it is selected
+/// again. Moving the selection to the node it is already on counts, so a click
+/// on the node brings the sheet back.
+#[derive(Component)]
+pub struct SheetPutAway;
+
 /// The verbosity every collapsed panel is currently built at, derived from
 /// the world view's zoom. Held as a resource so panels rebuild once per band
 /// change rather than once per frame of a scroll.
@@ -160,6 +167,7 @@ impl Plugin for NodePanelPlugin {
             .init_resource::<PanelVerbosity>()
             .init_resource::<SheetHeldBack>()
             .init_resource::<ActiveNodePanel>()
+            .add_observer(bring_back_sheet)
             .add_systems(
                 Update,
                 (
@@ -173,6 +181,13 @@ impl Plugin for NodePanelPlugin {
                     .chain(),
             );
     }
+}
+
+/// Forget that a node's sheet was put away when the node is selected.
+fn bring_back_sheet(selected: On<Insert<Selected>>, mut commands: Commands) {
+    commands
+        .entity(selected.entity)
+        .try_remove::<SheetPutAway>();
 }
 
 /// Toggle panel visibility with `P` (unless a text field is focused).
@@ -263,6 +278,7 @@ pub fn manage_node_panels(
     panels_visible: Res<PanelsVisible>,
     verbosity: Res<PanelVerbosity>,
     held_back: Res<SheetHeldBack>,
+    put_away: Query<(), With<SheetPutAway>>,
     selected: Query<Entity, With<Selected>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<WorldView>>,
@@ -273,7 +289,10 @@ pub fn manage_node_panels(
     panels: Query<(Entity, &NodePanelUi, Has<ModalRoot>)>,
 ) {
     let narrow = windows.single().is_ok_and(|w| w.width() < MOBILE_WIDTH);
-    let solo_selected = selected.single().ok().filter(|_| !(held_back.0 && narrow));
+    let solo_selected = selected
+        .single()
+        .ok()
+        .filter(|&node| !(narrow && (held_back.0 || put_away.contains(node))));
     let camera = camera.single().ok();
 
     // bevy_ui lays out every UI node in every frame, hidden or not, so a card
