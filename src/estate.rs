@@ -820,22 +820,29 @@ pub fn follow_open_composites(
 enum LinkEnd<'a> {
     /// A node: a disc.
     Node { center: Vec2, radius: f32 },
-    /// An open composite: its terrain, or just a point until that is drawn.
-    Terrain {
-        center: Vec2,
-        region: Option<&'a TerrainRegion>,
-    },
+    /// An open composite, by the terrain drawn for it.
+    Terrain(&'a TerrainRegion),
+    /// An open composite whose terrain isn't drawn yet.
+    Point(Vec2),
 }
+
+/// Where an end is and how big: its centre, a node's radius, and a terrain's
+/// rim.
+type EndShape = (Vec2, f32, Option<[f32; RIM]>);
 
 impl LinkEnd<'_> {
     fn center(&self) -> Vec2 {
         match self {
-            LinkEnd::Node { center, .. } => *center,
-            LinkEnd::Terrain {
-                region: Some(region),
-                ..
-            } => region.centroid,
-            LinkEnd::Terrain { center, .. } => *center,
+            LinkEnd::Node { center, .. } | LinkEnd::Point(center) => *center,
+            LinkEnd::Terrain(region) => region.centroid,
+        }
+    }
+
+    fn shape(&self) -> EndShape {
+        match self {
+            LinkEnd::Node { center, radius } => (*center, *radius, None),
+            LinkEnd::Terrain(region) => (region.centroid, 0.0, Some(region.radii)),
+            LinkEnd::Point(center) => (*center, 0.0, None),
         }
     }
 
@@ -844,11 +851,8 @@ impl LinkEnd<'_> {
         let center = self.center();
         let reach = match self {
             LinkEnd::Node { radius, .. } => *radius,
-            LinkEnd::Terrain {
-                region: Some(region),
-                ..
-            } => region.radius_toward(point),
-            LinkEnd::Terrain { .. } => 0.0,
+            LinkEnd::Terrain(region) => region.radius_toward(point),
+            LinkEnd::Point(_) => 0.0,
         };
         center + (point - center).normalize_or_zero() * reach
     }
@@ -891,10 +895,7 @@ impl LinkEnd<'_> {
                 }
                 End { bounds, ports }
             }
-            LinkEnd::Terrain {
-                region: Some(region),
-                ..
-            } => {
+            LinkEnd::Terrain(region) => {
                 let middle = region.centroid;
                 let bounds = terrain_box(region);
                 // Into the box and on to the rim, which is inside it. Not from
@@ -914,7 +915,7 @@ impl LinkEnd<'_> {
                     ],
                 }
             }
-            LinkEnd::Terrain { center, .. } => End {
+            LinkEnd::Point(center) => End {
                 bounds: Rect::from_corners(center, center),
                 ports: [
                     (Side::Left, -Vec2::X),
@@ -968,39 +969,13 @@ pub struct RouteCache {
     /// the same, so does everything worked out from it, labels included.
     scale: f32,
     cards: Vec<Rect>,
-    ends: Vec<SeenEnd>,
+    ends: Vec<(NodeId, EndShape)>,
     links: Vec<SeenLink>,
 }
-
-/// A link end as [`place_links`] last saw it.
-#[derive(PartialEq)]
-struct SeenEnd {
-    id: NodeId,
-    path: String,
-    terrain: bool,
-    shape: EndShape,
-}
-
-/// Where an end is and how big: a node's centre and radius, or an open
-/// composite's centre and the centre and rim of its terrain.
-type EndShape = (Vec2, f32, Option<(Vec2, [f32; RIM])>);
 
 /// A link as [`place_links`] last saw it: its label, its ends, its colour and
 /// how long its label is.
 type SeenLink = (Entity, NodeId, NodeId, Color, usize);
-
-impl LinkEnd<'_> {
-    fn shape(&self) -> EndShape {
-        match *self {
-            LinkEnd::Node { center, radius } => (center, radius, None),
-            LinkEnd::Terrain { center, region } => (
-                center,
-                0.0,
-                region.map(|region| (region.centroid, region.radii)),
-            ),
-        }
-    }
-}
 
 /// The part of the world a node's card covers at this camera scale.
 ///
@@ -1277,9 +1252,9 @@ pub fn place_links(
         }
     }
     for (id, transform, terrain) in &terrains {
-        let end = LinkEnd::Terrain {
-            center: transform.translation.truncate(),
-            region: by_path.get(terrain.path.as_str()).copied(),
+        let end = match by_path.get(terrain.path.as_str()) {
+            Some(region) => LinkEnd::Terrain(region),
+            None => LinkEnd::Point(transform.translation.truncate()),
         };
         present.push((*id, terrain.path.as_str(), true, end));
     }
@@ -1296,18 +1271,8 @@ pub fn place_links(
     // With nothing moved, every route, label and transform is already where
     // this would put it. Working that out again is most of an idle frame:
     // each link's obstacles alone are every link against every end.
-    let moved = cache.links != seen_links
-        || cache.ends.len() != present.len()
-        || !cache
-            .ends
-            .iter()
-            .zip(&present)
-            .all(|(seen, (id, path, terrain, end))| {
-                seen.id == *id
-                    && seen.path == *path
-                    && seen.terrain == *terrain
-                    && seen.shape == end.shape()
-            });
+    let seen_ends = present.iter().map(|(id, .., end)| (*id, end.shape()));
+    let moved = cache.links != seen_links || !seen_ends.clone().eq(cache.ends.iter().copied());
     if !moved && cache.scale == scale && cache.cards == cards {
         return;
     }
@@ -1315,15 +1280,7 @@ pub fn place_links(
     cache.cards = cards;
     if moved {
         cache.links = seen_links;
-        cache.ends = present
-            .iter()
-            .map(|(id, path, terrain, end)| SeenEnd {
-                id: *id,
-                path: path.to_string(),
-                terrain: *terrain,
-                shape: end.shape(),
-            })
-            .collect();
+        cache.ends = seen_ends.collect();
     }
 
     let mut ends: HashMap<NodeId, (LinkEnd, &str)> = HashMap::new();
@@ -1373,7 +1330,7 @@ pub fn place_links(
                 center,
                 Vec2::splat(radius - LINK_NODE_GAP),
             )),
-            LinkEnd::Terrain { .. } => None,
+            LinkEnd::Terrain(_) | LinkEnd::Point(_) => None,
         })
         .chain(cache.cards.iter().copied())
         .collect();
@@ -2124,11 +2081,7 @@ mod test_estate {
             center: Vec2::ZERO,
             radius: 50.0,
         };
-        // The stand-in is somewhere inside; the terrain is what counts.
-        let to = LinkEnd::Terrain {
-            center: Vec2::new(900.0, 30.0),
-            region: Some(&region),
-        };
+        let to = LinkEnd::Terrain(&region);
         let (start, end) = link_segment(&from, &to).unwrap();
         assert_eq!(start, Vec2::new(50.0, 0.0));
         assert!(end.distance(Vec2::new(600.0, 0.0)) < 1e-3, "{end}");
