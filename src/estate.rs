@@ -1046,8 +1046,8 @@ fn beside(start: Vec2, end: Vec2, scale: f32) -> [Vec2; 2] {
 /// Every place the label of a link through `points` can go, best first: on
 /// the longest stretch where [`place_label`] puts it, further and further
 /// along that stretch either way while the stretch still shows on both sides
-/// of it, beside it, above and then below, then the same on the next longest
-/// stretch, and so on.
+/// of it, beside it, above and then below, and along it there too, then the
+/// same on the next longest stretch, and so on.
 fn label_spots(points: &[Vec2], chars: usize, scale: f32) -> impl Iterator<Item = Vec2> {
     let length = |i: usize| points[i].distance(points[i + 1]);
     // The longest stretch first, the first of them if there is a tie.
@@ -1056,23 +1056,62 @@ fn label_spots(points: &[Vec2], chars: usize, scale: f32) -> impl Iterator<Item 
     runs.into_iter().flat_map(move |i| {
         let (start, end) = (points[i], points[i + 1]);
         let (at, gap) = place_label(start, end, chars, scale);
-        let mut spots = vec![at];
-        if gap > 0.0 {
-            // On the link: further along it either way, a line of text's
-            // height at a time, as long as it still fits. A label that has
-            // to move then moves no further than it has to.
-            let along = (end - start).normalize_or_zero();
-            let room = start.distance(end) / 2.0 - gap / 2.0 - 2.0 * ARROW_LENGTH * scale.max(1.0);
-            let step = LINK_LABEL_SIZE * scale;
-            let mut slide = step;
-            while slide <= room {
-                spots.extend([at + along * slide, at - along * slide]);
-                slide += step;
-            }
-        }
-        spots.extend(beside(start, end, scale).into_iter().filter(|&b| b != at));
-        spots
+        let along = (end - start).normalize_or_zero();
+        // How far the middle of the label can be from the middle of the
+        // stretch for the label to stay alongside it.
+        let room = (start.distance(end) - label_gap(chars, along, scale)) / 2.0;
+        // A line of text's height at a time: a label that has to move then
+        // moves no further than it has to.
+        let slides = move |room: f32| {
+            (1..)
+                .map(move |step| step as f32 * LINK_LABEL_SIZE * scale)
+                .take_while(move |&by| by <= room)
+                .flat_map(move |by| [along * by, along * -by])
+        };
+        // On the link, the link has to show past both ends of the label.
+        let on = (gap > 0.0).then(|| slides(room - 2.0 * ARROW_LENGTH * scale.max(1.0)));
+        let sides = beside(start, end, scale);
+        std::iter::once(at)
+            .chain(on.into_iter().flatten().map(move |by| at + by))
+            .chain(sides.into_iter().filter(move |&side| side != at))
+            .chain(slides(room).flat_map(move |by| sides.map(|side| side + by)))
     })
+}
+
+/// Boxes in the order of their left edges, so that the ones near a place are
+/// found without going through all of them.
+#[derive(Default)]
+struct Boxes {
+    sorted: Vec<Rect>,
+    widest: f32,
+}
+
+impl Boxes {
+    fn new(mut boxes: Vec<Rect>) -> Self {
+        boxes.sort_unstable_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        let widest = boxes.iter().map(Rect::width).fold(0.0, f32::max);
+        Self {
+            sorted: boxes,
+            widest,
+        }
+    }
+
+    fn insert(&mut self, new: Rect) {
+        let at = self.sorted.partition_point(|old| old.min.x < new.min.x);
+        self.sorted.insert(at, new);
+        self.widest = self.widest.max(new.width());
+    }
+
+    /// Whether none of them overlaps `own`. Touching it is not overlapping.
+    fn clear_of(&self, own: Rect) -> bool {
+        let first = self
+            .sorted
+            .partition_point(|other| other.min.x < own.min.x - self.widest);
+        self.sorted[first..]
+            .iter()
+            .take_while(|other| other.min.x < own.max.x)
+            .all(|other| own.intersect(*other).is_empty())
+    }
 }
 
 /// Where each link's label goes, given the link's points and how many
@@ -1080,17 +1119,25 @@ fn label_spots(points: &[Vec2], chars: usize, scale: f32) -> impl Iterator<Item 
 ///
 /// A label can go anywhere it doesn't cover a label already there, room
 /// around the two included, and its text isn't over one of `nodes`: a node's
-/// icon, or its card, which is drawn on top of the label and hides it. Every
+/// icon, or its card, which is drawn on top of the label and hides it. Nor is
+/// it over a link's arrowhead, its own or another's, which it would hide. Every
 /// label that can go in the first of its [`label_spots`] does. Each of the
 /// others then takes the first of its spots it can go in, given every label
-/// placed so far. If it has no such spot it goes where it would have.
+/// placed so far. If it has no such spot it takes one over an arrowhead, and
+/// failing that it goes where it would have.
 fn place_labels(links: &[(&[Vec2], usize)], nodes: &[Rect], scale: f32) -> Vec<Vec2> {
-    let clear = |own: Option<Rect>, of: &[Rect]| {
-        own.is_none_or(|own| of.iter().all(|other| own.intersect(*other).is_empty()))
+    let nodes = Boxes::new(nodes.to_vec());
+    let heads = Boxes::new(
+        links
+            .iter()
+            .filter_map(|(points, _)| arrowhead_box(points, scale))
+            .collect(),
+    );
+    let clear = |own: Option<Rect>, of: &Boxes| own.is_none_or(|own| of.clear_of(own));
+    let free = |at: Vec2, chars: usize, placed: &Boxes| {
+        clear(label_box(at, chars, scale), placed) && clear(text_box(at, chars, scale), &nodes)
     };
-    let free = |at: Vec2, chars: usize, placed: &[Rect]| {
-        clear(label_box(at, chars, scale), placed) && clear(text_box(at, chars, scale), nodes)
-    };
+    let off_heads = |at: Vec2, chars: usize| clear(text_box(at, chars, scale), &heads);
     let mut places: Vec<Vec2> = links
         .iter()
         .map(|&(points, chars)| {
@@ -1104,26 +1151,55 @@ fn place_labels(links: &[(&[Vec2], usize)], nodes: &[Rect], scale: f32) -> Vec<V
     // The labels that are fine where they are keep their place whatever the
     // others do: one that has to move shouldn't take the spot a later one
     // was going to have anyway.
-    let mut placed: Vec<Rect> = Vec::new();
+    let mut placed = Boxes::default();
     let mut moving = Vec::new();
     for (index, (&(_, chars), &first)) in links.iter().zip(&places).enumerate() {
-        if free(first, chars, &placed) {
-            placed.extend(label_box(first, chars, scale));
+        if free(first, chars, &placed) && off_heads(first, chars) {
+            if let Some(label) = label_box(first, chars, scale) {
+                placed.insert(label);
+            }
         } else {
             moving.push(index);
         }
     }
     for index in moving {
         let (points, chars) = links[index];
-        if let Some(at) = label_spots(points, chars, scale)
-            .skip(1)
-            .find(|&at| free(at, chars, &placed))
-        {
-            places[index] = at;
+        let mut spots = label_spots(points, chars, scale).filter(|&at| free(at, chars, &placed));
+        if let Some(first) = spots.next() {
+            places[index] = [first]
+                .into_iter()
+                .chain(spots)
+                .find(|&at| off_heads(at, chars))
+                .unwrap_or(first);
         }
-        placed.extend(label_box(places[index], chars, scale));
+        if let Some(label) = label_box(places[index], chars, scale) {
+            placed.insert(label);
+        }
     }
     places
+}
+
+/// The outer ends of the two strokes of the arrowhead on a link through
+/// `points`, which meet at the last of them. `None` for a link that goes
+/// nowhere.
+fn arrowhead(points: &[Vec2], scale: f32) -> Option<[Vec2; 2]> {
+    let [.., before, end] = *points else {
+        return None;
+    };
+    let back = -(end - before).normalize_or_zero() * ARROW_LENGTH * scale.max(1.0);
+    Some([ARROW_SPREAD, -ARROW_SPREAD].map(|turn| end + Vec2::from_angle(turn).rotate(back)))
+}
+
+/// The box that arrowhead takes up, less a pixel all round: a label beside a
+/// short link comes that close to the arrowhead without hiding any of it.
+fn arrowhead_box(points: &[Vec2], scale: f32) -> Option<Rect> {
+    let [one, other] = arrowhead(points, scale)?;
+    let end = *points.last()?;
+    Some(
+        Rect::from_corners(one, other)
+            .union_point(end)
+            .inflate(-scale),
+    )
 }
 
 /// Whether `path` is somewhere inside the thing at `outer`.
@@ -1364,12 +1440,8 @@ fn link_lines(routes: &[LinkRoute], scale: f32) -> Vec<(Vec2, Vec2, Color)> {
             }
         }
 
-        let [.., before, end] = route.points[..] else {
-            continue;
-        };
-        let back = -(end - before).normalize_or_zero() * ARROW_LENGTH * scale;
-        for turn in [ARROW_SPREAD, -ARROW_SPREAD] {
-            lines.push((end, end + Vec2::from_angle(turn).rotate(back), color));
+        for stroke in arrowhead(&route.points, scale).into_iter().flatten() {
+            lines.push((route.end(), stroke, color));
         }
     }
     lines
@@ -2174,6 +2246,89 @@ mod test_estate {
                 .is_empty(),
             "{at:?}"
         );
+    }
+
+    #[test]
+    fn a_label_keeps_off_the_arrowheads() {
+        // Another link ends in the middle of this one, where its label would
+        // be. The label moves along until it is past the arrowhead, and no
+        // further.
+        let across = [Vec2::ZERO, Vec2::new(600.0, 0.0)];
+        let down = [Vec2::new(300.0, 200.0), Vec2::new(300.0, 0.0)];
+        let head = arrowhead_box(&down, 1.0).unwrap();
+        let hides = |at: Vec2| !text_box(at, 10, 1.0).unwrap().intersect(head).is_empty();
+        assert!(hides(Vec2::new(300.0, 0.0)));
+        let at = place_labels(&[(&across, 10), (&down, 0)], &[], 1.0)[0];
+        assert!(at.y == 0.0 && at.x > 300.0 && !hides(at), "{at}");
+        assert!(hides(at - Vec2::X * LINK_LABEL_SIZE), "{at}");
+
+        // A short link that turns up just before it ends: above it, its label
+        // would be over its own arrowhead, so it goes below.
+        let turning = [
+            Vec2::ZERO,
+            Vec2::new(-95.0, 0.0),
+            Vec2::new(-95.0, 23.0),
+            Vec2::new(-124.0, 23.0),
+        ];
+        let [above, below] = beside(turning[0], turning[1], 1.0);
+        assert_eq!(place_label(turning[0], turning[1], 16, 1.0).0, above);
+        assert_eq!(place_labels(&[(&turning, 16)], &[], 1.0), [below]);
+
+        // Being behind a node is worse. With nodes over every other place, it
+        // is over the arrowhead after all.
+        let under = Rect::new(-300.0, -100.0, 300.0, -1.0);
+        let left = Rect::new(-300.0, -100.0, -113.0, 100.0);
+        assert_eq!(
+            place_labels(&[(&turning, 16)], &[under, left], 1.0),
+            [above]
+        );
+    }
+
+    #[test]
+    fn a_label_beside_a_short_link_moves_along_it() {
+        // Too short for the label to be on it, and a node in the way of the
+        // middle on both sides.
+        let short = [Vec2::ZERO, Vec2::new(100.0, 0.0)];
+        let node = Rect::from_center_half_size(Vec2::new(50.0, 0.0), Vec2::new(5.0, 30.0));
+        let at = place_labels(&[(&short, 4)], &[node], 1.0)[0];
+        assert_eq!(at.y, LINK_LABEL_SIZE);
+        let text = text_box(at, 4, 1.0).unwrap();
+        assert!(text.min.x >= node.max.x && text.max.x <= 100.0, "{text:?}");
+    }
+
+    #[test]
+    fn boxes_are_clear_of_what_none_of_them_overlaps() {
+        // Boxes of very different widths, scattered by a small generator.
+        let mut seed = 1u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % below) as f32
+        };
+        let mut scatter = |count: usize, widest: u32| -> Vec<Rect> {
+            (0..count)
+                .map(|_| {
+                    let min = Vec2::new(next(1000), next(1000));
+                    Rect::from_corners(min, min + Vec2::new(1.0 + next(widest), 1.0 + next(40)))
+                })
+                .collect()
+        };
+        let mut all = scatter(60, 20);
+        all.extend(scatter(3, 400));
+        let sorted = Boxes::new(all.clone());
+        let mut grown = Boxes::default();
+        for &one in &all {
+            grown.insert(one);
+        }
+
+        let mut clear = 0;
+        for own in scatter(500, 120) {
+            let expected = all.iter().all(|other| own.intersect(*other).is_empty());
+            assert_eq!(sorted.clear_of(own), expected, "{own:?}");
+            assert_eq!(grown.clear_of(own), expected, "{own:?}");
+            clear += usize::from(expected);
+        }
+        assert!((50..450).contains(&clear), "{clear} of 500 were clear");
+        assert!(Boxes::default().clear_of(all[0]));
     }
 
     #[test]
