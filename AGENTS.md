@@ -73,9 +73,9 @@ depth.
   bevy can't say whether there is a keyboard. While it is open on a narrow
   window, a selected node's full-screen panel is held back. Like the find box, the `gesso`
   viewer adds it and `render` doesn't.
-- A link is drawn whenever both ends are on screen. An open composite keeps an
-  invisible stand-in (`EstateTerrain`) carrying its `NodeId`, so links to it
-  still have an end.
+- A link is drawn whenever both ends are on screen. An open composite has no
+  entity of the estate's own: a link to it ends at its `TerrainRegion`, found by
+  the last key of the region's path, which is the composite's.
 - The plugin draws its own links (`place_links`, `draw_links`) rather than
   spawning `link::Link`s for `link::render_links`. An `EstateLink` is one
   entity, which is also the link's label. Links are drawn as arrows

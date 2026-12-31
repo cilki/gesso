@@ -77,7 +77,7 @@ use bevy::prelude::*;
 use bevy::ui::ComputedStackIndex;
 use bevy::window::PrimaryWindow;
 use bevy_rapier2d::prelude::RigidBody;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// How far from what the zoom closes in on a composite may be and still be the
@@ -294,15 +294,6 @@ pub struct EstateNode {
     children: usize,
 }
 
-/// Marks the stand-in for an open composite: an invisible point in the middle
-/// of its terrain, carrying the composite's [`NodeId`] so its links have
-/// somewhere to go.
-#[derive(Component, Debug, Clone, PartialEq, Eq)]
-pub struct EstateTerrain {
-    /// The graph node this stands for.
-    pub path: String,
-}
-
 /// A link drawn from the graph. The entity is the link's label, a [`Text2d`]
 /// that [`place_links`] puts along the link; the line itself is drawn from
 /// [`LinkRoutes`].
@@ -467,7 +458,6 @@ impl Plugin for EstatePlugin {
                 PostUpdate,
                 (
                     sync_estate.before(rebuild_terrains).before(scale_node_svgs),
-                    follow_open_composites,
                     // Terrain edges are where links to open composites stop.
                     place_links.after(update_terrain_bounds),
                     // Skipped where there is nothing to draw with, which is
@@ -516,7 +506,6 @@ pub fn sync_estate(
         Has<Selected>,
         Has<PanelPinned>,
     )>,
-    terrains: Query<(Entity, &EstateTerrain, &Transform)>,
     links: Query<Entity, With<EstateLink>>,
     mut pending: Local<Option<bool>>,
     mut generation: Local<u64>,
@@ -584,16 +573,17 @@ pub fn sync_estate(
     let moved = &*moved;
 
     // Where everything on screen is now, and as what.
-    let mut was_node: HashMap<&str, Vec2> = HashMap::new();
-    let mut was_terrain: HashMap<&str, Vec2> = HashMap::new();
+    let places_now = nodes
+        .iter()
+        .map(|(_, node, transform, ..)| place_of(node, transform));
+    let was_terrain = middles(places_now.clone());
+    let was_node: HashMap<&str, Vec2> = places_now.collect();
     let mut kept_nodes: HashMap<&str, Entity> = HashMap::new();
-    let mut kept_terrains: HashSet<&str> = HashSet::new();
     // Whether each node was selected, and whether its panel was pinned.
     let mut was_marked: HashMap<&str, (bool, bool)> = HashMap::new();
 
-    for (entity, node, transform, selected, pinned) in &nodes {
+    for (entity, node, _, selected, pinned) in &nodes {
         was_marked.insert(node.path.as_str(), (selected, pinned));
-        was_node.insert(node.path.as_str(), transform.translation.truncate());
         let index = graph.index_of(&node.path);
         let wanted = index.is_some_and(|index| {
             let graph_node = &graph.nodes[index];
@@ -614,23 +604,11 @@ pub fn sync_estate(
             commands.entity(entity).despawn();
         }
     }
-    for (entity, terrain, transform) in &terrains {
-        was_terrain.insert(terrain.path.as_str(), transform.translation.truncate());
-        let wanted = graph
-            .index_of(&terrain.path)
-            .is_some_and(|index| presence[index] == Presence::Terrain);
-        if wanted {
-            kept_terrains.insert(terrain.path.as_str());
-        } else {
-            commands.entity(entity).despawn();
-        }
-    }
 
     // Where everything on screen goes, relative to everything else. A node
     // goes where the layout puts it, moved by as much as the user moved it
     // and everything it is inside. An open composite, which the layout has
-    // no place for, is in the middle of the nodes inside it, which is where
-    // its stand-in will be kept.
+    // no place for, is in the middle of the nodes inside it, as in `middles`.
     let mut places = arrange(graph, &presence);
     let mut inside: Vec<(Vec2, usize)> = vec![(Vec2::ZERO, 0); graph.nodes.len()];
     for (index, place) in places.iter_mut().enumerate() {
@@ -686,7 +664,8 @@ pub fn sync_estate(
         let path = node.path.as_str();
 
         match presence[index] {
-            Presence::Hidden => {}
+            // A terrain is drawn from the nodes in it, by `rebuild_terrains`.
+            Presence::Hidden | Presence::Terrain => {}
             Presence::Node => {
                 if let Some(&entity) = kept_nodes.get(path) {
                     commands.entity(entity).insert(place);
@@ -758,21 +737,6 @@ pub fn sync_estate(
                     });
                 }
             }
-            Presence::Terrain => {
-                if kept_terrains.contains(path) {
-                    continue;
-                }
-                let start = was_node.get(path).copied().unwrap_or(place.0);
-                commands.spawn((
-                    EstateTerrain {
-                        path: node.path.clone(),
-                    },
-                    node_id(&node.path),
-                    Transform::from_translation(start.extend(0.0)),
-                    // Hidden so nothing draws it; links ask only where it is.
-                    Visibility::Hidden,
-                ));
-            }
         }
     }
 
@@ -783,44 +747,31 @@ pub fn sync_estate(
     }
 }
 
-/// Keep each open composite's stand-in in the middle of what is inside it.
-pub fn follow_open_composites(
-    mut terrains: Query<(&EstateTerrain, &mut Transform), Without<EstateNode>>,
-    nodes: Query<(&NodeId, &EstateNode, &Transform)>,
-) {
-    if terrains.is_empty() {
-        return;
-    }
+/// The middle of what is inside each open composite, by path, given where every
+/// node on screen is.
+fn middles<'a>(nodes: impl Iterator<Item = (&'a str, Vec2)>) -> HashMap<&'a str, Vec2> {
     // Summed in an order of their own: floats added in another order add up
-    // to another last bit, and the query's order changes whenever a node
-    // gains or loses a marker (`Selected`, `Offline`), which would nudge the
-    // stand-in and have `place_links` route every link again.
-    let mut sorted: Vec<(NodeId, &str, Vec2)> = nodes
-        .iter()
-        .map(|(id, node, transform)| (*id, node.path.as_str(), transform.translation.truncate()))
-        .collect();
-    sorted.sort_unstable_by_key(|&(id, ..)| id);
-    // One pass over the nodes, each counted toward every composite it is
-    // inside, rather than one pass per composite. Every composite still sees
-    // its nodes in the sorted order above.
-    let mut inside: HashMap<&str, (Vec2, u32)> = HashMap::new();
-    for &(_, path, at) in &sorted {
+    // to another last bit, and a query's order changes whenever a node gains or
+    // loses a marker (`Selected`, `Offline`).
+    let mut sorted: Vec<(&str, Vec2)> = nodes.collect();
+    sorted.sort_unstable_by_key(|(path, _)| node_id(path));
+    let mut inside: HashMap<&str, (Vec2, f32)> = HashMap::new();
+    for (path, at) in sorted {
         for (end, _) in path.match_indices('/') {
             let (sum, count) = inside.entry(&path[..end]).or_default();
             *sum += at;
-            *count += 1;
+            *count += 1.0;
         }
     }
-    for (terrain, mut transform) in &mut terrains {
-        if let Some(&(sum, count)) = inside.get(terrain.path.as_str()) {
-            let middle = sum / count as f32;
-            // Written only when it moves, so a still estate changes nothing.
-            if transform.translation.truncate() != middle {
-                transform.translation.x = middle.x;
-                transform.translation.y = middle.y;
-            }
-        }
-    }
+    inside
+        .into_iter()
+        .map(|(path, (sum, count))| (path, sum / count))
+        .collect()
+}
+
+/// Where a node on screen is, as [`middles`] takes it.
+fn place_of<'a>(node: &'a EstateNode, transform: &Transform) -> (&'a str, Vec2) {
+    (&node.path, transform.translation.truncate())
 }
 
 /// One end of a link, as something to draw a line up to.
@@ -830,8 +781,6 @@ enum LinkEnd<'a> {
     Node { center: Vec2, radius: f32 },
     /// An open composite, by the terrain drawn for it.
     Terrain(&'a TerrainRegion),
-    /// An open composite whose terrain isn't drawn yet.
-    Point(Vec2),
 }
 
 /// Where an end is and how big: its centre, a node's radius, and a terrain's
@@ -841,7 +790,7 @@ type EndShape = (Vec2, f32, Option<[f32; RIM]>);
 impl LinkEnd<'_> {
     fn center(&self) -> Vec2 {
         match self {
-            LinkEnd::Node { center, .. } | LinkEnd::Point(center) => *center,
+            LinkEnd::Node { center, .. } => *center,
             LinkEnd::Terrain(region) => region.centroid,
         }
     }
@@ -850,7 +799,6 @@ impl LinkEnd<'_> {
         match self {
             LinkEnd::Node { center, radius } => (*center, *radius, None),
             LinkEnd::Terrain(region) => (region.centroid, 0.0, Some(region.radii)),
-            LinkEnd::Point(center) => (*center, 0.0, None),
         }
     }
 
@@ -860,7 +808,6 @@ impl LinkEnd<'_> {
         let reach = match self {
             LinkEnd::Node { radius, .. } => *radius,
             LinkEnd::Terrain(region) => region.radius_toward(point),
-            LinkEnd::Point(_) => 0.0,
         };
         center + (point - center).normalize_or_zero() * reach
     }
@@ -923,20 +870,6 @@ impl LinkEnd<'_> {
                     ],
                 }
             }
-            LinkEnd::Point(center) => End {
-                bounds: Rect::from_corners(center, center),
-                ports: [
-                    (Side::Left, -Vec2::X),
-                    (Side::Right, Vec2::X),
-                    (Side::Bottom, -Vec2::Y),
-                ]
-                .into_iter()
-                .map(|(side, direction)| {
-                    let at = center + direction * LINK_NODE_GAP;
-                    port(side, at, at)
-                })
-                .collect(),
-            },
         }
     }
 }
@@ -1207,12 +1140,8 @@ fn is_inside(path: &str, outer: &str) -> bool {
 pub fn place_links(
     mut drawn: ResMut<LinkRoutes>,
     mut cache: Local<RouteCache>,
-    mut links: Query<
-        (Entity, &EstateLink, &mut Transform, &mut Visibility),
-        (Without<EstateNode>, Without<EstateTerrain>),
-    >,
+    mut links: Query<(Entity, &EstateLink, &mut Transform, &mut Visibility), Without<EstateNode>>,
     nodes: Query<(&NodeId, &EstateNode, &Transform, &NodeHitbox)>,
-    terrains: Query<(&NodeId, &Transform, &EstateTerrain)>,
     regions: Query<&TerrainRegion>,
     panels: Query<(&NodePanelUi, &WorldAnchored, &ComputedNode)>,
     view: Query<&Projection, With<WorldView>>,
@@ -1253,18 +1182,10 @@ pub fn place_links(
     }
     // A terrain is keyed by the paths of everything it is inside and then its
     // own, so its own path is the last key.
-    let mut by_path: HashMap<&str, &TerrainRegion> = HashMap::new();
     for region in &regions {
-        if let Some(own) = region.path.last() {
-            by_path.entry(own.as_str()).or_insert(region);
+        if let Some(path) = region.path.last() {
+            present.push((node_id(path), path, true, LinkEnd::Terrain(region)));
         }
-    }
-    for (id, transform, terrain) in &terrains {
-        let end = match by_path.get(terrain.path.as_str()) {
-            Some(region) => LinkEnd::Terrain(region),
-            None => LinkEnd::Point(transform.translation.truncate()),
-        };
-        present.push((*id, terrain.path.as_str(), true, end));
     }
     // In an order of their own rather than the queries': a marker put on a
     // node (`Selected`, `Offline`, `Dragging`) moves it to another archetype,
@@ -1338,7 +1259,7 @@ pub fn place_links(
                 center,
                 Vec2::splat(radius - LINK_NODE_GAP),
             )),
-            LinkEnd::Terrain(_) | LinkEnd::Point(_) => None,
+            LinkEnd::Terrain(_) => None,
         })
         .chain(cache.cards.iter().copied())
         .collect();
@@ -1503,7 +1424,6 @@ pub fn open_on_scroll(
     view: Query<&Transform, With<WorldView>>,
     zoom: Query<&Projection, With<WorldView>>,
     nodes: Composites,
-    terrains: Query<(&EstateTerrain, &Transform)>,
     mut zoom_before: Local<Option<f32>>,
     // How far past the limit it is at the zoom has been pushed, in notches.
     mut pushed: Local<f32>,
@@ -1564,21 +1484,24 @@ pub fn open_on_scroll(
             flight.to(position, 1.0);
         }
     } else {
-        close_last(&mut opened, &mut flight, &terrains);
+        let nodes = nodes
+            .iter()
+            .map(|(_, node, transform, ..)| place_of(node, transform));
+        close_last(&mut opened, &mut flight, nodes);
     }
 }
 
-/// Close the composite opened last and fly to where it reappears.
-fn close_last(
+/// Close the composite opened last and fly to where it reappears: the middle of
+/// the `nodes` inside it.
+fn close_last<'a>(
     opened: &mut Opened,
     flight: &mut CameraFlight,
-    terrains: &Query<(&EstateTerrain, &Transform)>,
+    nodes: impl Iterator<Item = (&'a str, Vec2)>,
 ) {
-    let Some(path) = opened.close_last() else {
-        return;
-    };
-    if let Some((_, transform)) = terrains.iter().find(|(terrain, _)| terrain.path == path) {
-        flight.to(transform.translation.truncate(), 1.0);
+    if let Some(path) = opened.close_last()
+        && let Some(&middle) = middles(nodes).get(path.as_str())
+    {
+        flight.to(middle, 1.0);
     }
 }
 
@@ -1660,12 +1583,15 @@ pub fn close_on_key(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut opened: ResMut<Opened>,
     mut flight: ResMut<CameraFlight>,
-    terrains: Query<(&EstateTerrain, &Transform)>,
+    nodes: Query<(&EstateNode, &Transform)>,
 ) {
     if ui_pointer.wants_keyboard || !keyboard.just_pressed(KeyCode::Backspace) {
         return;
     }
-    close_last(&mut opened, &mut flight, &terrains);
+    let nodes = nodes
+        .iter()
+        .map(|(node, transform)| place_of(node, transform));
+    close_last(&mut opened, &mut flight, nodes);
 }
 
 /// Put away the panel covering a narrow window with Escape: the one on top, if
@@ -1728,8 +1654,7 @@ pub fn go_to(
     mut opened: ResMut<Opened>,
     mut flight: ResMut<CameraFlight>,
     selected: Query<Entity, With<Selected>>,
-    nodes: Query<(Entity, &EstateNode, &Slot)>,
-    terrains: Query<(&EstateTerrain, &Transform)>,
+    nodes: Query<(Entity, &EstateNode, &Slot, &Transform)>,
 ) {
     let Some(path) = going.0.clone() else {
         return;
@@ -1744,12 +1669,16 @@ pub fn go_to(
     }
 
     if !graph.0.nodes[index].children.is_empty() && opened.is_open(&path) {
-        let Some((_, transform)) = terrains.iter().find(|(terrain, _)| terrain.path == path) else {
+        let on_screen = nodes
+            .iter()
+            .map(|(_, node, _, transform)| place_of(node, transform));
+        let Some(&middle) = middles(on_screen).get(path.as_str()) else {
             return;
         };
-        flight.to(transform.translation.truncate(), 1.0);
+        flight.to(middle, 1.0);
     } else {
-        let Some((entity, _, slot)) = nodes.iter().find(|(_, node, _)| node.path == path) else {
+        let Some((entity, _, slot, _)) = nodes.iter().find(|(_, node, ..)| node.path == path)
+        else {
             return;
         };
         // Where it is going rather than where it is: it may be on its way
@@ -1929,42 +1858,6 @@ mod test_estate {
         let (graph, problems) = Graph::build(&estate);
         assert!(problems.is_empty(), "{problems:?}");
         graph
-    }
-
-    #[test]
-    fn a_stand_in_stays_put_when_its_nodes_come_in_another_order() {
-        use bevy::ecs::system::RunSystemOnce;
-        let mut world = World::new();
-        let stand_in = world
-            .spawn((EstateTerrain { path: "a".into() }, Transform::default()))
-            .id();
-        // Far enough out that adding them up in another order lands on
-        // another float.
-        let mut nodes = Vec::new();
-        for (index, x) in [3.0e7, 1.0, -3.0e7, 1.0].into_iter().enumerate() {
-            let path = format!("a/{index}");
-            nodes.push(
-                world
-                    .spawn((
-                        node_id(&path),
-                        EstateNode {
-                            path,
-                            icon: String::new(),
-                            children: 0,
-                        },
-                        Transform::from_xyz(x, 0.0, 0.0),
-                    ))
-                    .id(),
-            );
-        }
-        let middle = |world: &mut World| {
-            world.run_system_once(follow_open_composites).unwrap();
-            world.get::<Transform>(stand_in).unwrap().translation
-        };
-
-        let before = middle(&mut world);
-        world.entity_mut(nodes[0]).insert(Selected);
-        assert_eq!(middle(&mut world), before);
     }
 
     fn shown(graph: &Graph, opened: &Opened) -> Vec<(String, Presence)> {
@@ -2366,6 +2259,38 @@ mod test_estate {
     }
 
     #[test]
+    fn a_middle_is_the_same_whatever_order_the_nodes_come_in() {
+        // Far enough out that adding them up in another order lands on
+        // another float.
+        let nodes = [("a/0", 3.0e7), ("a/1", 1.0), ("a/2", -3.0e7), ("a/3", 1.0)]
+            .map(|(path, x)| (path, Vec2::new(x, 0.0)));
+        let [a, b, c, d] = nodes;
+        for other in [[d, c, b, a], [a, c, b, d], [b, d, a, c]] {
+            assert_eq!(middles(other.into_iter()), middles(nodes.into_iter()));
+        }
+    }
+
+    #[test]
+    fn a_middle_counts_everything_inside_and_nothing_beside() {
+        let nodes = [
+            ("shop/api/auth", Vec2::new(0.0, 0.0)),
+            ("shop/api/billing", Vec2::new(60.0, 0.0)),
+            // Starts with `shop/api`, but isn't inside it.
+            ("shop/apiary", Vec2::new(0.0, 90.0)),
+            ("web", Vec2::new(5000.0, 0.0)),
+        ];
+        // What is inside an open composite inside `shop` counts toward `shop`
+        // one node at a time.
+        assert_eq!(
+            middles(nodes.into_iter()),
+            HashMap::from([
+                ("shop", Vec2::new(20.0, 30.0)),
+                ("shop/api", Vec2::new(30.0, 0.0)),
+            ])
+        );
+    }
+
+    #[test]
     fn the_view_fits_what_it_is_given() {
         let window = Vec2::new(1000.0, 500.0);
         let boxes = [
@@ -2458,9 +2383,14 @@ mod test_estate {
                 .init_resource::<ButtonInput<MouseButton>>()
                 .init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<PanningState>()
-                .init_resource::<TerrainLevels>()
                 .init_resource::<ActiveNodePanel>()
-                .add_plugins(EstatePlugin)
+                .init_asset::<Mesh>()
+                .init_asset::<ColorMaterial>()
+                // The sprite plugin's doing in the program. Without it a
+                // region has no `Visibility`, `update_terrain_bounds` passes
+                // it over, and it stays the small circle it is spawned as.
+                .register_required_components::<Mesh2d, Visibility>()
+                .add_plugins((crate::terrain::TerrainPlugin, EstatePlugin))
                 .insert_resource(EstateGraph::new(graph(text)));
             app
         }
@@ -2475,9 +2405,9 @@ mod test_estate {
                 .collect();
             shown.extend(
                 world
-                    .query::<&EstateTerrain>()
+                    .query::<&TerrainRegion>()
                     .iter(world)
-                    .map(|terrain| (terrain.path.clone(), Presence::Terrain)),
+                    .map(|region| (region.path.last().unwrap().clone(), Presence::Terrain)),
             );
             shown.sort_by(|a, b| a.0.cmp(&b.0));
             shown
@@ -2491,16 +2421,6 @@ mod test_estate {
                 .find(|(_, node)| node.path == path)
                 .map(|(entity, _)| entity)
                 .unwrap_or_else(|| panic!("{path} is not on screen as a node"))
-        }
-
-        fn terrain(app: &mut App, path: &str) -> Entity {
-            let world = app.world_mut();
-            world
-                .query::<(Entity, &EstateTerrain)>()
-                .iter(world)
-                .find(|(_, terrain)| terrain.path == path)
-                .map(|(entity, _)| entity)
-                .unwrap_or_else(|| panic!("{path} is not on screen as a terrain"))
         }
 
         fn position(app: &App, entity: Entity) -> Vec2 {
@@ -2517,8 +2437,8 @@ mod test_estate {
         }
 
         fn where_terrain(app: &mut App, path: &str) -> Vec2 {
-            let entity = terrain(app, path);
-            position(app, entity)
+            let places = everywhere(app);
+            middles(places.iter().map(|(path, at)| (path.as_str(), *at)))[path]
         }
 
         /// Run for three seconds, which is longer than anything takes to
@@ -2644,12 +2564,6 @@ mod test_estate {
                 app.world().get::<TerrainMember>(api).unwrap().segments,
                 [("shop".to_string(), "Shop".to_string())]
             );
-
-            // The stand-in answers to the node's id, so links to it still
-            // have an end, but it is not something to click on.
-            let stand_in = terrain(&mut app, "shop");
-            assert_eq!(app.world().get::<NodeId>(stand_in), Some(&node_id("shop")));
-            assert!(app.world().get::<NodeHitbox>(stand_in).is_none());
         }
 
         /// The badges of a node's children: the text, and the size and depth
@@ -2967,10 +2881,7 @@ mod test_estate {
             use bevy_rapier2d::prelude::{ExternalForce, Velocity};
 
             let mut app = unstarted(SHOP);
-            app.init_asset::<Mesh>()
-                .init_asset::<ColorMaterial>()
-                .register_required_components::<Mesh2d, Visibility>()
-                .add_plugins((crate::layout::LayoutPlugin, crate::terrain::TerrainPlugin));
+            app.add_plugins(crate::layout::LayoutPlugin);
             app.update();
             open(&mut app, "shop");
 
@@ -3748,53 +3659,11 @@ mod test_estate {
             assert_eq!(selected(&mut app), Vec::<String>::new());
         }
 
-        #[test]
-        fn an_open_composite_stands_in_the_middle_of_its_children() {
-            let mut app = app(SHOP);
-            open(&mut app, "shop");
-            app.update();
-
-            let api = where_node(&mut app, "shop/api");
-            let worker = where_node(&mut app, "shop/worker");
-            let stand_in = where_terrain(&mut app, "shop");
-            assert!(stand_in.distance(api.midpoint(worker)) < 1.0);
-        }
-
-        #[test]
-        fn a_stand_in_counts_everything_inside_it_and_nothing_beside_it() {
-            let mut app = app(r#"Estate([Repository(id: "shop", components: [
-                    Component(id: "api", components: [
-                        Component(id: "auth"),
-                        Component(id: "billing"),
-                    ]),
-                    Component(id: "apiary"),
-                ])])"#);
-            open(&mut app, "shop/api");
-            app.update();
-
-            let auth = where_node(&mut app, "shop/api/auth");
-            let billing = where_node(&mut app, "shop/api/billing");
-            let apiary = where_node(&mut app, "shop/apiary");
-            // `shop/apiary` starts with `shop/api`, but isn't inside it.
-            assert!(where_terrain(&mut app, "shop/api").distance(auth.midpoint(billing)) < 1.0);
-            // What is inside an open composite inside `shop` counts toward
-            // `shop` one node at a time.
-            let middle = (auth + billing + apiary) / 3.0;
-            assert!(where_terrain(&mut app, "shop").distance(middle) < 1.0);
-        }
-
         /// One of the examples, closed or with everything open, with its
         /// terrains drawn, once it has settled.
         fn example(name: &str, open_all: bool) -> App {
             let text = std::fs::read_to_string(format!("examples/estates/{name}.ron")).unwrap();
             let mut app = unstarted(&text);
-            app.init_asset::<Mesh>()
-                .init_asset::<ColorMaterial>()
-                // The sprite plugin's doing in the program. Without it a
-                // region has no `Visibility`, `update_terrain_bounds` passes
-                // it over, and it stays the small circle it is spawned as.
-                .register_required_components::<Mesh2d, Visibility>()
-                .add_plugins(crate::terrain::TerrainPlugin);
             if open_all {
                 let graph = app.world().resource::<EstateGraph>().0.clone();
                 app.world_mut().resource_mut::<Opened>().open_all(&graph);
