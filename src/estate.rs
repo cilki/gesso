@@ -572,28 +572,30 @@ pub fn sync_estate(
     let presence = presence(graph, &opened);
     let moved = &*moved;
 
-    // Where everything on screen is now, and as what.
+    // What everything on screen is drawn as now, and where.
     let places_now = nodes
         .iter()
         .map(|(_, node, transform, ..)| place_of(node, transform));
-    let was_terrain = middles(places_now.clone());
-    let was_node: HashMap<&str, Vec2> = places_now.collect();
+    let mut was: HashMap<&str, (Presence, Vec2)> = middles(places_now.clone())
+        .into_iter()
+        .map(|(path, at)| (path, (Presence::Terrain, at)))
+        .collect();
+    was.extend(places_now.map(|(path, at)| (path, (Presence::Node, at))));
     let mut kept_nodes: HashMap<&str, Entity> = HashMap::new();
     // Whether each node was selected, and whether its panel was pinned.
     let mut was_marked: HashMap<&str, (bool, bool)> = HashMap::new();
 
     for (entity, node, _, selected, pinned) in &nodes {
-        was_marked.insert(node.path.as_str(), (selected, pinned));
-        let index = graph.index_of(&node.path);
-        let wanted = index.is_some_and(|index| {
+        was_marked.insert(&node.path, (selected, pinned));
+        let wanted = graph.index_of(&node.path).filter(|&index| {
             let graph_node = &graph.nodes[index];
             presence[index] == Presence::Node
                 // A node that looks different now is drawn afresh.
                 && graph_node.icon == node.icon
                 && graph_node.children.len() == node.children
         });
-        if let (true, Some(index)) = (wanted, index) {
-            kept_nodes.insert(node.path.as_str(), entity);
+        if let Some(index) = wanted {
+            kept_nodes.insert(&node.path, entity);
             if graph_changed {
                 commands.entity(entity).insert((
                     NodeIdentity(graph.nodes[index].name.clone()),
@@ -634,21 +636,14 @@ pub fn sync_estate(
     let mut turned = (Vec2::ZERO, 0);
     let mut stayed = (Vec2::ZERO, 0);
     for (index, node) in graph.nodes.iter().enumerate() {
-        let Some(to) = places[index] else {
-            continue;
-        };
-        let (as_node, as_terrain) = (
-            was_node.get(node.path.as_str()),
-            was_terrain.get(node.path.as_str()),
-        );
-        let (same, other) = match presence[index] {
-            Presence::Node => (as_node, as_terrain),
-            _ => (as_terrain, as_node),
-        };
-        if let Some(from) = other {
-            turned = (turned.0 + (*from - to), turned.1 + 1);
-        } else if let Some(from) = same {
-            stayed = (stayed.0 + (*from - to), stayed.1 + 1);
+        if let (Some(to), Some(&(as_what, from))) = (places[index], was.get(node.path.as_str())) {
+            let (sum, count) = if as_what == presence[index] {
+                &mut stayed
+            } else {
+                &mut turned
+            };
+            *sum += from - to;
+            *count += 1;
         }
     }
     let origin = match (turned, stayed) {
@@ -674,16 +669,16 @@ pub fn sync_estate(
                 // It comes into view where it was, if it was there in some
                 // form; out of whatever was opened to show it; or, when
                 // nothing was there before, already in its place.
-                let start = was_node
+                let opened_from = || {
+                    let above = graph.ancestors(index).into_iter().rev();
+                    above
+                        .filter_map(|above| was.get(graph.nodes[above].path.as_str()))
+                        .find(|(as_what, _)| *as_what == Presence::Node)
+                };
+                let start = was
                     .get(path)
-                    .or_else(|| was_terrain.get(path))
-                    .copied()
-                    .or_else(|| {
-                        graph.ancestors(index).into_iter().rev().find_map(|above| {
-                            was_node.get(graph.nodes[above].path.as_str()).copied()
-                        })
-                    })
-                    .unwrap_or(place.0);
+                    .or_else(opened_from)
+                    .map_or(place.0, |&(_, at)| at);
                 let entity = spawn_node(
                     &asset_server,
                     &mut commands,
