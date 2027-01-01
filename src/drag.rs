@@ -3,7 +3,7 @@ use crate::node_panel::{NodePanelUi, PanelState};
 use crate::ui::gating::UiPointerState;
 use bevy::prelude::*;
 use bevy::ui::UiGlobalTransform;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PrimaryWindow, WindowEvent};
 use bevy_rapier2d::prelude::*;
 
 /// Make `entity` the whole selection, or clear the selection with `None`.
@@ -163,6 +163,36 @@ pub(crate) fn is_drag(origin: Vec2, cursor: Vec2) -> bool {
     cursor.distance(origin) > CLICK_SLOP
 }
 
+/// Where the pointer was when the left button went down, and when it came up,
+/// if it did either this frame.
+///
+/// A window only says where the pointer is by the end of the frame, and a hand
+/// clicking its way through the view is often on to the next thing by then. Its
+/// events come in the order they happened. `before` is where the pointer was
+/// when the frame began.
+fn press_and_release<'a>(
+    before: Option<Vec2>,
+    events: impl Iterator<Item = &'a WindowEvent>,
+) -> (Option<Vec2>, Option<Vec2>) {
+    let mut at = before;
+    let (mut press, mut release) = (None, None);
+    for event in events {
+        match event {
+            WindowEvent::CursorMoved(moved) => at = Some(moved.position),
+            WindowEvent::CursorLeft(_) => at = None,
+            WindowEvent::MouseButtonInput(input) if input.button == MouseButton::Left => {
+                if input.state.is_pressed() {
+                    press = at;
+                } else {
+                    release = at;
+                }
+            }
+            _ => {}
+        }
+    }
+    (press, release)
+}
+
 /// Grab a node on press, let go of it on release, and select on click
 /// (single-click to select, Ctrl-click to multi-select).
 ///
@@ -187,23 +217,30 @@ pub fn handle_node_press(
     cards: Cards,
     selected: Query<Entity, With<Selected>>,
     dragged: Query<Entity, With<Dragging>>,
+    mut events: MessageReader<WindowEvent>,
+    mut last_cursor: Local<Option<Vec2>>,
     mut pending: Local<Option<PendingPress>>,
 ) {
     let cursor = windows
         .single()
         .ok()
         .and_then(|window| window.cursor_position());
+    let before = std::mem::replace(&mut *last_cursor, cursor);
+    let (pressed_at, released_at) = press_and_release(before, events.read());
 
     if mouse_button.just_pressed(MouseButton::Left) {
         // A press that starts over blocking UI belongs to that UI, so nothing is
         // recorded and the release below finds nothing to do.
         *pending = None;
         if !ui_pointer.over_ui_blocking
-            && let Some(origin) = cursor
+            && let Some(origin) = pressed_at.or(cursor)
         {
             // Hit-tested now rather than on release: if this turns out to be a
             // drag, the node will have moved out from under the pointer.
-            let world_position = cursor_world_position(&windows, &camera_query);
+            let world_position = camera_query
+                .single()
+                .ok()
+                .and_then(|(camera, at)| camera.viewport_to_world_2d(at, origin).ok());
             let node = windows
                 .single()
                 .ok()
@@ -236,10 +273,10 @@ pub fn handle_node_press(
     };
     // No cursor to compare against (it left the window): treat it as a drag and
     // leave the selection alone rather than guessing.
-    let Some(cursor) = cursor else {
+    let Some(release) = released_at.or(cursor) else {
         return;
     };
-    if is_drag(press.origin, cursor) {
+    if is_drag(press.origin, release) {
         return;
     }
     let clicked_node = press.node;
@@ -362,6 +399,7 @@ pub(crate) mod test_drag {
         app.init_resource::<UiPointerState>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<WindowEvent>()
             .add_systems(Update, (handle_node_press, update_node_drag).chain());
         let world = app.world_mut();
         let window = spawn_view(world);
@@ -468,6 +506,55 @@ pub(crate) mod test_drag {
         // The pointer goes on its way, and the node stays.
         point(&mut app, window, Vec2::new(200.0, 0.0));
         assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
+    }
+
+    /// Press the left button or let go of it, and have the pointer `at` another
+    /// point of the window before the frame is over.
+    fn left_button_then_on_to(app: &mut App, window: Entity, down: bool, at: Vec2) {
+        use bevy::input::ButtonState;
+        use bevy::input::mouse::MouseButtonInput;
+        use bevy::window::CursorMoved;
+
+        let state = if down {
+            ButtonState::Pressed
+        } else {
+            ButtonState::Released
+        };
+        let world = app.world_mut();
+        world.write_message(WindowEvent::from(MouseButtonInput {
+            button: MouseButton::Left,
+            state,
+            window,
+        }));
+        let position = Vec2::new(400.0, 300.0) + at;
+        world.write_message(WindowEvent::from(CursorMoved {
+            window,
+            position,
+            delta: None,
+        }));
+        world
+            .get_mut::<Window>(window)
+            .unwrap()
+            .set_cursor_position(Some(position));
+        left_button(app, down);
+    }
+
+    #[test]
+    fn a_press_and_a_release_are_where_the_pointer_was_not_where_it_went_next() {
+        let (mut app, window, node) = app();
+        // Gone from the node in the frame the button came up in: still a click.
+        point(&mut app, window, Vec2::new(10.0, 0.0));
+        left_button(&mut app, true);
+        left_button_then_on_to(&mut app, window, false, Vec2::new(200.0, 0.0));
+        assert_eq!(state(&app, node), (Vec2::ZERO, true, false));
+
+        // Gone from it in the frame the button went down in: it comes along.
+        point(&mut app, window, Vec2::new(10.0, 0.0));
+        left_button_then_on_to(&mut app, window, true, Vec2::new(110.0, 0.0));
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 0.0), true, true));
+        // It stays where it was last held, and letting go isn't a click.
+        left_button_then_on_to(&mut app, window, false, Vec2::new(300.0, 0.0));
+        assert_eq!(state(&app, node), (Vec2::new(100.0, 0.0), true, false));
     }
 
     /// Hang a card `size` across with its middle `at` a point of the window,
@@ -657,8 +744,11 @@ impl Plugin for SelectionPlugin {
             Update,
             (
                 // So the camera sees the drag that a press starts in the same
-                // frame, rather than panning under it.
-                handle_node_press.before(crate::input::handle_camera),
+                // frame, rather than panning under it, and a node that was let
+                // go of doesn't follow the pointer to wherever it went next.
+                handle_node_press
+                    .before(crate::input::handle_camera)
+                    .before(update_node_drag),
                 update_node_drag,
                 disable_forces_while_dragging,
                 update_selection_ui,
