@@ -472,7 +472,13 @@ pub(crate) mod test_drag {
 
     /// Hang a card `size` across with its middle `at` a point of the window,
     /// in pixels from its middle, under `node`.
-    fn card(app: &mut App, node: Entity, at: Vec2, size: Vec2, state: PanelState) -> Entity {
+    pub(crate) fn card(
+        app: &mut App,
+        node: Entity,
+        at: Vec2,
+        size: Vec2,
+        state: PanelState,
+    ) -> Entity {
         use crate::ui::node_panel::PanelTarget;
         app.world_mut()
             .spawn((

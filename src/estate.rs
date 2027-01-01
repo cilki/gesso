@@ -12,8 +12,8 @@
 //! composites are open is the [`Opened`] resource, so an application can drive
 //! it; the user drives it by
 //!
-//! - double-clicking a composite, or scrolling in on one when the view is
-//!   already as close as zoom goes, to open it, and
+//! - double-clicking a composite or its card, or scrolling in on one when the
+//!   view is already as close as zoom goes, to open it, and
 //! - scrolling out when the view is already as far as zoom goes, or pressing
 //!   Backspace, to close the one opened last.
 //!
@@ -41,7 +41,8 @@
 //! plugin switches off.
 
 use crate::drag::{
-    cursor_world_position, is_drag, is_visible, node_at, select_only, update_node_drag,
+    Cards, Clickable, cursor_world_position, is_drag, is_visible, node_at, node_under, select_only,
+    update_node_drag,
 };
 use crate::estate_layout::{
     Moved, Slot, TERRAIN_NAME_ROOM, arrange, glide_to_slots, terrain_levels,
@@ -1587,11 +1588,12 @@ pub struct FirstClick {
     path: String,
 }
 
-/// Open a composite when it is double-clicked.
+/// Open a composite when it, or the card under it, is double-clicked.
 ///
-/// The first click selects it, and that can put its panel under the pointer: on
-/// a narrow window the panel covers everything. A second click in the same
-/// place is still meant for the composite, whatever has come up over it.
+/// The first click selects it, and that puts its panel where the card was: on a
+/// narrow window the panel covers everything. A second click in the same place
+/// is still meant for the composite, whatever is there by then: the panel, or
+/// for a frame, with the card gone and the panel not up yet, nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn open_on_double_click(
     ui_pointer: Res<UiPointerState>,
@@ -1603,6 +1605,8 @@ pub fn open_on_double_click(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     nodes: Composites,
+    clickable: Clickable,
+    cards: Cards,
     mut last_click: Local<Option<FirstClick>>,
 ) {
     if !mouse.just_pressed(MouseButton::Left) {
@@ -1612,20 +1616,25 @@ pub fn open_on_double_click(
     let first = last_click
         .take()
         .filter(|first| now - first.at <= DOUBLE_CLICK_SECS);
-    let Some(cursor) = windows.single().ok().and_then(Window::cursor_position) else {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
         return;
     };
 
-    let path = if ui_pointer.over_ui_blocking {
-        first
-            .as_ref()
-            .filter(|first| !is_drag(first.cursor, cursor))
-            .map(|first| first.path.clone())
-    } else {
-        cursor_world_position(&windows, &cameras)
-            .and_then(|at| composite_at(at, &nodes))
-            .map(|(path, _)| path)
-    };
+    let in_place = first
+        .as_ref()
+        .filter(|first| !is_drag(first.cursor, cursor))
+        .map(|first| first.path.clone());
+    let path = in_place.or_else(|| {
+        if ui_pointer.over_ui_blocking {
+            return None;
+        }
+        let under = node_under(cursor, window, &cameras, &clickable, &cards)?;
+        let (_, node, ..) = nodes.get(under).ok()?;
+        (node.children > 0).then(|| node.path.clone())
+    });
     let Some(path) = path else {
         return;
     };
@@ -2489,7 +2498,7 @@ mod test_estate {
     /// The plugin in a windowless app, drawing `text`.
     mod in_an_app {
         use super::*;
-        use crate::drag::test_drag::spawn_view;
+        use crate::drag::test_drag::{card, spawn_view};
         use crate::ui::node_panel::Verbosity;
         use bevy::ecs::system::RunSystemOnce;
         use bevy::input::mouse::MouseScrollUnit;
@@ -3503,6 +3512,47 @@ mod test_estate {
                     app.world().resource::<Opened>().is_open("shop"),
                     opens,
                     "{second} {covered}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_double_click_on_a_composites_card_opens_it() {
+            // Below the middle of the window, clear of any node.
+            const CARD: Vec2 = Vec2::new(0.0, 200.0);
+            let on_card = Vec2::new(400.0, 300.0) + CARD;
+            // Whose card it is, what the first click leaves there (the card, or
+            // nothing while the panel is on its way), and what opens.
+            for (path, card_stays, opens) in [
+                ("shop", true, &["shop"][..]),
+                ("shop", false, &["shop"]),
+                ("assets", true, &[]),
+            ] {
+                let mut app = app(SHOP);
+                let window = spawn_view(app.world_mut());
+                let world = app.world_mut();
+                // Looking at somewhere else, so only the card is there.
+                let mut camera = world.query_filtered::<&mut GlobalTransform, With<WorldView>>();
+                *camera.single_mut(world).unwrap() = GlobalTransform::from_xyz(9000.0, 0.0, 0.0);
+                let node = node(&mut app, path);
+                let card = card(
+                    &mut app,
+                    node,
+                    CARD,
+                    Vec2::new(90.0, 40.0),
+                    PanelState::Collapsed(Verbosity::Normal),
+                );
+
+                click(&mut app, window, on_card);
+                assert!(app.world().resource::<Opened>().paths().is_empty());
+                if !card_stays {
+                    app.world_mut().despawn(card);
+                }
+                click(&mut app, window, on_card);
+                assert_eq!(
+                    app.world().resource::<Opened>().paths(),
+                    opens,
+                    "{path} {card_stays}"
                 );
             }
         }
