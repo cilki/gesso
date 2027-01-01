@@ -41,7 +41,7 @@
 //! plugin switches off.
 
 use crate::drag::{
-    Cards, Clickable, cursor_world_position, is_drag, is_visible, node_at, node_under, select_only,
+    Cards, Clickable, cursor_world_position, is_drag, is_visible, node_under, select_only,
     update_node_drag,
 };
 use crate::estate_layout::{
@@ -82,7 +82,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// How far from what the zoom closes in on a composite may be and still be the
-/// one a scroll opens, when the cursor isn't over one.
+/// one a scroll opens.
 const DIVE_REACH: f32 = 220.0;
 
 /// How long the camera takes to settle on what was opened or closed.
@@ -1448,36 +1448,6 @@ fn link_lines(routes: &[LinkRoute], scale: f32) -> Vec<(Vec2, Vec2, Color)> {
     lines
 }
 
-/// The composites on screen that could be opened: entity, path and position.
-type Composites<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static EstateNode,
-        &'static Transform,
-        &'static NodeHitbox,
-        Option<&'static Visibility>,
-    ),
->;
-
-/// The composite under `world_position`, if there is one.
-fn composite_at(world_position: Vec2, nodes: &Composites) -> Option<(String, Vec2)> {
-    let hit = node_at(
-        world_position,
-        nodes.iter().map(|(entity, _, transform, hitbox, vis)| {
-            (
-                entity,
-                transform.translation.truncate(),
-                hitbox.radius,
-                is_visible(vis),
-            )
-        }),
-    )?;
-    let (_, node, transform, _, _) = nodes.get(hit).ok()?;
-    (node.children > 0).then(|| (node.path.clone(), transform.translation.truncate()))
-}
-
 /// Open the composite the user is scrolling in on, or close the last one when
 /// they scroll out, once the zoom has nowhere further to go.
 ///
@@ -1496,7 +1466,7 @@ pub fn open_on_scroll(
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     view: Query<&Transform, With<WorldView>>,
     zoom: Query<&Projection, With<WorldView>>,
-    nodes: Composites,
+    nodes: Query<(&EstateNode, &Transform, Option<&Visibility>)>,
     mut zoom_before: Local<Option<f32>>,
     // How far past the limit it is at the zoom has been pushed, in notches.
     mut pushed: Local<f32>,
@@ -1529,37 +1499,28 @@ pub fn open_on_scroll(
     *pushed = 0.0;
 
     if scrolled > 0.0 {
-        // The one under the cursor, or failing that the one nearest to it. The
-        // zoom has been closing in on the cursor, or on the middle of the view
-        // when there is none.
-        let cursor = cursor_world_position(&windows, &cameras);
-        let target = cursor
-            .and_then(|cursor| composite_at(cursor, &nodes))
-            .or_else(|| {
-                let center = match cursor {
-                    Some(cursor) => cursor,
-                    None => view.single().ok()?.translation.truncate(),
-                };
-                nodes
-                    .iter()
-                    .filter(|(_, node, _, _, vis)| node.children > 0 && is_visible(*vis))
-                    .map(|(_, node, transform, _, _)| {
-                        let position = transform.translation.truncate();
-                        (node, position, position.distance(center))
-                    })
-                    .filter(|(_, _, distance)| *distance <= DIVE_REACH)
-                    .min_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
-                    .map(|(node, position, _)| (node.path.clone(), position))
-            });
-        if let Some((path, position)) = target
-            && opened.open(&graph.0, &path)
+        // The one nearest the cursor, which is the one under it if there is one.
+        // The zoom has been closing in on the cursor, or on the middle of the
+        // view when there is none.
+        let center = cursor_world_position(&windows, &cameras)
+            .or_else(|| Some(view.single().ok()?.translation.truncate()));
+        let target = center.and_then(|center| {
+            let distance = |at: &Transform| at.translation.truncate().distance(center);
+            nodes
+                .iter()
+                .filter(|(node, _, visibility)| node.children > 0 && is_visible(*visibility))
+                .filter(|(_, at, _)| distance(at) <= DIVE_REACH)
+                .min_by(|(_, a, _), (_, b, _)| distance(a).total_cmp(&distance(b)))
+        });
+        if let Some((node, at, _)) = target
+            && opened.open(&graph.0, &node.path)
         {
-            flight.to(position, 1.0);
+            flight.to(at.translation.truncate(), 1.0);
         }
     } else {
         let nodes = nodes
             .iter()
-            .map(|(_, node, transform, ..)| place_of(node, transform));
+            .map(|(node, transform, _)| place_of(node, transform));
         close_last(&mut opened, &mut flight, nodes);
     }
 }
@@ -1585,7 +1546,7 @@ pub struct FirstClick {
     /// Where it was, in logical pixels of the window.
     cursor: Vec2,
     /// The composite that was clicked.
-    path: String,
+    node: Entity,
 }
 
 /// Open a composite when it, or the card under it, is double-clicked.
@@ -1604,7 +1565,7 @@ pub fn open_on_double_click(
     mut flight: ResMut<CameraFlight>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
-    nodes: Composites,
+    nodes: Query<(&EstateNode, &Transform)>,
     clickable: Clickable,
     cards: Cards,
     mut last_click: Local<Option<FirstClick>>,
@@ -1626,35 +1587,32 @@ pub fn open_on_double_click(
     let in_place = first
         .as_ref()
         .filter(|first| !is_drag(first.cursor, cursor))
-        .map(|first| first.path.clone());
-    let path = in_place.or_else(|| {
+        .map(|first| first.node);
+    let clicked = in_place.or_else(|| {
         if ui_pointer.over_ui_blocking {
             return None;
         }
-        let under = node_under(cursor, window, &cameras, &clickable, &cards)?;
-        let (_, node, ..) = nodes.get(under).ok()?;
-        (node.children > 0).then(|| node.path.clone())
+        node_under(cursor, window, &cameras, &clickable, &cards)
     });
-    let Some(path) = path else {
+    let Some(clicked) = clicked else {
+        return;
+    };
+    let Some((node, transform)) = nodes
+        .get(clicked)
+        .ok()
+        .filter(|(node, _)| node.children > 0)
+    else {
         return;
     };
 
-    if first.is_none_or(|first| first.path != path) {
+    if first.is_none_or(|first| first.node != clicked) {
         *last_click = Some(FirstClick {
             at: now,
             cursor,
-            path,
+            node: clicked,
         });
-        return;
-    }
-    let position = nodes
-        .iter()
-        .find(|(_, node, ..)| node.path == path)
-        .map(|(_, _, transform, ..)| transform.translation.truncate());
-    if let Some(position) = position
-        && opened.open(&graph.0, &path)
-    {
-        flight.to(position, 1.0);
+    } else if opened.open(&graph.0, &node.path) {
+        flight.to(transform.translation.truncate(), 1.0);
     }
 }
 
@@ -3431,6 +3389,37 @@ mod test_estate {
             scroll(&mut app, 1.0);
             assert_eq!(app.world().resource::<Opened>().paths(), ["shop"]);
             assert!(app.world().resource::<CameraFlight>().is_active());
+        }
+
+        #[test]
+        fn scrolling_in_opens_what_is_nearest_the_pointer_or_else_the_middle() {
+            for (cursor, opens) in [(Some(Vec2::new(430.0, 300.0)), "shop"), (None, "web")] {
+                let mut app = app(SHOP);
+                let window = spawn_view(app.world_mut());
+                let (shop_at, web_at) = (where_node(&mut app, "shop"), where_node(&mut app, "web"));
+                let world = app.world_mut();
+                let mut camera = world.query_filtered::<Entity, With<WorldView>>();
+                let camera = camera.single(world).unwrap();
+                // What is under the pointer is worked out from the first of
+                // these, and the middle of the view is the second.
+                world.entity_mut(camera).insert((
+                    GlobalTransform::from_translation(shop_at.extend(0.0)),
+                    Transform::from_translation(web_at.extend(0.0)),
+                    Projection::Orthographic(OrthographicProjection {
+                        scale: CAMERA_ZOOM_RANGE.start,
+                        ..OrthographicProjection::default_2d()
+                    }),
+                ));
+                world
+                    .get_mut::<Window>(window)
+                    .unwrap()
+                    .set_cursor_position(cursor);
+                // The zoom has to be at its limit already when the scroll comes.
+                app.update();
+
+                scroll(&mut app, 1.0);
+                assert_eq!(app.world().resource::<Opened>().paths(), [opens]);
+            }
         }
 
         #[test]

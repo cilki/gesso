@@ -38,24 +38,6 @@ pub struct Dragging {
     pub moved: bool,
 }
 
-/// The visible node whose hitbox the cursor is inside, nearest one first.
-///
-/// Hidden nodes are skipped: a filter that hides nodes leaves them in the
-/// world, and clicking where one used to be shouldn't select or drag it.
-pub fn node_at(
-    world_position: Vec2,
-    nodes: impl Iterator<Item = (Entity, Vec2, f32, bool)>,
-) -> Option<Entity> {
-    nodes
-        .filter(|(_, _, _, visible)| *visible)
-        .filter_map(|(entity, position, radius, _)| {
-            let distance = world_position.distance(position);
-            (distance <= radius).then_some((entity, distance))
-        })
-        .min_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(entity, _)| entity)
-}
-
 /// Whether a node with this visibility should respond to the pointer.
 pub fn is_visible(visibility: Option<&Visibility>) -> bool {
     visibility != Some(&Visibility::Hidden)
@@ -73,19 +55,20 @@ pub(crate) type Clickable<'w, 's> = Query<
     ),
 >;
 
-/// The visible node under `world_position`, if there is one.
-fn clicked_node(world_position: Vec2, nodes: &Clickable) -> Option<Entity> {
-    node_at(
-        world_position,
-        nodes.iter().map(|(entity, transform, hitbox, vis)| {
-            (
-                entity,
-                transform.translation.truncate(),
-                hitbox.radius,
-                is_visible(vis),
-            )
-        }),
-    )
+/// The visible node whose hitbox `world_position` is inside, nearest one first.
+///
+/// Hidden nodes are skipped: a filter that hides nodes leaves them in the
+/// world, and clicking where one used to be shouldn't select or drag it.
+fn node_at(world_position: Vec2, nodes: &Clickable) -> Option<Entity> {
+    nodes
+        .iter()
+        .filter(|(.., visibility)| is_visible(*visibility))
+        .filter_map(|(entity, transform, hitbox, _)| {
+            let distance = world_position.distance(transform.translation.truncate());
+            (distance <= hitbox.radius).then_some((entity, distance))
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(entity, _)| entity)
 }
 
 /// The node cards on the window, each with the node it is under.
@@ -125,14 +108,20 @@ pub(crate) fn node_under(
     nodes: &Clickable,
     cards: &Cards,
 ) -> Option<Entity> {
-    let (camera, camera_transform) = cameras.single().ok()?;
-    camera
-        .viewport_to_world_2d(camera_transform, at)
-        .ok()
-        .and_then(|at| clicked_node(at, nodes))
+    world_position(at, cameras)
+        .and_then(|at| node_at(at, nodes))
         .or_else(|| {
             card_node(at * window.scale_factor(), cards).filter(|&node| nodes.contains(node))
         })
+}
+
+/// Where `at`, in logical pixels of the window, is in world space.
+fn world_position(
+    at: Vec2,
+    cameras: &Query<(&Camera, &GlobalTransform), With<WorldView>>,
+) -> Option<Vec2> {
+    let (camera, camera_transform) = cameras.single().ok()?;
+    camera.viewport_to_world_2d(camera_transform, at).ok()
 }
 
 /// Where the cursor is in world space, if it's over the window.
@@ -140,9 +129,7 @@ pub fn cursor_world_position(
     windows: &Query<&Window, With<PrimaryWindow>>,
     cameras: &Query<(&Camera, &GlobalTransform), With<WorldView>>,
 ) -> Option<Vec2> {
-    let cursor = windows.single().ok()?.cursor_position()?;
-    let (camera, camera_transform) = cameras.single().ok()?;
-    camera.viewport_to_world_2d(camera_transform, cursor).ok()
+    world_position(windows.single().ok()?.cursor_position()?, cameras)
 }
 
 /// How far the pointer may travel between press and release and still count as a
@@ -221,10 +208,8 @@ pub fn handle_node_press(
     mut last_cursor: Local<Option<Vec2>>,
     mut pending: Local<Option<PendingPress>>,
 ) {
-    let cursor = windows
-        .single()
-        .ok()
-        .and_then(|window| window.cursor_position());
+    let window = windows.single().ok();
+    let cursor = window.and_then(Window::cursor_position);
     let before = std::mem::replace(&mut *last_cursor, cursor);
     let (pressed_at, released_at) = press_and_release(before, events.read());
 
@@ -237,19 +222,13 @@ pub fn handle_node_press(
         {
             // Hit-tested now rather than on release: if this turns out to be a
             // drag, the node will have moved out from under the pointer.
-            let world_position = camera_query
-                .single()
-                .ok()
-                .and_then(|(camera, at)| camera.viewport_to_world_2d(at, origin).ok());
-            let node = windows
-                .single()
-                .ok()
+            let node = window
                 .and_then(|window| node_under(origin, window, &camera_query, &node_query, &cards));
             // A quick click can be over within the frame it started in. There is
             // no drag then, and the release below couldn't end one: it doesn't
             // see what is inserted here until the next frame.
             if mouse_button.pressed(MouseButton::Left)
-                && let (Some(entity), Some(at)) = (node, world_position)
+                && let (Some(entity), Some(at)) = (node, world_position(origin, &camera_query))
                 && let Ok((_, transform, _, _)) = node_query.get(entity)
             {
                 commands.entity(entity).insert(Dragging {
@@ -317,14 +296,10 @@ pub fn update_node_drag(
     camera_query: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     mut nodes: Query<(&mut Dragging, &mut Transform, &mut Velocity)>,
 ) {
-    let Some(cursor) = windows
-        .single()
-        .ok()
-        .and_then(|window| window.cursor_position())
-    else {
+    let Some(cursor) = windows.single().ok().and_then(Window::cursor_position) else {
         return;
     };
-    let Some(world_position) = cursor_world_position(&windows, &camera_query) else {
+    let Some(at) = world_position(cursor, &camera_query) else {
         return;
     };
 
@@ -336,7 +311,7 @@ pub fn update_node_drag(
         if !drag_started(&mut dragging, cursor) {
             continue;
         }
-        let target_position = world_position - dragging.offset;
+        let target_position = at - dragging.offset;
         transform.translation.x = target_position.x;
         transform.translation.y = target_position.y;
     }
@@ -590,6 +565,25 @@ pub(crate) mod test_drag {
         point(app, window, at);
         left_button(app, true);
         left_button(app, false);
+    }
+
+    #[test]
+    fn a_click_is_on_the_nearest_node_that_is_shown() {
+        let (mut app, window, node) = app();
+        let other = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(60.0, 0.0, 0.0),
+                NodeHitbox { radius: 50.0 },
+            ))
+            .id();
+        // Inside both, and nearer to the second.
+        click(&mut app, window, Vec2::new(40.0, 0.0));
+        assert!(state(&app, other).1 && !state(&app, node).1);
+
+        app.world_mut().entity_mut(other).insert(Visibility::Hidden);
+        click(&mut app, window, Vec2::new(40.0, 0.0));
+        assert!(state(&app, node).1 && !state(&app, other).1);
     }
 
     #[test]
