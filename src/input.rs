@@ -4,8 +4,6 @@
 use crate::drag::Dragging;
 use crate::node::WorldView;
 use crate::ui::gating::UiPointerState;
-#[cfg(target_os = "android")]
-use bevy::input::touch::TouchPhase;
 use bevy::{
     dev_tools::diagnostics_overlay::DiagnosticsOverlay,
     input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel},
@@ -30,92 +28,82 @@ pub struct PanningState {
     pub is_panning: bool,
 }
 
-/// Handle touch input for panning on mobile devices
-#[cfg(target_os = "android")]
-pub fn handle_touch_camera(
+/// The middle of `points`, and how far from it they are, all told.
+fn middle_and_spread(points: &[Vec2]) -> (Vec2, f32) {
+    let middle = points.iter().sum::<Vec2>() / points.len() as f32;
+    let spread = points.iter().map(|point| point.distance(middle)).sum();
+    (middle, spread)
+}
+
+/// Move the view with the fingers on it: one pans it, and two also zoom it as
+/// they part or close.
+///
+/// What is between the fingers stays between them, at any zoom. A finger that
+/// lands on blocking UI is the UI's, and one that lands on the view keeps hold
+/// of it even over UI.
+pub fn handle_touch(
     ui_pointer: Res<UiPointerState>,
-    windows: Query<&Window>,
-    mut touches: MessageReader<TouchInput>,
-    mut camera: Query<&mut Transform, With<Camera2d>>,
-    mut last_position: Local<Option<Vec2>>,
+    touches: Res<Touches>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut panning_state: ResMut<PanningState>,
+    mut camera: Query<(&mut Transform, &mut Projection), With<WorldView>>,
+    // The fingers that have hold of the view, and where each was last frame.
+    // `Touch::delta` can't say: it repeats itself in a frame without touch input.
+    mut fingers: Local<Vec<(u64, Vec2)>>,
 ) {
-    // Don't handle touch if the pointer is over blocking UI
-    if ui_pointer.over_ui_blocking {
-        touches.clear();
-        *last_position = None;
-        return;
+    let held = !fingers.is_empty();
+    let (mut before, mut now) = (Vec::new(), Vec::new());
+    fingers.retain_mut(|(id, at)| {
+        // An id that just landed is another finger, given the id of the last.
+        let touch = touches.get_pressed(*id);
+        let Some(touch) = touch.filter(|_| !touches.just_pressed(*id)) else {
+            return false;
+        };
+        now.push(touch.position());
+        before.push(std::mem::replace(at, touch.position()));
+        true
+    });
+    if held && fingers.is_empty() {
+        panning_state.is_panning = false;
+    }
+    // A finger moves the view from the frame after it lands, so one joining or
+    // leaving the others doesn't make it jump.
+    if !ui_pointer.over_ui_blocking {
+        let landed = touches.iter_just_pressed();
+        fingers.extend(landed.map(|touch| (touch.id(), touch.position())));
     }
 
+    if before == now {
+        return;
+    }
     let Ok(window) = windows.single() else {
         return;
     };
+    let Ok((mut transform, mut projection)) = camera.single_mut() else {
+        return;
+    };
+    let Projection::Orthographic(ortho) = projection.as_mut() else {
+        return;
+    };
+    panning_state.is_panning = true;
 
-    for touch in touches.read() {
-        if touch.phase == TouchPhase::Started {
-            *last_position = None;
-        }
-        if let Some(last_pos) = *last_position {
-            if let Ok(mut transform) = camera.single_mut() {
-                // Calculate displacement in screen space
-                let displacement = touch.position - last_pos;
-                // Apply panning (negative Y because screen coords are flipped)
-                transform.translation -= Vec3::new(displacement.x, -displacement.y, 0.0);
-            }
-        }
-        *last_position = Some(touch.position);
+    let (middle_before, spread_before) = middle_and_spread(&before);
+    let (middle, spread) = middle_and_spread(&now);
+    let scale = ortho.scale;
+    // A lone finger has no spread.
+    if spread_before > 0.0 && spread > 0.0 {
+        ortho.scale =
+            (scale * spread_before / spread).clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
     }
+    let moved =
+        from_middle(window, middle_before) * scale - from_middle(window, middle) * ortho.scale;
+    transform.translation += moved.extend(0.0);
 }
 
-/// Handle pinch-to-zoom gestures on mobile devices using two-finger touch
-#[cfg(target_os = "android")]
-pub fn handle_touch_zoom(
-    ui_pointer: Res<UiPointerState>,
-    mut touches: MessageReader<TouchInput>,
-    mut camera_query: Query<&mut Projection, With<WorldView>>,
-    mut touch_positions: Local<std::collections::HashMap<u64, Vec2>>,
-    mut last_distance: Local<Option<f32>>,
-) {
-    // Don't handle zoom if the pointer is over blocking UI
-    if ui_pointer.over_ui_blocking {
-        touches.clear();
-        touch_positions.clear();
-        *last_distance = None;
-        return;
-    }
-
-    // Update touch positions
-    for touch in touches.read() {
-        match touch.phase {
-            TouchPhase::Started | TouchPhase::Moved => {
-                touch_positions.insert(touch.id, touch.position);
-            }
-            TouchPhase::Ended | TouchPhase::Canceled => {
-                touch_positions.remove(&touch.id);
-                if touch_positions.len() < 2 {
-                    *last_distance = None;
-                }
-            }
-        }
-    }
-
-    // Only process zoom if we have exactly 2 touches
-    if touch_positions.len() == 2 {
-        let positions: Vec<Vec2> = touch_positions.values().copied().collect();
-        let current_distance = positions[0].distance(positions[1]);
-
-        if let Some(prev_distance) = *last_distance
-            && let Ok(mut projection) = camera_query.single_mut()
-            && let Projection::Orthographic(ortho) = projection.as_mut()
-        {
-            // Fingers moving apart close in on the view by as much.
-            ortho.scale = (ortho.scale * prev_distance / current_distance)
-                .clamp(CAMERA_ZOOM_RANGE.start, CAMERA_ZOOM_RANGE.end);
-        }
-
-        *last_distance = Some(current_distance);
-    } else {
-        *last_distance = None;
-    }
+/// Where `at`, in logical pixels of `window`, is from the middle of it, up
+/// positive as in the world.
+fn from_middle(window: &Window, at: Vec2) -> Vec2 {
+    (at - window.size() / 2.0) * Vec2::new(1.0, -1.0)
 }
 
 /// How fast the arrow keys move the view, in screen pixels a second whatever
@@ -179,8 +167,8 @@ pub fn handle_zoom(
             && let Ok(window) = windows.single()
             && let Some(cursor) = window.cursor_position()
         {
-            let from_middle = (cursor - window.size() / 2.0) * Vec2::new(1.0, -1.0);
-            transform.translation += (from_middle * (before - ortho.scale)).extend(0.0);
+            let moved = from_middle(window, cursor) * (before - ortho.scale);
+            transform.translation += moved.extend(0.0);
         }
     }
 }
@@ -292,7 +280,7 @@ pub fn toggle_diagnostics_overlay(
 mod test_handle_camera {
     use super::*;
     use bevy::input::ButtonState;
-    use bevy::input::touch::TouchPhase;
+    use bevy::input::touch::{TouchPhase, touch_screen_input_system};
     use bevy::window::WindowResolution;
     use std::time::Duration;
 
@@ -304,9 +292,12 @@ mod test_handle_camera {
             .init_resource::<ZoomAnchor>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Time>()
+            .init_resource::<Touches>()
             .add_message::<MouseButtonInput>()
             .add_message::<MouseWheel>()
-            .add_systems(Update, (handle_camera, handle_zoom));
+            .add_message::<TouchInput>()
+            .add_systems(PreUpdate, touch_screen_input_system)
+            .add_systems(Update, (handle_camera, handle_zoom, handle_touch));
         let window = app
             .world_mut()
             .spawn((
@@ -441,6 +432,127 @@ mod test_handle_camera {
         scroll(&mut app, window, MouseScrollUnit::Line, 1.0);
         assert!((zoom(&mut app) - swiped).abs() < 1e-4);
         assert!((swiped - 0.75).abs() < 1e-4);
+    }
+
+    /// Have each finger do something, all in one frame.
+    fn touch(app: &mut App, window: Entity, fingers: &[(u64, TouchPhase, Vec2)]) {
+        for &(id, phase, position) in fingers {
+            app.world_mut().write_message(TouchInput {
+                phase,
+                position,
+                window,
+                force: None,
+                id,
+            });
+        }
+        app.update();
+    }
+
+    /// What is in the world at a point of the 800x600 window.
+    fn world_at(app: &mut App, at: Vec2) -> Vec2 {
+        camera(app) + (at - Vec2::new(400.0, 300.0)) * Vec2::new(1.0, -1.0) * zoom(app)
+    }
+
+    fn is_panning(app: &App) -> bool {
+        app.world().resource::<PanningState>().is_panning
+    }
+
+    #[test]
+    fn a_finger_pans_what_is_under_it_at_any_zoom() {
+        use TouchPhase::*;
+        for scale in [0.5, 1.0, 2.0] {
+            let (mut app, window) = app(scale);
+            touch(&mut app, window, &[(7, Started, Vec2::new(400.0, 300.0))]);
+            assert!(!is_panning(&app), "a tap takes hold of the view");
+            touch(&mut app, window, &[(7, Moved, Vec2::new(450.0, 280.0))]);
+            touch(&mut app, window, &[(7, Moved, Vec2::new(500.0, 250.0))]);
+            let moved = Vec2::new(-100.0, -50.0) * scale;
+            assert_eq!(camera(&mut app), moved, "{scale}");
+            assert_eq!(zoom(&mut app), scale);
+            assert!(is_panning(&app));
+
+            // Resting where it is, it leaves the view there.
+            app.update();
+            app.update();
+            assert_eq!(camera(&mut app), moved, "{scale}");
+
+            // The next finger has the same id, as they do on some platforms,
+            // and lands before the frame is over.
+            let next = Vec2::new(100.0, 100.0);
+            touch(
+                &mut app,
+                window,
+                &[(7, Ended, Vec2::new(500.0, 250.0)), (7, Started, next)],
+            );
+            app.update();
+            assert_eq!(camera(&mut app), moved, "{scale}");
+            touch(&mut app, window, &[(7, Ended, next)]);
+            assert!(!is_panning(&app));
+        }
+    }
+
+    #[test]
+    fn two_fingers_keep_what_is_under_them() {
+        use TouchPhase::*;
+        let (mut app, window) = app(1.0);
+        let (left, right) = (Vec2::new(500.0, 200.0), Vec2::new(600.0, 200.0));
+        touch(&mut app, window, &[(0, Started, left)]);
+        // The second landing doesn't move anything.
+        touch(&mut app, window, &[(1, Started, right)]);
+        app.update();
+        assert_eq!((camera(&mut app), zoom(&mut app)), (Vec2::ZERO, 1.0));
+
+        // Apart and across at once.
+        let under = [world_at(&mut app, left), world_at(&mut app, right)];
+        let (left, right) = (Vec2::new(420.0, 260.0), Vec2::new(580.0, 260.0));
+        touch(&mut app, window, &[(0, Moved, left), (1, Moved, right)]);
+        assert!((zoom(&mut app) - 100.0 / 160.0).abs() < 1e-4);
+        for (at, under) in [left, right].into_iter().zip(under) {
+            let now = world_at(&mut app, at);
+            assert!(now.distance(under) < 1e-2, "{now} was {under}");
+        }
+
+        // No further in than the wheel goes, still around the fingers.
+        let under = world_at(&mut app, Vec2::new(500.0, 260.0));
+        let (left, right) = (Vec2::new(300.0, 260.0), Vec2::new(700.0, 260.0));
+        touch(&mut app, window, &[(0, Moved, left), (1, Moved, right)]);
+        assert_eq!(zoom(&mut app), CAMERA_ZOOM_RANGE.start);
+        assert!(world_at(&mut app, Vec2::new(500.0, 260.0)).distance(under) < 1e-2);
+
+        // One lifted, the other goes on panning from where it is.
+        let before = camera(&mut app);
+        touch(&mut app, window, &[(0, Ended, left)]);
+        assert_eq!(camera(&mut app), before);
+        assert!(is_panning(&app));
+        touch(&mut app, window, &[(1, Moved, right + Vec2::X * 10.0)]);
+        assert_eq!(camera(&mut app), before - Vec2::X * 5.0);
+        touch(&mut app, window, &[(1, Ended, right)]);
+        assert!(!is_panning(&app));
+    }
+
+    #[test]
+    fn a_finger_belongs_to_what_it_landed_on() {
+        use TouchPhase::*;
+        let (mut app, window) = app(1.0);
+        let over_ui = |app: &mut App, over: bool| {
+            app.world_mut()
+                .resource_mut::<UiPointerState>()
+                .over_ui_blocking = over;
+        };
+        let (from, to) = (Vec2::new(400.0, 300.0), Vec2::new(300.0, 300.0));
+        // Off a panel and onto the view.
+        over_ui(&mut app, true);
+        touch(&mut app, window, &[(0, Started, from)]);
+        over_ui(&mut app, false);
+        touch(&mut app, window, &[(0, Moved, to)]);
+        assert_eq!(camera(&mut app), Vec2::ZERO);
+        touch(&mut app, window, &[(0, Ended, to)]);
+
+        // Off the view and onto a panel.
+        touch(&mut app, window, &[(1, Started, from)]);
+        over_ui(&mut app, true);
+        touch(&mut app, window, &[(1, Moved, to)]);
+        assert_eq!(camera(&mut app), Vec2::new(100.0, 0.0));
     }
 
     #[test]

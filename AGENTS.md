@@ -203,9 +203,10 @@ nix-shell shell.nix --run 'cargo run --example basic'
   written as a link from the component's repository. That is by design, but it
   is the first thing a codebase model runs into.
 - **`render` needs a display.** It captures a real window.
-- **Touch.** A tap doesn't select a node, and a finger can't drag one. Holding a
-  finger on a node selects it, and the menu that opens is the only way to open
-  and close composites by touch.
+- **Touch.** One finger pans the view and two pinch it (`input::handle_touch`),
+  but a tap doesn't select a node, and a finger can't drag one. Holding a finger
+  on a node selects it, and the menu that opens is the only way to open and
+  close composites by touch.
 - **World-space text doesn't scale.** Terrain names and the `+N` badges are
   sized in world units, so they are small when the view is pulled far out. Link
   labels are scaled against the camera and stay readable.

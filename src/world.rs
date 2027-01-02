@@ -2,9 +2,10 @@
 //! they move under.
 
 use crate::input::{
-    PanningState, ZoomAnchor, handle_camera, handle_zoom, toggle_diagnostics_overlay,
+    PanningState, ZoomAnchor, handle_camera, handle_touch, handle_zoom, toggle_diagnostics_overlay,
 };
 use crate::node::WorldView;
+use crate::ui::gating::UiGatingSet;
 use bevy::dev_tools::diagnostics_overlay::DiagnosticsOverlayPlugin;
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
@@ -39,16 +40,15 @@ impl Plugin for WorldPlugin {
             .add_systems(
                 Update,
                 (
-                    // Input handling (desktop)
+                    // Mouse and keyboard
                     #[cfg(not(target_os = "android"))]
                     handle_zoom,
                     #[cfg(not(target_os = "android"))]
                     handle_camera,
-                    // Input handling (mobile)
-                    #[cfg(target_os = "android")]
-                    crate::input::handle_touch_camera,
-                    #[cfg(target_os = "android")]
-                    crate::input::handle_touch_zoom,
+                    // A phone, or a laptop with a touchscreen. A finger is over
+                    // nothing until the frame it lands, so what it landed on
+                    // has to be known by then.
+                    handle_touch.after(UiGatingSet),
                     toggle_diagnostics_overlay,
                 ),
             );

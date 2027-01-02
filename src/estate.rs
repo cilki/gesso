@@ -50,8 +50,8 @@ use crate::estate_layout::{
 use crate::estate_route::{End, Port, Request, Side, route_all};
 use crate::graph::{Graph, GraphNode};
 use crate::input::{
-    CAMERA_ZOOM_RANGE, PanningState, ZoomAnchor, handle_camera, handle_zoom, view_scale,
-    wheel_notches,
+    CAMERA_ZOOM_RANGE, PanningState, ZoomAnchor, handle_camera, handle_touch, handle_zoom,
+    view_scale, wheel_notches,
 };
 use crate::layout::AutoLayout;
 use crate::model::generic::DEFAULT_ICON;
@@ -453,7 +453,8 @@ impl Plugin for EstatePlugin {
                 )
                     .chain()
                     .after(handle_zoom)
-                    .after(handle_camera),
+                    .after(handle_camera)
+                    .after(handle_touch),
             )
             .add_systems(
                 PostUpdate,
